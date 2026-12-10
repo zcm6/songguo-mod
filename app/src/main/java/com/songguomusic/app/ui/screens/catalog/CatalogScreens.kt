@@ -15,10 +15,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -27,6 +29,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -92,6 +96,7 @@ import com.songguomusic.app.ui.components.PageHeaderMetrics
 import com.songguomusic.app.ui.components.MusicListRowMetrics
 import com.songguomusic.app.ui.components.musicListRowHeight
 import com.songguomusic.app.ui.components.ArtworkImage
+import com.songguomusic.app.ui.components.LiquidGlassConfirmDialog
 import com.songguomusic.app.ui.components.LiquidGlassDialogFrame
 import com.songguomusic.app.ui.components.LiquidGlassDropdownMenu
 import com.songguomusic.app.ui.components.LocalCoverBackdrop
@@ -100,8 +105,12 @@ import com.songguomusic.app.ui.components.LocalGlassDarkInk
 import com.songguomusic.app.ui.components.NeteaseAddToPlaylistDialog
 import com.songguomusic.app.ui.components.PlatformAddToPlaylistDialog
 import com.songguomusic.app.ui.components.CatalogCollectionSourceMark
+import com.songguomusic.app.ui.components.SoftLiquidActiveTint
 import com.songguomusic.app.ui.components.SoftLiquidGlyph
 import com.songguomusic.app.ui.components.SoftLiquidIcon
+import com.songguomusic.app.ui.components.glassCommittedAction
+import com.songguomusic.app.ui.motion.SourceSurfaceKind
+import com.songguomusic.app.update.UpdateActionButton
 import com.songguomusic.app.ui.components.chrome.ProvideSongChromePlaybackMaterial
 import com.songguomusic.app.ui.components.chrome.SongChromeNavigationLens
 import com.songguomusic.app.ui.components.songMetadataMarquee
@@ -754,5 +763,86 @@ internal fun CatalogBatchPlaylistDialog(
             song = null,
             glassColor = glassColor,
         )
+    }
+}
+
+@Composable
+internal fun CatalogIncompleteDownloadDialog(
+    incomplete: CatalogLoadAllResult.Incomplete,
+    glassColor: Color,
+    onRetry: () -> Unit,
+    onDownloadLoaded: (List<Song>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val loadedCount = incomplete.loadedSongs.size
+    if (loadedCount == 0) {
+        LiquidGlassConfirmDialog(
+            title = "歌曲列表尚未全部加载",
+            message = "${incomplete.reason}\n\n当前尚未加载到可下载歌曲，请检查网络后重试。",
+            confirmLabel = "重试加载",
+            dismissLabel = "取消",
+            glassColor = glassColor,
+            compact = false,
+            confirmButtonModifier = Modifier.testTag("catalog_incomplete_download_retry"),
+            dismissButtonModifier = Modifier.testTag("catalog_incomplete_download_cancel"),
+            onConfirm = onRetry,
+            onDismiss = onDismiss,
+        )
+        return
+    }
+    LiquidGlassDialogFrame(
+        title = "歌曲列表尚未全部加载",
+        song = null,
+        glassColor = glassColor,
+        onDismiss = onDismiss,
+        showHeader = true,
+        headerTitleMaxLines = 2,
+        motionKind = SourceSurfaceKind.PANEL,
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Text(
+                text = "${incomplete.reason}\n\n当前已加载 $loadedCount 首歌曲。你可以重试继续加载剩余曲目，或仅下载已加载部分。",
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 20.dp),
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 14.dp, bottom = 14.dp)
+                .height(IntrinsicSize.Min),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            UpdateActionButton(
+                label = "重试加载",
+                onClick = glassCommittedAction(onRetry),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .testTag("catalog_incomplete_download_retry"),
+                containerColor = Color.Transparent,
+                borderColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.20f),
+                contentColor = MaterialTheme.colorScheme.onSurface,
+            )
+            UpdateActionButton(
+                label = "下载已加载 ($loadedCount 首)",
+                onClick = glassCommittedAction { onDownloadLoaded(incomplete.loadedSongs) },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .testTag("catalog_incomplete_download_confirm"),
+                containerColor = SoftLiquidActiveTint.copy(alpha = 0.20f),
+                borderColor = SoftLiquidActiveTint.copy(alpha = 0.52f),
+                contentColor = MaterialTheme.colorScheme.onSurface,
+            )
+        }
     }
 }

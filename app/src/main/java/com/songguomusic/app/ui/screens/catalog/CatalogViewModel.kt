@@ -38,7 +38,39 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlin.random.Random
 
-private const val MAX_ARTIST_DOWNLOAD_PAGES = 100
+private const val MAX_CATALOG_DOWNLOAD_PAGES = 100
+
+sealed interface CatalogLoadAllResult {
+    data class Complete(val songs: List<Song>) : CatalogLoadAllResult
+    data class Incomplete(val loadedSongs: List<Song>, val reason: String) : CatalogLoadAllResult
+}
+
+internal fun catalogLoadAllStallReason(
+    offset: Int,
+    previousCount: Int,
+    page: CatalogPage<Song>?,
+    merged: CatalogSectionState<Song>,
+): String? {
+    val total = merged.total
+    if (page != null) {
+        val pageNext = page.nextOffset
+        val serverClaimsMore = pageNext != null && (total == null || pageNext < total)
+        if (serverClaimsMore && pageNext <= offset) {
+            return "分页游标停滞，未能确认已加载全部歌曲"
+        }
+        if (serverClaimsMore && (merged.nextOffset == null || (offset > 0 && merged.items.size <= previousCount))) {
+            return "分页未返回新增歌曲，未能确认已加载全部歌曲"
+        }
+    }
+    val mergedNext = merged.nextOffset
+    if (mergedNext != null && mergedNext <= offset) {
+        return "分页游标停滞，未能确认已加载全部歌曲"
+    }
+    if (mergedNext != null && offset > 0 && merged.items.size <= previousCount) {
+        return "分页未返回新增歌曲，未能确认已加载全部歌曲"
+    }
+    return null
+}
 
 /** A failed next page leaves already visible rows and its retry cursor intact. */
 data class CatalogSectionState<T>(
@@ -633,31 +665,35 @@ class CatalogArtistViewModel @Inject constructor(
         }
     }
 
-    fun loadAllSongsForDownload(onReady: (List<Song>) -> Unit) {
+    fun loadAllSongsForDownload(onResult: (CatalogLoadAllResult) -> Unit) {
         val artist = activeArtist ?: return
         val revision = routeRevision
         if (_loadingAllForDownload.value) return
         val initial = _songs.value
-        if (initial.initialized && initial.nextOffset == null && initial.retryOffset == null && !initial.loading) {
+        if (initial.initialized && initial.nextOffset == null && initial.retryOffset == null && initial.error == null && !initial.loading) {
             val ready = initial.items.distinctBy(Song::stableKey)
-            if (ready.isNotEmpty()) onReady(ready)
+            if (ready.isNotEmpty()) onResult(CatalogLoadAllResult.Complete(ready))
             return
         }
         _loadingAllForDownload.value = true
         loadAllForDownloadJob = viewModelScope.launch {
-            var partialFailure = false
+            var incompleteReason: String? = null
+            var currentOffset = 0
             try {
                 songsJob?.join()
                 if (!owns(artist, revision)) return@launch
-                if (_songs.value.nextOffset != null || !_songs.value.initialized || _songs.value.retryOffset != null) {
+                val afterJoin = _songs.value
+                if (afterJoin.nextOffset != null || !afterJoin.initialized || afterJoin.retryOffset != null) {
                     AppNoticeCenter.post("正在加载歌手全部歌曲…")
                 }
                 var pagesLoaded = 0
-                while (pagesLoaded < MAX_ARTIST_DOWNLOAD_PAGES) {
+                while (pagesLoaded < MAX_CATALOG_DOWNLOAD_PAGES) {
                     currentCoroutineContext().ensureActive()
                     if (!owns(artist, revision)) return@launch
                     val before = _songs.value
                     val offset = if (!before.initialized) 0 else before.retryOffset ?: before.nextOffset ?: break
+                    currentOffset = offset
+                    val previousCount = if (offset == 0) 0 else before.items.size
                     val request = request(artist, CatalogMetadataKind.ARTIST_SONGS, offset, 30)
                     val appliedBefore = appliedVersion(request)
                     _songs.value = before.copy(loading = true, error = null)
@@ -676,23 +712,42 @@ class CatalogArtistViewModel @Inject constructor(
                         }
                     }
                     if (!owns(artist, revision)) return@launch
-                    val merged = if (appliedVersion(request) == appliedBefore) {
+                    val appliedLocally = appliedVersion(request) == appliedBefore
+                    val merged = if (appliedLocally) {
                         songPages.record(request, page, _songs.value)
                     } else {
                         _songs.value
                     }
+                    val stallReason = catalogLoadAllStallReason(
+                        offset = offset,
+                        previousCount = previousCount,
+                        page = if (appliedLocally) page else null,
+                        merged = merged,
+                    )
+                    if (stallReason != null) {
+                        incompleteReason = stallReason
+                        _songs.value = catalogSectionFailure(merged, stallReason, offset)
+                        break
+                    }
                     val next = merged.nextOffset
-                    _songs.value = merged.copy(loading = next != null && next > offset)
+                    _songs.value = merged.copy(loading = next != null)
                     pagesLoaded++
-                    if (next == null || next <= offset) break
+                    if (next == null) break
+                }
+                if (owns(artist, revision) && incompleteReason == null) {
+                    val finalState = _songs.value
+                    if (!finalState.initialized || finalState.nextOffset != null || finalState.retryOffset != null || finalState.error != null) {
+                        incompleteReason = finalState.error
+                            ?: "歌曲数量超过单次自动加载上限（$MAX_CATALOG_DOWNLOAD_PAGES 页），仍有未加载曲目"
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 if (owns(artist, revision)) {
-                    partialFailure = true
-                    val failedOffset = _songs.value.retryOffset ?: _songs.value.nextOffset ?: 0
-                    _songs.value = catalogSectionFailure(_songs.value, catalogMessage(error, "歌曲加载失败，请重试"), failedOffset)
+                    val message = catalogMessage(error, "歌曲加载失败，请重试")
+                    incompleteReason = message
+                    _songs.value = catalogSectionFailure(_songs.value, message, currentOffset)
                 }
             } finally {
                 if (owns(artist, revision)) {
@@ -702,13 +757,13 @@ class CatalogArtistViewModel @Inject constructor(
             }
             if (!owns(artist, revision)) return@launch
             val allSongs = _songs.value.items.distinctBy(Song::stableKey)
-            if (allSongs.isNotEmpty()) {
-                if (partialFailure) {
-                    AppNoticeCenter.post("已加载 ${allSongs.size} 首（后续分页失败），可先下载已加载曲目")
-                }
-                onReady(allSongs)
-            } else if (partialFailure) {
-                AppNoticeCenter.post("加载歌手全部歌曲失败，请稍后重试", failure = true)
+            val reason = incompleteReason
+            if (reason != null) {
+                onResult(CatalogLoadAllResult.Incomplete(allSongs, reason))
+            } else if (allSongs.isNotEmpty()) {
+                onResult(CatalogLoadAllResult.Complete(allSongs))
+            } else {
+                AppNoticeCenter.post("暂未获取到可下载的歌曲", failure = true)
             }
         }
     }
@@ -854,6 +909,9 @@ class CatalogAlbumViewModel @Inject constructor(
     private var routeRevision = 0L
     private var profileJob: Job? = null
     private var songsJob: Job? = null
+    private var loadAllForDownloadJob: Job? = null
+    private val _loadingAllForDownload = MutableStateFlow(false)
+    val loadingAllForDownload: StateFlow<Boolean> = _loadingAllForDownload.asStateFlow()
     private val songPages = CatalogLoadedPages<Song>(Song::stableKey)
     private val appliedVersions = mutableMapOf<CatalogMetadataChange, Long>()
     private var bundlePopulatesSongs = false
@@ -873,6 +931,8 @@ class CatalogAlbumViewModel @Inject constructor(
         routeRevision++
         profileJob?.cancel()
         songsJob?.cancel()
+        loadAllForDownloadJob?.cancel()
+        _loadingAllForDownload.value = false
         activeAlbum = album
         songPages.clear()
         appliedVersions.clear()
@@ -890,6 +950,8 @@ class CatalogAlbumViewModel @Inject constructor(
     internal override fun queueLabel(): String = "${_profile.value.album?.name.orEmpty()} · 专辑"
 
     fun reload() {
+        loadAllForDownloadJob?.cancel()
+        _loadingAllForDownload.value = false
         loadAlbumBundle(includeSongs = true, force = true)
     }
 
@@ -946,7 +1008,7 @@ class CatalogAlbumViewModel @Inject constructor(
         val album = activeAlbum ?: return
         val revision = routeRevision
         val before = _songs.value
-        if (before.loading) return
+        if (before.loading || _loadingAllForDownload.value) return
         val offset = if (reset || !before.initialized) 0 else before.retryOffset ?: before.nextOffset ?: return
         val request = request(album, CatalogMetadataKind.ALBUM_SONGS, offset, 30)
         val appliedBefore = appliedVersion(request)
@@ -972,6 +1034,110 @@ class CatalogAlbumViewModel @Inject constructor(
                         catalog.metadataRefreshState(request) else MetadataRefreshState())
                     _songs.update { it.copy(loading = false, refreshing = false) }
                 }
+            }
+        }
+    }
+
+    fun loadAllSongsForDownload(onResult: (CatalogLoadAllResult) -> Unit) {
+        val album = activeAlbum ?: return
+        val revision = routeRevision
+        if (_loadingAllForDownload.value) return
+        val initial = _songs.value
+        if (initial.initialized && initial.nextOffset == null && initial.retryOffset == null && initial.error == null && !initial.loading) {
+            val ready = initial.items.distinctBy(Song::stableKey)
+            if (ready.isNotEmpty()) onResult(CatalogLoadAllResult.Complete(ready))
+            return
+        }
+        _loadingAllForDownload.value = true
+        loadAllForDownloadJob = viewModelScope.launch {
+            var incompleteReason: String? = null
+            var currentOffset = 0
+            try {
+                if (bundlePopulatesSongs) profileJob?.join()
+                songsJob?.join()
+                if (!owns(album, revision)) return@launch
+                val afterJoin = _songs.value
+                if (afterJoin.nextOffset != null || !afterJoin.initialized || afterJoin.retryOffset != null) {
+                    AppNoticeCenter.post("正在加载专辑全部曲目…")
+                }
+                var pagesLoaded = 0
+                while (pagesLoaded < MAX_CATALOG_DOWNLOAD_PAGES) {
+                    currentCoroutineContext().ensureActive()
+                    if (!owns(album, revision)) return@launch
+                    val before = _songs.value
+                    val offset = if (!before.initialized) 0 else before.retryOffset ?: before.nextOffset ?: break
+                    currentOffset = offset
+                    val previousCount = if (offset == 0) 0 else before.items.size
+                    val request = request(album, CatalogMetadataKind.ALBUM_SONGS, offset, 30)
+                    val appliedBefore = appliedVersion(request)
+                    _songs.value = before.copy(loading = true, error = null)
+                    activeReads.add(request)
+                    val page = try {
+                        catalog.getAlbumSongs(album, offset, 30, before.retryOffset == offset)
+                    } finally {
+                        if (owns(album, revision)) {
+                            activeReads.remove(request)
+                            updateRefresh(
+                                request,
+                                if (songPages.acceptsCompletion(request, _songs.value)) {
+                                    catalog.metadataRefreshState(request)
+                                } else MetadataRefreshState(),
+                            )
+                        }
+                    }
+                    if (!owns(album, revision)) return@launch
+                    val appliedLocally = appliedVersion(request) == appliedBefore
+                    val merged = if (appliedLocally) {
+                        songPages.record(request, page, _songs.value)
+                    } else {
+                        _songs.value
+                    }
+                    val stallReason = catalogLoadAllStallReason(
+                        offset = offset,
+                        previousCount = previousCount,
+                        page = if (appliedLocally) page else null,
+                        merged = merged,
+                    )
+                    if (stallReason != null) {
+                        incompleteReason = stallReason
+                        _songs.value = catalogSectionFailure(merged, stallReason, offset)
+                        break
+                    }
+                    val next = merged.nextOffset
+                    _songs.value = merged.copy(loading = next != null)
+                    pagesLoaded++
+                    if (next == null) break
+                }
+                if (owns(album, revision) && incompleteReason == null) {
+                    val finalState = _songs.value
+                    if (!finalState.initialized || finalState.nextOffset != null || finalState.retryOffset != null || finalState.error != null) {
+                        incompleteReason = finalState.error
+                            ?: "曲目数量超过单次自动加载上限（$MAX_CATALOG_DOWNLOAD_PAGES 页），仍有未加载曲目"
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (owns(album, revision)) {
+                    val message = catalogMessage(error, "专辑曲目加载失败，请重试")
+                    incompleteReason = message
+                    _songs.value = catalogSectionFailure(_songs.value, message, currentOffset)
+                }
+            } finally {
+                if (owns(album, revision)) {
+                    _songs.update { it.copy(loading = false, refreshing = false) }
+                    _loadingAllForDownload.value = false
+                }
+            }
+            if (!owns(album, revision)) return@launch
+            val allSongs = _songs.value.items.distinctBy(Song::stableKey)
+            val reason = incompleteReason
+            if (reason != null) {
+                onResult(CatalogLoadAllResult.Incomplete(allSongs, reason))
+            } else if (allSongs.isNotEmpty()) {
+                onResult(CatalogLoadAllResult.Complete(allSongs))
+            } else {
+                AppNoticeCenter.post("暂未获取到可下载的专辑曲目", failure = true)
             }
         }
     }

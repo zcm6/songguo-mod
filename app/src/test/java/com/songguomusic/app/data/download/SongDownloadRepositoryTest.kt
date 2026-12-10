@@ -156,15 +156,17 @@ class SongDownloadRepositoryTest {
     }
 
     @Test fun signedStreamFromPlayingSongNeverEntersHistoryJson() = runBlocking {
-        Fixture(temp.newFolder()).use {
-            val url = "https://example.invalid/short-lived?signature=fixture"
+        val fixture = Fixture(temp.newFolder())
+        val url = "https://example.invalid/short-lived?signature=fixture"
+        lateinit var saved: Song
+        fixture.use {
             val playing = song().copy(remoteStreamUrl = url, remoteHeaders = mapOf("Cookie" to "fixture"))
             repo.enqueueDownloads(listOf(playing), quality)
-            val saved = awaitWrite { it.isNotEmpty() }.single().song
-            assertNull(saved.remoteStreamUrl)
-            assertTrue(saved.remoteHeaders.isEmpty())
-            assertFalse(file.readText().contains(url))
+            saved = awaitWrite { it.singleOrNull()?.status == RESOLVING }.single().song
         }
+        assertNull(saved.remoteStreamUrl)
+        assertTrue(saved.remoteHeaders.isEmpty())
+        assertFalse(fixture.file.readText().contains(url))
     }
 
     @Test fun completedRecordRetainsOldTreeAfterDirectorySwitchUntilRemoved() = runBlocking {

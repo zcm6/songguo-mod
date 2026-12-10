@@ -67,6 +67,7 @@ fun CatalogArtistScreen(
     var searchQuery by rememberSaveable(artist?.stableKey) { mutableStateOf("") }
     var addTarget by remember(artist?.stableKey) { mutableStateOf<Song?>(null) }
     var batchAddTarget by remember(artist?.stableKey) { mutableStateOf<List<Song>?>(null) }
+    var incompleteDownload by remember(artist?.stableKey) { mutableStateOf<CatalogLoadAllResult.Incomplete?>(null) }
     val selection = rememberPlaylistBatchSelection(songs.items, resetKey = artist?.stableKey)
     val visibleSongs = remember(songs.items, searchActive, searchQuery) {
         playlistVisibleSongs(songs.items, searchQuery.takeIf { searchActive }.orEmpty())
@@ -98,7 +99,7 @@ fun CatalogArtistScreen(
         hasHeroContent = artist != null,
         refresh = SongCollectionRefresh(songs.refreshing,
             artist != null && !selection.active && !batchBusy && !loadingAllForDownload && !descriptionMotion.visible &&
-                addTarget == null && batchAddTarget == null &&
+                addTarget == null && batchAddTarget == null && incompleteDownload == null &&
                 sectionPager.settledPage == 0 && !sectionPager.isScrollInProgress && (songs.refreshing || !songs.loading),
             viewModel::refreshSongs),
         overlay = {
@@ -129,6 +130,11 @@ fun CatalogArtistScreen(
                 overflowActions = buildList {
                     add(PlaylistOverflowAction("随机播放", enabled = canPlay, onClick = shuffle))
                     if (artist?.source == MusicSource.NETEASE && artistDownloadRequest != null) {
+                        val artistSongsComplete = songs.initialized &&
+                            songs.nextOffset == null &&
+                            songs.retryOffset == null &&
+                            songs.error == null &&
+                            !songs.loading
                         when {
                             loadingAllForDownload -> add(
                                 PlaylistOverflowAction(
@@ -137,21 +143,26 @@ fun CatalogArtistScreen(
                                     onClick = {},
                                 ),
                             )
-                            songs.nextOffset != null -> {
-                                add(
-                                    PlaylistOverflowAction(
-                                        label = "下载已加载歌曲（${songs.items.size} 首）",
-                                        enabled = songs.items.isNotEmpty() && !playbackBusy && !batchBusy,
-                                        onClick = { artistDownloadRequest(songs.items) },
-                                    ),
-                                )
+                            !artistSongsComplete -> {
+                                if (songs.items.isNotEmpty()) {
+                                    add(
+                                        PlaylistOverflowAction(
+                                            label = "下载已加载歌曲（${songs.items.size} 首）",
+                                            enabled = !playbackBusy && !batchBusy,
+                                            onClick = { artistDownloadRequest(songs.items) },
+                                        ),
+                                    )
+                                }
                                 add(
                                     PlaylistOverflowAction(
                                         label = "加载并下载全部歌曲",
                                         enabled = !playbackBusy && !batchBusy,
                                         onClick = {
-                                            viewModel.loadAllSongsForDownload { all ->
-                                                artistDownloadRequest(all)
+                                            viewModel.loadAllSongsForDownload { result ->
+                                                when (result) {
+                                                    is CatalogLoadAllResult.Complete -> artistDownloadRequest(result.songs)
+                                                    is CatalogLoadAllResult.Incomplete -> incompleteDownload = result
+                                                }
                                             }
                                         },
                                     ),
@@ -284,6 +295,26 @@ fun CatalogArtistScreen(
         }
         addTarget?.let { target ->
             CatalogPlaylistDialog(target, palette.accent, viewModel) { addTarget = null }
+        }
+        incompleteDownload?.let { incomplete ->
+            CatalogIncompleteDownloadDialog(
+                incomplete = incomplete,
+                glassColor = palette.accent,
+                onRetry = {
+                    incompleteDownload = null
+                    viewModel.loadAllSongsForDownload { result ->
+                        when (result) {
+                            is CatalogLoadAllResult.Complete -> artistDownloadRequest?.invoke(result.songs)
+                            is CatalogLoadAllResult.Incomplete -> incompleteDownload = result
+                        }
+                    }
+                },
+                onDownloadLoaded = { loaded ->
+                    incompleteDownload = null
+                    artistDownloadRequest?.invoke(loaded)
+                },
+                onDismiss = { incompleteDownload = null },
+            )
         }
     }
 }

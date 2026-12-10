@@ -976,7 +976,7 @@ private fun DedicatedNeteaseLoginDialog(
                                 scope.launch {
                                     try {
                                         saveDedicatedQrToGallery(context, currentUrl)
-                                            .onSuccess { folder -> AppNoticeCenter.post("二维码已保存至相册 $folder") }
+                                            .onSuccess { folder -> AppNoticeCenter.post("二维码已保存至 $folder") }
                                             .onFailure { AppNoticeCenter.post("保存二维码失败，请重试", failure = true) }
                                     } finally {
                                         activeQrAction = null
@@ -1212,7 +1212,6 @@ private suspend fun saveDedicatedQrToGallery(
         val appContext = context.applicationContext
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val fileName = "松果SONG_专属音源二维码_$stamp.png"
-        val relativeFolder = "Pictures/松果SONG"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = appContext.contentResolver
             val values = ContentValues().apply {
@@ -1233,6 +1232,7 @@ private suspend fun saveDedicatedQrToGallery(
                 runCatching { resolver.delete(itemUri, null, null) }
                 throw error
             }
+            "相册 Pictures/松果SONG"
         } else {
             val base = appContext.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
                 ?: File(appContext.filesDir, "Pictures")
@@ -1241,8 +1241,8 @@ private suspend fun saveDedicatedQrToGallery(
                 QrBitmapGenerator.writePng(qrContent, out, size = 768)
                 out.flush()
             }
+            "应用图片目录/松果SONG"
         }
-        relativeFolder
     }
 }
 

@@ -1,8 +1,12 @@
 package com.songguomusic.app.ui.components
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -44,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -219,12 +224,31 @@ internal fun SongDownloadFlowModals(
     glassColor: Color,
     viewModel: SongDownloadFlowViewModel,
 ) {
+    val context = LocalContext.current
     val location by viewModel.location.collectAsStateWithLifecycle()
     val defaultQuality by viewModel.defaultDownloadQuality.collectAsStateWithLifecycle()
     val effectiveSvip by viewModel.effectiveNeteaseSvipActive.collectAsStateWithLifecycle()
     val dedicatedActive by viewModel.isDedicatedPlaybackActive.collectAsStateWithLifecycle()
+    var pendingPermissionQuality by remember { mutableStateOf<PlaybackQuality?>(null) }
     val pickDirectory = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) viewModel.setCustomDownloadTree(uri)
+    }
+    val requestLegacyWritePermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val quality = pendingPermissionQuality
+        pendingPermissionQuality = null
+        if (granted && quality != null) {
+            viewModel.selectQuality(quality)
+        } else if (!granted) {
+            AppNoticeCenter.post("Android 8–9 写入默认目录需存储权限，也可在上方选择自定义目录", failure = true)
+        }
+    }
+
+    LaunchedEffect(viewModel.pendingSongs) {
+        if (viewModel.pendingSongs == null) {
+            pendingPermissionQuality = null
+        }
     }
 
     viewModel.pendingSongs?.let { songs ->
@@ -236,9 +260,22 @@ internal fun SongDownloadFlowModals(
             dedicatedSourceActive = dedicatedActive,
             location = location,
             glassColor = glassColor,
-            onSelectQuality = viewModel::selectQuality,
+            onSelectQuality = { quality ->
+                val needsLegacyWritePermission = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                    location is DownloadLocation.DefaultMediaStore &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+                if (needsLegacyWritePermission) {
+                    pendingPermissionQuality = quality
+                    requestLegacyWritePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                } else {
+                    viewModel.selectQuality(quality)
+                }
+            },
             onChangeLocation = { pickDirectory.launch(null) },
-            onDismiss = viewModel::dismissSheet,
+            onDismiss = {
+                pendingPermissionQuality = null
+                viewModel.dismissSheet()
+            },
         )
     }
     viewModel.pendingConflict?.let { conflict ->

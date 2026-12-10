@@ -42,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -112,22 +113,36 @@ fun DownloadManagerScreen(
     playbackGlassColor: Color = Color(0xFF33573E),
     viewModel: DownloadManagerViewModel = hiltViewModel(),
 ) {
-    val tasks by viewModel.tasks.collectAsStateWithLifecycle()
+    val tasksState = viewModel.tasks.collectAsStateWithLifecycle()
+    val tasks = tasksState.value
     val missingFileTaskIds by viewModel.missingFileTaskIds.collectAsStateWithLifecycle()
     val location by viewModel.location.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
+    val completedFileKeys by remember {
+        derivedStateOf {
+            tasksState.value
+                .asSequence()
+                .filter { it.status == DownloadTaskStatus.COMPLETED }
+                .associate { it.taskId to it.savedUri }
+        }
+    }
+    var lastRefreshedKeys by remember { mutableStateOf<Map<String, String?>?>(null) }
 
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                lastRefreshedKeys = completedFileKeys
                 viewModel.refreshFileAvailability()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(tasks) {
-        viewModel.refreshFileAvailability()
+    LaunchedEffect(completedFileKeys) {
+        if (lastRefreshedKeys != completedFileKeys) {
+            lastRefreshedKeys = completedFileKeys
+            viewModel.refreshFileAvailability()
+        }
     }
 
     val palette = animateListeningCardPalette(
