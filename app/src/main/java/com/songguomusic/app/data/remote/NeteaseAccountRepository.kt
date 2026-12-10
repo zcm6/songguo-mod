@@ -133,7 +133,9 @@ data class NeteaseSessionProfile(
 data class NeteaseSession(
     val profile: NeteaseSessionProfile,
     internal val cookie: String,
-)
+) {
+    override fun toString(): String = "NeteaseSession(userId=${profile.userId})"
+}
 
 @Serializable
 data class RemotePlaylist(
@@ -339,7 +341,12 @@ class NeteaseAccountRepository @Inject constructor(
         return QrLoginTicket(key, "https://music.163.com/login?codekey=$key")
     }
 
-    suspend fun checkQrLogin(ticket: QrLoginTicket): QrLoginResult {
+    suspend fun checkQrLogin(ticket: QrLoginTicket): QrLoginResult = checkQrLogin(ticket, ::saveSession)
+
+    internal suspend fun checkQrLogin(
+        ticket: QrLoginTicket,
+        persist: suspend (String, NeteaseSessionProfile) -> Unit,
+    ): QrLoginResult {
         val response = cryptoClient.check(ticket.key)
         val body = response.body
         return when (body.code) {
@@ -359,7 +366,7 @@ class NeteaseAccountRepository @Inject constructor(
                 val baseProfile = fetchProfile(cookie) ?: fallback
                 val profile = refreshProfileSvip(cookie, baseProfile)
                 if (profile.userId <= 0) return QrLoginResult.Failed("登录成功，账号资料仍在同步，请重新打开登录页")
-                saveSession(cookie, profile)
+                persist(cookie, profile)
                 QrLoginResult.Success(profile)
             }
             else -> QrLoginResult.Failed(body.message.ifBlank { "登录失败（${body.code}）" })
@@ -1629,6 +1636,20 @@ class NeteaseAccountRepository @Inject constructor(
 
 
 
+    internal suspend fun playbackProfile(cookie: String, previous: NeteaseSessionProfile? = null): NeteaseSessionProfile? {
+        val result = api.account(cookie)
+        if (result.code == 301 || result.code == 401) return null
+        check(result.code == 200) { "网易云账号资料暂时不可用" }
+        val profile = result.profile?.takeIf { it.userId > 0 } ?: return null
+        return refreshProfileSvip(cookie, profile.toSessionProfile(result.account, previous))
+    }
+
+    internal suspend fun downloadUrl(id: Long, level: String, encode: String, immerse: String?, cookie: String?) =
+        cryptoClient.download(id, level, encode, immerse, cookie)
+
+    internal suspend fun eapiUrl(ids: String, level: String, encodeType: String, immerse: String?, cookie: String?): NeteasePlaybackResponse =
+        cryptoClient.playback(ids, level, encodeType, immerse, cookie)
+
     private suspend fun fetchProfile(
         cookie: String,
         previous: NeteaseSessionProfile? = null,
@@ -1970,6 +1991,32 @@ private class NeteaseCryptoClient(
         json.decodeFromString(body)
     }
 
+    suspend fun playback(ids: String, level: String, encodeType: String, immerse: String?, cookie: String?): NeteasePlaybackResponse =
+        withContext(Dispatchers.IO) {
+            val payload = buildJsonObject {
+                put("ids", JsonPrimitive(ids))
+                put("level", JsonPrimitive(level))
+                put("encodeType", JsonPrimitive(encodeType))
+                immerse?.let { put("immerseType", JsonPrimitive(it)) }
+            }
+            json.decodeFromString(eapiPost("/api/song/enhance/player/url/v1", payload, cookie, androidClient = true).first)
+        }
+
+    suspend fun download(id: Long, level: String, encode: String, immerse: String?, cookie: String?): NeteasePlaybackData? =
+        withContext(Dispatchers.IO) {
+            val payload = buildJsonObject {
+                put("id", JsonPrimitive(id))
+                put("level", JsonPrimitive(level))
+                put("encodeType", JsonPrimitive(encode))
+                immerse?.let { put("immerseType", JsonPrimitive(it)) }
+            }
+            val reply = json.parseToJsonElement(eapiPost("/api/song/enhance/download/url/v1", payload, cookie, true).first) as JsonObject
+            val data = reply["data"] as? JsonObject ?: return@withContext null
+            if ((reply["code"] as? JsonPrimitive)?.content != "200" ||
+                (data["isTrial"] as? JsonPrimitive)?.content in setOf("true", "1")) return@withContext null
+            json.decodeFromJsonElement(NeteasePlaybackData.serializer(), data)
+        }
+
     private fun eapiPost(
         path: String,
         payload: JsonObject,
@@ -2112,8 +2159,7 @@ private class NeteaseCryptoClient(
 }
 
 /** Cookie 只以 AES/GCM 密文落盘；密钥由 Android Keystore 持有且不可导出。 */
-internal class NeteaseSessionCrypto {
-    private val alias = "songguo_netease_session_v1"
+internal class NeteaseSessionCrypto(private val alias: String = "songguo_netease_session_v1") {
     private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
     fun encrypt(value: String): String {

@@ -205,6 +205,7 @@ internal class PlaybackAuthorizationScope(
     privateEnabled: Boolean,
     privateAccount: String?,
     privateCookie: String?,
+    dedicated: Boolean = false,
 ) {
     private val proof: ByteArray = MessageDigest.getInstance("SHA-256").run {
         update(playbackScopeNonce)
@@ -219,6 +220,7 @@ internal class PlaybackAuthorizationScope(
         field("playback-auth-scope-v1")
         field(primaryAccount); field(primaryCookie); field(primarySvip?.toString())
         field(privateEnabled.toString()); field(privateAccount); field(privateCookie)
+        field(dedicated.toString())
         digest()
     }
 
@@ -252,7 +254,8 @@ internal class PlaybackRequestIdentity(
 internal fun pinnedNeteaseTransportCookie(cookie: String?): String = cookie.orEmpty()
 
 internal const val PRIVATE_PLAYBACK_MARKER = "private_playback_account"
-internal val Song.usesPrivatePlaybackAccount: Boolean get() = platformData[PRIVATE_PLAYBACK_MARKER] == "1"
+internal val Song.usesDedicatedPlaybackAccount: Boolean get() = platformData[PRIVATE_PLAYBACK_MARKER] == "dedicated"
+internal val Song.usesPrivatePlaybackAccount: Boolean get() = usesDedicatedPlaybackAccount || platformData[PRIVATE_PLAYBACK_MARKER] == "1"
 internal fun Song.withoutAccountPlaybackResolution(): Song = copy(remoteStreamUrl = null, isTrial = false,
     platformData = platformData.filterKeys { !it.startsWith("playback_") && !it.startsWith("netease_quality_catalog_") &&
         it != "netease_play_quality_level" && it != PRIVATE_PLAYBACK_MARKER })

@@ -34,6 +34,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.withLock
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** 在线音源仓库：封装搜索与歌词获取逻辑 */
@@ -46,6 +47,7 @@ class RemoteMusicRepository @Inject constructor(
     private val spotifyRepository: SpotifyRepository,
     private val settingsRepository: SettingsRepository,
     private val privateAccounts: PrivatePlaybackAccounts,
+    private val dedicatedAccounts: NeteasePlaybackAccountRepository,
     private val platformAccounts: PlatformAccountRepository,
     private val musicPlugins: MusicPluginRepository,
     private val networkQualityAdvisor: NetworkQualityAdvisor,
@@ -155,6 +157,7 @@ class RemoteMusicRepository @Inject constructor(
         val primarySvip: Boolean?,
         val privateEnabled: Boolean,
         val privateCredential: PrivatePlaybackCredential?,
+        val dedicated: Boolean,
     ) {
         override fun toString(): String = "PlaybackResolutionSnapshot(redacted)"
     }
@@ -220,6 +223,55 @@ class RemoteMusicRepository @Inject constructor(
         )
     }
 
+    private val downloadPacing = kotlinx.coroutines.sync.Mutex()
+    private var nextDownloadRequestMs = 0L
+
+    internal class DownloadGrant(val data: NeteasePlaybackData, val identity: PlaybackRequestIdentity)
+
+    internal suspend fun requireCurrentGrant(song: Song, quality: PlaybackQuality, grant: DownloadGrant) {
+        check(capturePlaybackSnapshot(song, quality).identity == grant.identity) { "账号已变更，请重新下载" }
+    }
+
+    /** Only the provider's download grant can produce a public file. */
+    internal suspend fun resolveDownload(song: Song, quality: PlaybackQuality): DownloadGrant {
+        require(song.source == MusicSource.NETEASE && !song.isTrial) { "试听片段无法下载" }
+        val snapshot = capturePlaybackSnapshot(song, quality)
+        var best: NeteasePlaybackData? = null
+        var bestRank = 0
+        for ((index, candidate) in playbackQualityFallbackChain(song.source, quality).withIndex()) {
+            if (candidate.rank <= bestRank) break
+            downloadPacing.withLock {
+                val nowMs = System.nanoTime() / 1_000_000L
+                kotlinx.coroutines.delay((nextDownloadRequestMs - nowMs).coerceAtLeast(0L))
+                nextDownloadRequestMs = System.nanoTime() / 1_000_000L + 220L
+            }
+            val data = try {
+                requestNeteasePlayback(
+                    ids = "[${song.id}]",
+                    requestedQuality = quality,
+                    candidate = candidate,
+                    fallbackIndex = index,
+                    cookie = snapshot.primaryCookie,
+                    pinAnonymousCookie = true,
+                ).originalPlaybackFor(song.id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+            if (!data.isFullDownloadFor(song.id)) continue
+            val resolvedRank = inferPlaybackQuality(data.level, data.br, candidate).rank
+            if (resolvedRank > bestRank) {
+                best = data
+                bestRank = resolvedRank
+            }
+            if (resolvedRank >= candidate.rank) break
+        }
+        val grant = DownloadGrant(checkNotNull(best) { "该歌曲暂无可下载的完整音频（试听片段已拦截）" }, snapshot.identity)
+        requireCurrentGrant(song, quality, grant)
+        return grant
+    }
+
     private suspend fun effectiveRequestedQuality(
         source: MusicSource,
         qualityOverride: PlaybackQuality?,
@@ -234,11 +286,13 @@ class RemoteMusicRepository @Inject constructor(
 
     private suspend fun capturePlaybackSnapshot(song: Song, qualityOverride: PlaybackQuality?): PlaybackResolutionSnapshot {
         val isNetease = song.source == MusicSource.NETEASE
-        val activeNetease = if (isNetease) accountRepository.session.first() else null
+        val netease = if (isNetease) dedicatedAccounts.playbackSession() else null
+        val dedicated = netease?.dedicated == true
+        val activeNetease = netease?.account
         val activePlatform = if (!isNetease) platformAccounts.session(song.source).first() else null
         val primarySvip = activeNetease?.profile?.takeIf(NeteaseSessionProfile::svipKnown)?.svipActive
         val privateEnabled = settingsRepository.privatePlaybackAccountEnabled.first()
-        val privateCredential = if (privateEnabled) withContext(Dispatchers.IO) {
+        val privateCredential = if (privateEnabled && !dedicated) withContext(Dispatchers.IO) {
             privateAccounts.credential(song.source)
         } else null
         val quality = effectiveRequestedQuality(song.source, qualityOverride)
@@ -250,9 +304,9 @@ class RemoteMusicRepository @Inject constructor(
         val primaryCookie = if (isNetease) activeNetease?.cookie else null
         val identity = PlaybackRequestIdentity(clean, quality, qualityOverride != null,
             PlaybackAuthorizationScope(primaryAccount, primaryCookie, primarySvip, privateEnabled,
-                privateCredential?.userId, privateCredential?.cookie))
+                privateCredential?.userId, privateCredential?.cookie, dedicated))
         return PlaybackResolutionSnapshot(identity, primaryAccount, primaryCookie, primarySvip,
-            privateEnabled, privateCredential)
+            privateEnabled, privateCredential, dedicated)
     }
 
     private suspend fun resolvePlaybackUncoordinated(
@@ -264,6 +318,30 @@ class RemoteMusicRepository @Inject constructor(
         val clean = if (song.usesPrivatePlaybackAccount) song.withoutAccountPlaybackResolution()
             else song.copy(remoteStreamUrl = null)
         val primary = resolvePrimaryPlayback(clean, qualityOverride, snapshot)
+        if (snapshot?.dedicated == true) {
+            val playable = primary.song
+            if (playable != null) {
+                return primary.copy(song = playable.copy(platformData = playable.platformData + (PRIVATE_PLAYBACK_MARKER to "dedicated")))
+            }
+            if (dedicatedAccounts.status.value == DedicatedPlaybackAccountStatus.EXPIRED) {
+                val mainSession = accountRepository.session.first()
+                val fallback = resolveNeteasePlayback(
+                    song = clean,
+                    requestedQuality = snapshot.identity.quality,
+                    strictQuality = qualityOverride != null,
+                    cookie = mainSession?.cookie,
+                    svipActive = mainSession?.knownSvip(),
+                    pinAnonymousCookie = true,
+                )
+                return if (fallback.song != null) {
+                    val note = listOfNotNull("专属音源已失效，已暂用当前账号播放", fallback.message).joinToString("；")
+                    fallback.copy(message = note)
+                } else {
+                    primary.copy(message = "专属音源已失效，请在设置中重新登录")
+                }
+            }
+            return primary
+        }
         return resolvePrivatePlaybackFallback(clean, enabled, primary) {
             val credential = (if (snapshot != null) snapshot.privateCredential else privateAccounts.credential(song.source))
                 ?: return@resolvePrivatePlaybackFallback null
@@ -558,7 +636,7 @@ class RemoteMusicRepository @Inject constructor(
     /** Read-only stream-wise: refresh menus for restored sessions without replacing or playing audio. */
     suspend fun refreshPlaybackAvailability(song: Song): Song =
         if (song.source == MusicSource.NETEASE) {
-            inspectNeteasePlaybackAvailability(song, accountRepository.cookieOrNull())
+            inspectNeteasePlaybackAvailability(song, dedicatedAccounts.playbackSession().account?.cookie)
         } else song
 
     /** 只访问 LRCLIB，不再隐式转到网易云；供本地歌曲使用。 */
@@ -618,7 +696,7 @@ class RemoteMusicRepository @Inject constructor(
                     endpoint = "xeapi",
                     authPresent = cookie != null,
                 )
-                return response
+                return checkPlaybackSession(response, cookie)
             }
         } catch (error: Throwable) {
             if (error is CancellationException) throw error
@@ -629,6 +707,14 @@ class RemoteMusicRepository @Inject constructor(
                     "authPresent=${cookie != null} result=transport_error " +
                     "errorClass=${error.javaClass.simpleName}",
             )
+        }
+        try {
+            val response = accountRepository.eapiUrl(ids, candidate.neteaseLevel(), candidate.neteaseEncodeType(), candidate.neteaseImmerseType(), cookie)
+            return checkPlaybackSession(response, cookie)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Continue with the original HTTPS endpoint using the same account snapshot.
         }
         return api.playbackUrl(
             ids = ids,
@@ -645,7 +731,13 @@ class RemoteMusicRepository @Inject constructor(
                 endpoint = "plain_fallback",
                 authPresent = cookie != null,
             )
+            checkPlaybackSession(response, cookie)
         }
+    }
+
+    private suspend fun checkPlaybackSession(response: NeteasePlaybackResponse, cookie: String?): NeteasePlaybackResponse {
+        if (cookie != null && response.code in setOf(301, 401)) dedicatedAccounts.markExpiredIfMatching(cookie)
+        return response
     }
 
     private fun logNeteaseQuality(
@@ -721,6 +813,9 @@ internal fun strictPlaybackQualityFailure(
         else -> null
     }
 }
+
+internal fun NeteasePlaybackData.isFullDownloadFor(songId: Long): Boolean =
+    id == songId && code == 200 && freeTrialInfo == null && !url.isNullOrBlank()
 
 internal fun neteaseSvipSwitchFailure(
     requested: PlaybackQuality,
