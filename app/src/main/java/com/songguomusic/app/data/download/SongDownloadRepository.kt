@@ -60,6 +60,11 @@ class SongDownloadRepository @Inject internal constructor(
     private val destinations = mutableMapOf<String, Destination>()
     private val rows = MutableStateFlow(emptyList<DownloadTask>())
     val tasks = rows.asStateFlow()
+    private val completedFileAvailability = CompletedDownloadFileAvailability(tasks) { uri ->
+        storage.isUriAccessible(Uri.parse(uri))
+    }
+    /** IDs of completed downloads whose saved file is missing or unreadable. */
+    val missingFileTaskIds: StateFlow<Set<String>> = completedFileAvailability.missingFileTaskIds
     private val batchStart = MutableStateFlow(0L)
     val activeSummary = combine(rows, batchStart) { list, since ->
         val running = list.filter { it.status in working && it.status != QUEUED }
@@ -90,8 +95,15 @@ class SongDownloadRepository @Inject internal constructor(
         }.getOrDefault(emptyList())
         if (loaded.isEmpty()) return
         controls.withLock {
-            if (rows.value.isEmpty()) rows.value = loaded
+            completedFileAvailability.updateCompletedTasks {
+                if (rows.value.isEmpty()) rows.value = loaded
+            }
         }
+    }
+
+    /** Rechecks saved files for changes made outside the app. */
+    suspend fun refreshCompletedFileAvailability() {
+        completedFileAvailability.refresh()
     }
 
     private fun scheduleHistorySave() {
@@ -236,14 +248,16 @@ class SongDownloadRepository @Inject internal constructor(
             withContext(NonCancellable) {
                 update(id) { it.copy(status = SAVING) }
                 val saved = storage.save(target.location, name, tagged, target.overwrite) { uri, replaced ->
-                    rows.update { list -> list.map { task ->
-                        when {
-                            task.taskId == id -> task.copy(status = COMPLETED, savedUri = uri.toString(),
-                                savedDisplayPath = target.location.displayPath + "/" + name, updatedAtMs = System.currentTimeMillis())
-                            replaced != null && task.savedUri == replaced.toString() -> task.copy(savedUri = null)
-                            else -> task
-                        }
-                    } }
+                    completedFileAvailability.updateCompletedTasks {
+                        rows.update { list -> list.map { task ->
+                            when {
+                                task.taskId == id -> task.copy(status = COMPLETED, savedUri = uri.toString(),
+                                    savedDisplayPath = target.location.displayPath + "/" + name, updatedAtMs = System.currentTimeMillis())
+                                replaced != null && task.savedUri == replaced.toString() -> task.copy(savedUri = null)
+                                else -> task
+                            }
+                        } }
+                    }
                     scheduleHistorySave()
                 }
                 if (saved == null) update(id) { it.copy(status = CANCELLED, errorMessage = "已跳过同名文件") }
@@ -344,14 +358,18 @@ class SongDownloadRepository @Inject internal constructor(
         } }
         discardPartial(taskId)
         destinations.remove(taskId)
-        rows.update { list -> list.filterNot { it.taskId == taskId } }
+        completedFileAvailability.updateCompletedTasks {
+            rows.update { list -> list.filterNot { it.taskId == taskId } }
+        }
         scheduleHistorySave()
     }
 
     suspend fun clearCompleted() = controls.withLock {
         val ids = rows.value.filter { it.status == COMPLETED }.map { it.taskId }.toSet()
         destinations.keys.removeAll(ids)
-        rows.update { list -> list.filterNot { it.taskId in ids } }
+        completedFileAvailability.updateCompletedTasks {
+            rows.update { list -> list.filterNot { it.taskId in ids } }
+        }
         scheduleHistorySave()
     }
 

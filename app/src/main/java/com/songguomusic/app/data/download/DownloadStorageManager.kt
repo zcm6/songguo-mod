@@ -19,6 +19,7 @@ import java.nio.file.StandardCopyOption
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -42,6 +43,22 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
 
     private fun root(tree: Uri) = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
     private fun legacyFolder() = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "松果SONG")
+
+    /** Opens and closes a read handle without reading the file. Call from an IO thread. */
+    fun isUriAccessible(uri: Uri): Boolean = try {
+        when (uri.scheme) {
+            "file" -> uri.path?.let { path ->
+                val file = File(path)
+                file.isFile && file.inputStream().use { true }
+            } == true
+            "content" -> resolver.openAssetFileDescriptor(uri, "r")?.use { true } == true
+            else -> false
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        false
+    }
 
     fun entries(location: DownloadLocation): Map<String, Uri> = buildMap {
         when (location) {
