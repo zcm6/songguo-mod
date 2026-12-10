@@ -26,3 +26,9 @@ private-playback-accounts.json
 Thumbs.db
 .codex-work/
 releases/
+
+# Local multi-agent collaboration docs, scripts, reports & large media (excluded from Git uploads)
+.collab/
+AGENTS.md
+docs/
+
