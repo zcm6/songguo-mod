@@ -259,6 +259,10 @@ internal fun SettingsScreen(
     contentBottomPadding: Dp = 176.dp,
     onScrollAtTopChanged: (Boolean) -> Unit = {},
     topLevelOverviewIdle: MutableState<State<Boolean>?>? = null,
+    onOpenDownloads: () -> Unit = {},
+    debugOpenCategory: SettingsCategory? = null,
+    debugOpenCategoryToken: Int = 0,
+    debugOpenDedicatedLoginToken: Int = 0,
 ) {
     val context = LocalContext.current
     val rootCardSlot = LocalRootCardSlotBridge.current.takeUnless { topLevelPage }
@@ -292,9 +296,15 @@ internal fun SettingsScreen(
         if (pluginOwnsBack) pluginViewModel.back() else expansion.close()
     }
     val appearancePrepared = rememberSettingsCategoryVisited(category == SettingsCategory.APPEARANCE)
+    val playbackPrepared = rememberSettingsCategoryVisited(category == SettingsCategory.PLAYBACK)
     val listeningPrepared = rememberSettingsCategoryVisited(category == SettingsCategory.LISTENING)
     val backupPrepared = rememberSettingsCategoryVisited(category == SettingsCategory.BACKUP)
     val updatesPrepared = rememberSettingsCategoryVisited(category == SettingsCategory.UPDATES)
+    LaunchedEffect(debugOpenCategoryToken, debugOpenCategory, pageActive) {
+        if (debugOpenCategoryToken > 0 && debugOpenCategory != null && pageActive) {
+            expansion.open(debugOpenCategory)
+        }
+    }
     var readyCategory by remember { mutableStateOf<SettingsCategory?>(null) }
     val categoryListScroll = remember { ScrollState(0) }
     if (topLevelPage && topLevelOverviewIdle != null) {
@@ -349,6 +359,16 @@ internal fun SettingsScreen(
             rememberAnimationSpeedSettingContent(
                 animationSpeed, viewModel::setAnimationSpeed, appearanceDialogsAllowed)
         } else ({})
+        val playbackDialogsAllowed = rootCardInteractive && expansion.isDetailInteractive &&
+            category == SettingsCategory.PLAYBACK && readyCategory == category
+        val playbackSourceAndDownload = if (playbackPrepared) rememberPlaybackSourceAndDownloadSections(
+            palette = palette,
+            buttonContainerColor = updateButtonContainerColor,
+            buttonBorderColor = updateButtonBorderColor,
+            showDialogs = playbackDialogsAllowed,
+            onOpenDownloads = onOpenDownloads,
+            debugOpenLoginToken = debugOpenDedicatedLoginToken,
+        ) else null
         val listeningRecordContent: @Composable () -> Unit = if (listeningPrepared) rememberListeningRecordSectionContent(
             palette, updateButtonContainerColor, updateButtonBorderColor)
             else ({})
@@ -423,16 +443,11 @@ internal fun SettingsScreen(
             settingsSection(selectedCategory, "animation-speed", 12.dp) {
                 animationSpeedContent()
             }
-            settingsSection(selectedCategory, "private-playback", 12.dp) {
-                val privatePlaybackEnabled by viewModel.privatePlaybackEnabled.collectAsStateWithLifecycle()
-                PlaybackSettingSwitch(
-                    title = "神奇的松果之力",
-                    checked = privatePlaybackEnabled && viewModel.privatePlaybackSources.isNotEmpty(),
-                    tag = "settings_private_playback_account",
-                    palette = palette,
-                    onChange = viewModel::setPrivatePlaybackEnabled,
-                    enabled = viewModel.privatePlaybackSources.isNotEmpty(),
-                )
+            settingsSection(selectedCategory, "dedicated-netease-source", 12.dp) {
+                playbackSourceAndDownload?.dedicatedSourceCard?.invoke()
+            }
+            settingsSection(selectedCategory, "song-download", 12.dp) {
+                playbackSourceAndDownload?.songDownloadCard?.invoke()
             }
             if (selectedCategory == SettingsCategory.PLAYBACK) {
                 val playbackSettings by viewModel.playbackInterruptionSettings.collectAsStateWithLifecycle()

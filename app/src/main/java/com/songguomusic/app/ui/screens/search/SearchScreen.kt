@@ -63,6 +63,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.PlaylistAdd
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -169,6 +170,7 @@ import com.songguomusic.app.player.PlayerController
 import com.songguomusic.app.ui.components.AppNoticeCenter
 import com.songguomusic.app.ui.components.ArtworkImage
 import com.songguomusic.app.ui.components.LiquidGlassDropdownMenu
+import com.songguomusic.app.ui.components.LocalSongDownloadRequest
 import com.songguomusic.app.ui.components.LocalGlassMenuImmediate
 import com.songguomusic.app.ui.components.GlassDropdownMenuItem as DropdownMenuItem
 import com.songguomusic.app.ui.components.MusicSourceMark
@@ -2210,7 +2212,9 @@ private fun SearchSongRow(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (onAddToPlaylist != null || song.source == MusicSource.KUGOU) {
+            val downloadRequest = LocalSongDownloadRequest.current
+            val canDownload = song.source == MusicSource.NETEASE && downloadRequest != null
+            if (onAddToPlaylist != null || song.source == MusicSource.KUGOU || canDownload) {
                 Box {
                     val menuKey = "search-song-actions:${LocalSurfaceOwner.current}:${song.stableKey}"
                     val source = rememberSurfaceVisual()
@@ -2228,6 +2232,17 @@ private fun SearchSongRow(
                         sourceShadowElevationDp = 0f, songRowFluidMorph = true, referenceChildCards = true) {
                         if (song.source == MusicSource.KUGOU) {
                             CatalogSongCommentsMenuItem(song, onDismiss = { menuExpanded = false })
+                        }
+                        if (canDownload) {
+                            DropdownMenuItem(
+                                text = { Text("下载歌曲") },
+                                leadingIcon = { Icon(Icons.Rounded.Download, null) },
+                                modifier = Modifier.testTag("search_song_download"),
+                                onClick = {
+                                    menuExpanded = false
+                                    downloadRequest(listOf(song))
+                                },
+                            )
                         }
                         if (onAddToPlaylist != null) {
                             DropdownMenuItem(

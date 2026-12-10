@@ -13,6 +13,7 @@ import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.QueueMusic
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -106,6 +107,8 @@ internal fun PlaylistBatchBar(
     canPlay: Boolean, onPlayAll: () -> Unit, busy: Boolean = false,
     canRemove: Boolean,
     onPlayNext: () -> Unit, onCollect: () -> Unit, onRemove: () -> Unit = {},
+    onDownload: (() -> Unit)? = null,
+    onDownloadAll: (() -> Unit)? = null,
     removeFromFavorites: Boolean = false,
 ) {
     val entry = LocalViewModelStoreOwner.current as? NavBackStackEntry
@@ -126,7 +129,7 @@ internal fun PlaylistBatchBar(
     val showBatchControls by remember { derivedStateOf { progress.value > .12f } }
     val actionInset = PageCardMetrics.HorizontalPadding - PageHeaderMetrics.ButtonSurfaceInset
     val touchSize = PageHeaderMetrics.TouchSize
-    val actionCount = if (canRemove) 3 else 2
+    val actionCount = 2 + (if (onDownload != null) 1 else 0) + (if (canRemove) 1 else 0)
     val density = LocalDensity.current
     val source = LocalGlassBackgroundBackdrop.current
     val dark = !LocalGlassDarkInk.current
@@ -158,6 +161,24 @@ internal fun PlaylistBatchBar(
                 .then(if (active || !nearClosed) Modifier.clearAndSetSemantics { } else Modifier),
                 verticalAlignment = Alignment.CenterVertically) {
                 PlaylistPlayAllControl(countLabel, canPlay && !active && nearClosed, onPlayAll)
+                if (onDownloadAll != null) {
+                    Box(
+                        Modifier.size(touchSize),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            Modifier.matchParentSize().padding(PageHeaderMetrics.ButtonSurfaceInset)
+                                .clearLiquidGlass(CircleShape, role = com.songguomusic.app.ui.glass.UiLayerSpec.FloatingControlRole),
+                        )
+                        PlaylistBatchIcon(
+                            icon = Icons.Rounded.Download,
+                            label = "下载歌单",
+                            tag = "playlist_download_all",
+                            enabled = nearClosed && visibleSongs.isNotEmpty() && !busy,
+                            onClick = onDownloadAll,
+                        )
+                    }
+                }
             }
             ProvideSongChromePlaybackMaterial(source = source, dark = dark, reducedMotion = !motion.spatialMotionEnabled) {
                 PlaylistBatchGlass(frame, Modifier.matchParentSize())
@@ -216,6 +237,8 @@ internal fun PlaylistBatchBar(
                         enableActions, onPlayNext, iconSize)
                     PlaylistBatchIcon(Icons.Filled.PlaylistAdd, "收藏到歌单", "playlist_batch_collect",
                         enableActions, onCollect, iconSize, trackSource = true)
+                    if (onDownload != null) PlaylistBatchIcon(Icons.Rounded.Download, "下载所选",
+                        "playlist_batch_download", enableActions, onDownload, iconSize)
                     if (canRemove) PlaylistBatchIcon(Icons.Filled.DeleteOutline,
                         if (removeFromFavorites) "取消收藏" else "删除", "playlist_batch_remove",
                         enableActions, onRemove, iconSize, trackSource = removeFromFavorites)

@@ -1,6 +1,7 @@
 package com.songguomusic.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
@@ -11,6 +12,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.core.content.ContextCompat
 import androidx.core.view.doOnPreDraw
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.prefs.AnimationSpeed
 import com.songguomusic.app.data.prefs.FontColorPreference
@@ -25,6 +29,20 @@ class MainActivity : ComponentActivity() {
     @Inject lateinit var settingsRepository: SettingsRepository
     @Inject lateinit var mainActivityStartState: MainActivityStartState
     private val refreshRateController by lazy { WindowRefreshRateController(window) }
+    private var debugRoute by mutableStateOf<String?>(null)
+    private var debugRouteToken by mutableIntStateOf(0)
+    private var debugSkipOnboarding by mutableStateOf(false)
+
+    private fun captureDebugIntent(intent: Intent?) {
+        if (!BuildConfig.DEBUG || intent == null) return
+        val route = intent.getStringExtra("song.debug.route")?.takeIf(String::isNotBlank)
+        val skip = intent.getBooleanExtra("song.debug.skip_onboarding", false)
+        if (skip) debugSkipOnboarding = true
+        if (route != null) {
+            debugRoute = route
+            debugRouteToken++
+        }
+    }
 
     override fun dump(prefix: String, fd: java.io.FileDescriptor?, writer: java.io.PrintWriter, args: Array<out String>?) {
         super.dump(prefix, fd, writer, args)
@@ -38,6 +56,7 @@ class MainActivity : ComponentActivity() {
         androidx.activity.ActivityFlags.isOnBackPressedLifecycleOrderMaintained = false
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        captureDebugIntent(intent)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             // Edge-to-edge 底部由 Compose 自己绘制，禁止系统补一层导航栏对比色矩形。
             window.isNavigationBarContrastEnforced = false
@@ -57,9 +76,18 @@ class MainActivity : ComponentActivity() {
                 AppRoot(
                     measureHomeStartup = savedInstanceState == null,
                     motionSettingsReady = animationSpeed != null && fontColor != null,
+                    debugRoute = if (BuildConfig.DEBUG) debugRoute else null,
+                    debugRouteToken = if (BuildConfig.DEBUG) debugRouteToken else 0,
+                    debugSkipOnboarding = BuildConfig.DEBUG && debugSkipOnboarding,
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureDebugIntent(intent)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

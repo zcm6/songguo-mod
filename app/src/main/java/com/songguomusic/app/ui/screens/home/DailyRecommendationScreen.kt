@@ -78,6 +78,7 @@ import com.songguomusic.app.data.remote.withNeteaseAvailabilityFrom
 import com.songguomusic.app.player.PlayerController
 import com.songguomusic.app.player.collectionPlaybackStartIndex
 import com.songguomusic.app.ui.components.AccountPlaylistSongRow
+import com.songguomusic.app.ui.components.LocalSongDownloadRequest
 import com.songguomusic.app.ui.components.PageCardMetrics
 import com.songguomusic.app.ui.components.paintOnlyRetiringScene
 import com.songguomusic.app.ui.components.NeteaseAddToPlaylistDialog
@@ -744,6 +745,7 @@ fun DailyRecommendationScreen(
                 )
     
                 if (!displayShelf) Box(Modifier.fillMaxWidth().playlistWallHeaderCollapseSpace(LocalPlaylistHeaderCollapse.current))
+                val dailyDownloadRequest = LocalSongDownloadRequest.current
                 if (batchAvailable && loggedIn && !displayShelf) PlaylistBatchBar(
                     selection = selection,
                     visibleSongs = visibleSongs,
@@ -763,6 +765,18 @@ fun DailyRecommendationScreen(
                             viewModel.loadWritableBatchPlaylists(it)
                         }
                     },
+                    onDownload = if (viewModel.source == MusicSource.NETEASE && dailyDownloadRequest != null) {
+                        {
+                            val picked = selection.selectedSongs(songs)
+                            if (picked.isNotEmpty()) {
+                                dailyDownloadRequest(picked)
+                                selection.finish()
+                            }
+                        }
+                    } else null,
+                    onDownloadAll = if (viewModel.source == MusicSource.NETEASE && dailyDownloadRequest != null) {
+                        { dailyDownloadRequest(songs) }
+                    } else null,
                 )
     
                 when {

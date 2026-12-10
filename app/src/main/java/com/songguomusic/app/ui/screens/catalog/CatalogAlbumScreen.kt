@@ -37,8 +37,10 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.model.CatalogAlbum
+import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.ui.components.GlassIconButton
+import com.songguomusic.app.ui.components.LocalSongDownloadRequest
 import com.songguomusic.app.ui.components.PageHeaderMetrics
 import com.songguomusic.app.ui.components.LocalCoverBackdrop
 import com.songguomusic.app.ui.components.LocalGlassBackgroundBackdrop
@@ -146,6 +148,7 @@ fun CatalogAlbumScreen(
             category = com.songguomusic.app.util.CoverSaveCategory.ALBUM,
             palette = palette,
         )
+        val albumDownloadRequest = LocalSongDownloadRequest.current
         Column(Modifier.weight(1f).fillMaxWidth().statusBarsPadding()) {
             PlaylistDetailTopBar(
                 searchActive = false,
@@ -157,11 +160,14 @@ fun CatalogAlbumScreen(
                 modifier = Modifier.testTag("catalog_album_topbar"),
                 showSearch = false,
                 glassControls = true,
-                overflowActions = listOf(
-                    PlaylistOverflowAction("随机播放", enabled = canPlay, onClick = shuffle),
-                    coverSave.overflowAction,
-                    PlaylistOverflowAction("重新加载", enabled = !profileLoading, onClick = viewModel::reload),
-                ),
+                overflowActions = buildList {
+                    add(PlaylistOverflowAction("随机播放", enabled = canPlay, onClick = shuffle))
+                    if (album?.source == MusicSource.NETEASE && albumDownloadRequest != null) {
+                        add(PlaylistOverflowAction("下载专辑", enabled = songs.items.isNotEmpty() && !playbackBusy, onClick = { albumDownloadRequest(songs.items) }))
+                    }
+                    add(coverSave.overflowAction)
+                    add(PlaylistOverflowAction("重新加载", enabled = !profileLoading, onClick = viewModel::reload))
+                },
             )
             if (album == null) {
                 PlaylistGlassListCard(palette, Modifier.weight(1f)

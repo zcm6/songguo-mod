@@ -789,6 +789,8 @@ internal fun RemotePlaylistDetailScaffold(
     onBatchPlayNext: () -> Unit,
     onBatchCollect: () -> Unit,
     onBatchRemove: () -> Unit,
+    onBatchDownload: (() -> Unit)? = null,
+    onDownloadAll: (() -> Unit)? = null,
     loadError: String? = null,
     onRetryLoad: (() -> Unit)? = null,
     isSongFavorite: (Song) -> Boolean,
@@ -799,6 +801,7 @@ internal fun RemotePlaylistDetailScaffold(
     onToggleFavoriteSong: (Song) -> Unit,
     onAddSongToPlaylist: (Song) -> Unit,
     onRemoveSongFromCurrent: (Song) -> Unit,
+    onDownloadSong: ((Song) -> Unit)? = null,
 ) {
     val prewarmContext = LocalContext.current.applicationContext
     val prewarmKeys = remember(songs) { songs.take(16).map { it.albumArtUri } }
@@ -899,6 +902,8 @@ internal fun RemotePlaylistDetailScaffold(
                             onPlayNext = onBatchPlayNext,
                             onCollect = onBatchCollect,
                             onRemove = onBatchRemove,
+                            onDownload = onBatchDownload,
+                            onDownloadAll = onDownloadAll,
                             removeFromFavorites = hero.favorite,
                         )
                         PlaylistGlassListCard(
@@ -950,6 +955,7 @@ internal fun RemotePlaylistDetailScaffold(
                                                 onToggleFavorite = { onToggleFavoriteSong(song) },
                                                 onAddToPlaylist = { onAddSongToPlaylist(song) },
                                                 onRemoveFromCurrent = { onRemoveSongFromCurrent(song) },
+                                                onDownload = onDownloadSong?.let { fn -> { fn(song) } },
                                             )
                                         }
                                         }

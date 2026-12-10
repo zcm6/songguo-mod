@@ -19,6 +19,7 @@ import com.songguomusic.app.data.repository.PlaylistRepository
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.prefs.EmilyVisualSettings
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
+import com.songguomusic.app.data.remote.NeteasePlaybackAccountRepository
 import com.songguomusic.app.data.remote.NeteaseCommentPage
 import com.songguomusic.app.data.remote.NeteaseCommentReply
 import com.songguomusic.app.data.remote.NeteaseCommentSort
@@ -100,6 +101,7 @@ class NowPlayingViewModel @Inject constructor(
     private val playlistRepository: PlaylistRepository,
     private val favoriteDao: FavoriteDao,
     private val neteaseAccountRepository: NeteaseAccountRepository,
+    private val neteasePlaybackAccountRepository: NeteasePlaybackAccountRepository,
     private val platformAccountRepository: PlatformAccountRepository,
     private val settingsRepository: SettingsRepository,
     @ApplicationContext private val context: Context,
@@ -121,7 +123,7 @@ class NowPlayingViewModel @Inject constructor(
     val playbackQualityPreferences = playerController.playbackQualityPreferences
     val qualitySwitching = playerController.qualitySwitching
     /** `null` means the account membership endpoint has not answered authoritatively yet. */
-    val neteaseSvipActive: StateFlow<Boolean?> = neteaseAccountRepository.svipActive
+    val neteaseSvipActive: StateFlow<Boolean?> = neteasePlaybackAccountRepository.effectiveNeteaseSvipActive
     val neteaseLikedSongIds = neteaseAccountRepository.likedSongIds
 
     val playlists: StateFlow<List<PlaylistEntity>> = playlistRepository.playlists
@@ -213,6 +215,7 @@ class NowPlayingViewModel @Inject constructor(
         viewModelScope.launch {
             kotlinx.coroutines.delay(450L)
             runCatching { neteaseAccountRepository.refreshSvipStatus() }
+            runCatching { neteasePlaybackAccountRepository.refreshSessionAndSvip() }
         }
         viewModelScope.launch {
             neteaseAccountRepository.session.map { it?.profile?.userId }.distinctUntilChanged().collectLatest { account ->

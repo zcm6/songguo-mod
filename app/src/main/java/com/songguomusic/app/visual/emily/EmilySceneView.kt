@@ -38,6 +38,7 @@ import com.songguomusic.app.visual.immersive.StagePipelineDiagnostics
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.requestedPlaybackQuality
 import com.songguomusic.app.data.model.resolvedPlaybackQuality
+import com.songguomusic.app.data.remote.usesDedicatedPlaybackAccount
 import com.songguomusic.app.data.remote.usesPrivatePlaybackAccount
 import com.songguomusic.app.player.EmilyPcmBridge
 import com.songguomusic.app.player.SpectrumProcessor
@@ -583,7 +584,8 @@ class EmilySceneView(
         if (!analysisCurrent(source)) return null
         val authority = currentAnalysisAuthority() ?: return null
         val input = analysisSongSnapshot?.takeIf { it.song === song } ?: return null
-        input.song.takeIf { it.stableKey == source.key && !it.isLocal && !it.usesPrivatePlaybackAccount &&
+        input.song.takeIf { it.stableKey == source.key && !it.isLocal &&
+            (!it.usesPrivatePlaybackAccount || it.usesDedicatedPlaybackAccount) &&
             it.source.name in authority.knownSources && it.externalPlaybackUri == null &&
             it.remoteStreamUrl == source.uri.toString() && it.resolvedPlaybackQuality != null } ?: return null
         return VerifiedAnalysisMediaStore.hash(JSONObject().apply {

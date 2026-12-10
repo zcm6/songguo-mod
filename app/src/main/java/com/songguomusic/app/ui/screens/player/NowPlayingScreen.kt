@@ -59,6 +59,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.filled.Lyrics
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tune
@@ -152,6 +153,7 @@ import com.songguomusic.app.ui.components.AddToPlaylistDialog
 import com.songguomusic.app.ui.components.CommentListIcon
 import com.songguomusic.app.ui.components.ImmersiveArtworkBackground
 import com.songguomusic.app.ui.components.LiquidGlassDropdownMenu
+import com.songguomusic.app.ui.components.LocalSongDownloadRequest
 import com.songguomusic.app.ui.components.PlayerMenuMaterialMode
 import com.songguomusic.app.ui.components.NeteaseAddToPlaylistDialog
 import com.songguomusic.app.ui.components.NeteaseCommentsSheet
@@ -1646,6 +1648,18 @@ internal fun PlayerMoreAction(
                 if (song != null) {
                     CatalogSongMenuItems(song = song, onDismiss = { onMenuChange(false) },
                         includeComments = onOpenComments == null)
+                    val downloadRequest = LocalSongDownloadRequest.current
+                    if (song.source == MusicSource.NETEASE && downloadRequest != null) {
+                        DropdownMenuItem(
+                            text = { Text("下载歌曲") },
+                            leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                            modifier = Modifier.testTag("player_more_download"),
+                            onClick = {
+                                onMenuChange(false)
+                                downloadRequest(listOf(song))
+                            },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.add_to_playlist)) },
                         opensChildSurface = true,
