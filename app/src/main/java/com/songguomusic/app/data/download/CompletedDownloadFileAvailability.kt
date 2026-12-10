@@ -1,22 +1,25 @@
 package com.songguomusic.app.data.download
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal class CompletedDownloadFileAvailability(
     private val tasks: StateFlow<List<DownloadTask>>,
+    private val scope: CoroutineScope,
     private val isUriAccessible: (String) -> Boolean,
 ) {
     private val probes = Dispatchers.IO.limitedParallelism(4)
-    private val refreshLock = Mutex()
     private val stateLock = Any()
+    private var refreshing = false
+    private var pendingRefresh: CompletableDeferred<Unit>? = null
     private val missingIds = MutableStateFlow<Set<String>>(emptySet())
     val missingFileTaskIds: StateFlow<Set<String>> = missingIds.asStateFlow()
 
@@ -26,7 +29,35 @@ internal class CompletedDownloadFileAvailability(
         publishMissingIds { it.taskId in previouslyMissing }
     }
 
-    suspend fun refresh() = refreshLock.withLock {
+    suspend fun refresh() {
+        val completed = synchronized(stateLock) {
+            if (refreshing) {
+                pendingRefresh ?: CompletableDeferred<Unit>().also { pendingRefresh = it }
+            } else {
+                refreshing = true
+                CompletableDeferred<Unit>().also { first -> scope.launch { refreshPending(first) } }
+            }
+        }
+        completed.await()
+    }
+
+    private suspend fun refreshPending(first: CompletableDeferred<Unit>) {
+        var completed = first
+        while (true) {
+            runCatching { probeCompletedFiles() }.fold(
+                onSuccess = { completed.complete(Unit) },
+                onFailure = { completed.completeExceptionally(it) },
+            )
+            completed = synchronized(stateLock) {
+                val next = pendingRefresh
+                pendingRefresh = null
+                if (next == null) refreshing = false
+                next
+            } ?: return
+        }
+    }
+
+    private suspend fun probeCompletedFiles() {
         withContext(probes) {
             val inaccessible = tasks.value.asSequence()
                 .filter { it.status == DownloadTaskStatus.COMPLETED }

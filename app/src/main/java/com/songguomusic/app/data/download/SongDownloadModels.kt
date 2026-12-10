@@ -44,7 +44,18 @@ data class DownloadTask(
     val errorMessage: String? = null,
     val createdAtMs: Long = 0L,
     val updatedAtMs: Long = 0L,
+    val destinationTreeUri: String? = null,
+    val destinationLabel: String = "",
+    val overwriteExisting: Boolean = false,
 )
+
+internal val DownloadTaskStatus.isUnfinished: Boolean
+    get() = this != DownloadTaskStatus.COMPLETED && this != DownloadTaskStatus.FAILED &&
+        this != DownloadTaskStatus.CANCELLED
+
+internal val DownloadTask.destinationLocation: DownloadLocation
+    get() = destinationTreeUri?.let { DownloadLocation.CustomTree(it, destinationLabel) }
+        ?: DownloadLocation.DefaultMediaStore()
 
 data class DownloadConflictPreview(
     val totalCount: Int,

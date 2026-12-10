@@ -27,6 +27,7 @@ import okhttp3.Call
 import okhttp3.Request
 
 sealed interface UpdateCheckResult {
+    data object CoexistenceBuild : UpdateCheckResult
     data object Throttled : UpdateCheckResult
     data object NotPublished : UpdateCheckResult
     data object UpToDate : UpdateCheckResult
@@ -46,6 +47,7 @@ class AppUpdateRepository @Inject constructor(
     @Volatile private var downloadCall: Call? = null
 
     suspend fun check(manual: Boolean): UpdateCheckResult = checkMutex.withLock {
+        if (BuildConfig.APPLICATION_ID.endsWith(".mod")) return@withLock UpdateCheckResult.CoexistenceBuild
         val now = System.currentTimeMillis()
         if (!manual && !UpdatePolicy.shouldCheckAutomatically(now, settings.lastUpdateCheckMs.first())) {
             return@withLock UpdateCheckResult.Throttled

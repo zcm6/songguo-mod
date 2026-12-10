@@ -232,42 +232,25 @@ class RemoteMusicRepository @Inject constructor(
         check(capturePlaybackSnapshot(song, quality).identity == grant.identity) { "账号已变更，请重新下载" }
     }
 
-    /** Only the provider's download grant can produce a public file. */
+    /** Resolve a fresh, full track using the selected NetEase playback account. */
     internal suspend fun resolveDownload(song: Song, quality: PlaybackQuality): DownloadGrant {
-        require(song.source == MusicSource.NETEASE && !song.isTrial) { "试听片段无法下载" }
         val snapshot = capturePlaybackSnapshot(song, quality)
-        var best: NeteasePlaybackData? = null
-        var bestRank = 0
-        for ((index, candidate) in playbackQualityFallbackChain(song.source, quality).withIndex()) {
-            if (candidate.rank <= bestRank) break
+        val data = resolveFullNeteaseDownload(song, quality) { index, candidate ->
             downloadPacing.withLock {
                 val nowMs = System.nanoTime() / 1_000_000L
                 kotlinx.coroutines.delay((nextDownloadRequestMs - nowMs).coerceAtLeast(0L))
                 nextDownloadRequestMs = System.nanoTime() / 1_000_000L + 220L
             }
-            val data = try {
-                requestNeteasePlayback(
-                    ids = "[${song.id}]",
-                    requestedQuality = quality,
-                    candidate = candidate,
-                    fallbackIndex = index,
-                    cookie = snapshot.primaryCookie,
-                    pinAnonymousCookie = true,
-                ).originalPlaybackFor(song.id)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Throwable) {
-                null
-            } ?: continue
-            if (!data.isFullDownloadFor(song.id)) continue
-            val resolvedRank = inferPlaybackQuality(data.level, data.br, candidate).rank
-            if (resolvedRank > bestRank) {
-                best = data
-                bestRank = resolvedRank
-            }
-            if (resolvedRank >= candidate.rank) break
+            requestNeteasePlayback(
+                ids = "[${song.id}]",
+                requestedQuality = quality,
+                candidate = candidate,
+                fallbackIndex = index,
+                cookie = snapshot.primaryCookie,
+                pinAnonymousCookie = true,
+            )
         }
-        val grant = DownloadGrant(checkNotNull(best) { "该歌曲暂无可下载的完整音频（试听片段已拦截）" }, snapshot.identity)
+        val grant = DownloadGrant(data, snapshot.identity)
         requireCurrentGrant(song, quality, grant)
         return grant
     }
@@ -812,6 +795,36 @@ internal fun strictPlaybackQualityFailure(
         }
         else -> null
     }
+}
+
+internal suspend fun resolveFullNeteaseDownload(
+    song: Song,
+    quality: PlaybackQuality,
+    request: suspend (fallbackIndex: Int, candidate: PlaybackQuality) -> NeteasePlaybackResponse,
+): NeteasePlaybackData {
+    require(song.source == MusicSource.NETEASE && !song.isTrial) { "试听片段无法下载" }
+    var best: NeteasePlaybackData? = null
+    var bestRank = 0
+    for ((index, candidate) in playbackQualityFallbackChain(song.source, quality).withIndex()) {
+        if (candidate.rank <= bestRank) break
+        val response = try {
+            request(index, candidate)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            continue
+        }
+        if (response.code != 200) continue
+        val data = response.originalPlaybackFor(song.id) ?: continue
+        if (!data.isFullDownloadFor(song.id)) continue
+        val resolvedRank = inferPlaybackQuality(data.level, data.br, candidate).rank
+        if (resolvedRank > bestRank) {
+            best = data
+            bestRank = resolvedRank
+        }
+        if (resolvedRank >= candidate.rank) break
+    }
+    return checkNotNull(best) { "该歌曲暂无可下载的完整音频（试听片段已拦截）" }
 }
 
 internal fun NeteasePlaybackData.isFullDownloadFor(songId: Long): Boolean =

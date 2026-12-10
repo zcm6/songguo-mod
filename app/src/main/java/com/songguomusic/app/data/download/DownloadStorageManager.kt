@@ -1,9 +1,11 @@
 package com.songguomusic.app.data.download
 
+import android.Manifest
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -14,23 +16,50 @@ import android.provider.MediaStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.DigestInputStream
+import java.security.MessageDigest
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+internal const val LEGACY_STORAGE_PERMISSION_MESSAGE =
+    "Android 8–9 请先授权存储权限，或在下载设置中选择自定义目录"
+
+internal interface DownloadStorage {
+    fun choose(tree: Uri): DownloadLocation.CustomTree
+    fun isUriAccessible(uri: Uri): Boolean
+    fun entries(location: DownloadLocation): Map<String, Uri>
+    fun releaseUnusedTreePermissions(activeTreeUri: String?, referencedTreeUris: Set<String>)
+    suspend fun deleteSaved(uri: Uri, stillOwned: () -> Boolean)
+    suspend fun save(location: DownloadLocation, fileName: String, source: File, overwrite: Boolean,
+        onPublished: (uri: Uri, replaced: Uri?) -> Unit): Uri?
+}
+
+internal fun unusedDownloadTrees(
+    persisted: Set<String>,
+    activeTreeUri: String?,
+    referencedTreeUris: Set<String>,
+): Set<String> = persisted - referencedTreeUris - setOfNotNull(activeTreeUri)
 
 @Singleton
-internal class DownloadStorageManager @Inject constructor(@ApplicationContext private val context: Context) {
+internal class DownloadStorageManager @Inject constructor(@ApplicationContext private val context: Context) : DownloadStorage {
     private val resolver = context.contentResolver
     private val publication = Mutex()
     private val music = if (Build.VERSION.SDK_INT >= 29) MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         else MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
 
-    fun choose(tree: Uri): DownloadLocation.CustomTree {
+    override fun choose(tree: Uri): DownloadLocation.CustomTree {
         require(DocumentsContract.isTreeUri(tree))
         val root = root(tree)
         val label = resolver.query(root, arrayOf(Document.COLUMN_DISPLAY_NAME, Document.COLUMN_FLAGS), null, null, null)?.use {
@@ -41,11 +70,23 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
         return DownloadLocation.CustomTree(tree.toString(), label)
     }
 
+    override fun releaseUnusedTreePermissions(activeTreeUri: String?, referencedTreeUris: Set<String>) {
+        val trees = resolver.persistedUriPermissions.filter { DocumentsContract.isTreeUri(it.uri) }
+            .associateBy { it.uri.toString() }
+        unusedDownloadTrees(trees.keys, activeTreeUri, referencedTreeUris).forEach { tree ->
+            val permission = trees.getValue(tree)
+            val read = if (permission.isReadPermission) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0
+            val write = if (permission.isWritePermission) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0
+            // A provider or the user may already have revoked the grant.
+            runCatching { resolver.releasePersistableUriPermission(permission.uri, read or write) }
+        }
+    }
+
     private fun root(tree: Uri) = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
     private fun legacyFolder() = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "松果SONG")
 
     /** Opens and closes a read handle without reading the file. Call from an IO thread. */
-    fun isUriAccessible(uri: Uri): Boolean = try {
+    override fun isUriAccessible(uri: Uri): Boolean = try {
         when (uri.scheme) {
             "file" -> uri.path?.let { path ->
                 val file = File(path)
@@ -60,7 +101,7 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
         false
     }
 
-    fun entries(location: DownloadLocation): Map<String, Uri> = buildMap {
+    override fun entries(location: DownloadLocation): Map<String, Uri> = buildMap {
         when (location) {
             is DownloadLocation.CustomTree -> {
                 val tree = Uri.parse(location.treeUri)
@@ -92,7 +133,7 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
         return uri
     }
 
-    suspend fun deleteSaved(uri: Uri, stillOwned: () -> Boolean) = publication.withLock {
+    override suspend fun deleteSaved(uri: Uri, stillOwned: () -> Boolean) = publication.withLock {
         if (stillOwned()) delete(uri)
     }
 
@@ -126,23 +167,30 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
         }
     }
 
-    suspend fun save(location: DownloadLocation, fileName: String, source: File, overwrite: Boolean,
+    override suspend fun save(location: DownloadLocation, fileName: String, source: File, overwrite: Boolean,
         onPublished: (uri: Uri, replaced: Uri?) -> Unit): Uri? {
+        currentCoroutineContext().ensureActive()
         if (Build.VERSION.SDK_INT < 29 && location is DownloadLocation.DefaultMediaStore) {
+            if (context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                throw SecurityException(LEGACY_STORAGE_PERMISSION_MESSAGE)
+            }
             val folder = legacyFolder()
             check(folder.isDirectory || folder.mkdirs()) { "请授权公开音乐目录或选择 SAF 目录" }
             val stage = File.createTempFile(".song-", ".tmp", folder)
             try {
-                source.copyTo(stage, overwrite = true)
-                check(stage.length() == source.length())
-                return publication.withLock {
-                    val target = File(folder, fileName)
+                copyAndVerify(source, stage::outputStream, stage::inputStream)
+                val target = File(folder, fileName)
+                val saved = publication.withLock {
+                    currentCoroutineContext().ensureActive()
                     if (!overwrite && target.exists()) return@withLock null
                     val replaced = Uri.fromFile(target).takeIf { target.exists() }
-                    Files.move(stage.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
-                    runCatching { scan(target) }
-                    Uri.fromFile(target).also { onPublished(it, replaced) }
+                    withContext(NonCancellable) {
+                        Files.move(stage.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                        Uri.fromFile(target).also { onPublished(it, replaced) }
+                    }
                 }
+                if (saved != null) runCatching { scan(target) }
+                return saved
             } finally { stage.delete() }
         }
 
@@ -167,52 +215,74 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
         }
         try {
             val uri = checkNotNull(stage) { "创建临时文件失败" }
-            val expected = java.security.MessageDigest.getInstance("SHA-256")
-            val length = resolver.openOutputStream(uri, "w")?.use { dest ->
-                source.inputStream().use { java.security.DigestInputStream(it, expected).copyTo(dest) }
-            }
-            check(length == source.length()) { "目标文件写入不完整" }
-            val actual = java.security.MessageDigest.getInstance("SHA-256")
-            checkNotNull(resolver.openInputStream(uri)).use { input ->
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    actual.update(buffer, 0, count)
-                }
-            }
-            check(expected.digest().contentEquals(actual.digest())) { "目标文件校验失败" }
-            return publication.withLock {
+            copyAndVerify(source, { checkNotNull(resolver.openOutputStream(uri, "w")) },
+                { checkNotNull(resolver.openInputStream(uri)) })
+            val saved = publication.withLock {
                 val existing = entries(location).entries.firstOrNull { it.key.equals(fileName, ignoreCase = true) }
                 if (existing != null && !overwrite) return@withLock null
                 if (existing != null && tree) {
                     val type = resolver.getType(existing.value)
                     require(type != Document.MIME_TYPE_DIR && type != null) { "同名项目不是文件" }
                 }
-                val backup = existing?.let {
-                    try {
-                        rename(it.value, "song-backup-$nonce.$suffix", tree)
-                    } catch (security: SecurityException) {
-                        throw IllegalStateException("同名文件由其他应用创建，无法覆盖；请先手动删除或更换目录", security)
+                currentCoroutineContext().ensureActive()
+                withContext(NonCancellable) {
+                    val backup = existing?.let {
+                        try {
+                            rename(it.value, "song-backup-$nonce.$suffix", tree)
+                        } catch (security: SecurityException) {
+                            throw IllegalStateException("同名文件由其他应用创建，无法覆盖；请先手动删除或更换目录", security)
+                        }
                     }
-                }
-                try {
-                    val published = rename(uri, fileName, tree)
-                    stage = published
-                    check(name(published) == fileName) { "目标目录已存在同名文件" }
-                    if (!tree) check(resolver.update(published, ContentValues().apply { put("is_pending", 0) }, null, null) == 1)
+                    val published = try {
+                        rename(uri, fileName, tree).also { renamed ->
+                            stage = renamed
+                            check(name(renamed) == fileName) { "目标目录已存在同名文件" }
+                            if (!tree) check(resolver.update(renamed, ContentValues().apply { put("is_pending", 0) }, null, null) == 1)
+                        }
+                    } catch (failure: Exception) {
+                        runCatching {
+                            stage?.let { delete(it) }
+                            stage = null
+                        }.exceptionOrNull()?.let(failure::addSuppressed)
+                        if (backup != null) runCatching { rename(backup, existing.key, tree) }
+                            .exceptionOrNull()?.let(failure::addSuppressed)
+                        throw failure
+                    }
                     stage = null
                     if (backup != null) runCatching { delete(backup) }
-                    if (tree) runCatching { refreshTreeFile(published) }
                     onPublished(published, existing?.value)
                     published
-                } catch (failure: Exception) {
-                    stage?.let { delete(it) }
-                    stage = null
-                    if (backup != null) rename(backup, existing.key, tree)
-                    throw failure
                 }
             }
+            if (tree && saved != null) runCatching { refreshTreeFile(saved) }
+            return saved
         } finally { stage?.let { runCatching { delete(it) } } }
+    }
+
+    private suspend fun copyAndVerify(source: File, openOutput: () -> OutputStream, openInput: () -> InputStream) {
+        val expected = MessageDigest.getInstance("SHA-256")
+        val length = openOutput().use { output ->
+            DigestInputStream(source.inputStream(), expected).use { input ->
+                input.readChunks { buffer, count -> output.write(buffer, 0, count) }
+            }
+        }
+        check(length == source.length()) { "目标文件写入不完整" }
+        val actual = MessageDigest.getInstance("SHA-256")
+        openInput().use { input -> input.readChunks { buffer, count -> actual.update(buffer, 0, count) } }
+        check(expected.digest().contentEquals(actual.digest())) { "目标文件校验失败" }
+    }
+
+    private suspend fun InputStream.readChunks(consume: (ByteArray, Int) -> Unit): Long {
+        val context = currentCoroutineContext()
+        val buffer = ByteArray(64 * 1024)
+        var length = 0L
+        while (true) {
+            context.ensureActive()
+            val count = read(buffer)
+            context.ensureActive()
+            if (count < 0) return length
+            consume(buffer, count)
+            length += count
+        }
     }
 }

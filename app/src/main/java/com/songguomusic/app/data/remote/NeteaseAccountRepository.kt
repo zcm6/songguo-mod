@@ -1644,9 +1644,6 @@ class NeteaseAccountRepository @Inject constructor(
         return refreshProfileSvip(cookie, profile.toSessionProfile(result.account, previous))
     }
 
-    internal suspend fun downloadUrl(id: Long, level: String, encode: String, immerse: String?, cookie: String?) =
-        cryptoClient.download(id, level, encode, immerse, cookie)
-
     internal suspend fun eapiUrl(ids: String, level: String, encodeType: String, immerse: String?, cookie: String?): NeteasePlaybackResponse =
         cryptoClient.playback(ids, level, encodeType, immerse, cookie)
 
@@ -2000,21 +1997,6 @@ private class NeteaseCryptoClient(
                 immerse?.let { put("immerseType", JsonPrimitive(it)) }
             }
             json.decodeFromString(eapiPost("/api/song/enhance/player/url/v1", payload, cookie, androidClient = true).first)
-        }
-
-    suspend fun download(id: Long, level: String, encode: String, immerse: String?, cookie: String?): NeteasePlaybackData? =
-        withContext(Dispatchers.IO) {
-            val payload = buildJsonObject {
-                put("id", JsonPrimitive(id))
-                put("level", JsonPrimitive(level))
-                put("encodeType", JsonPrimitive(encode))
-                immerse?.let { put("immerseType", JsonPrimitive(it)) }
-            }
-            val reply = json.parseToJsonElement(eapiPost("/api/song/enhance/download/url/v1", payload, cookie, true).first) as JsonObject
-            val data = reply["data"] as? JsonObject ?: return@withContext null
-            if ((reply["code"] as? JsonPrimitive)?.content != "200" ||
-                (data["isTrial"] as? JsonPrimitive)?.content in setOf("true", "1")) return@withContext null
-            json.decodeFromJsonElement(NeteasePlaybackData.serializer(), data)
         }
 
     private fun eapiPost(

@@ -121,6 +121,7 @@ internal const val UPDATE_MANIFEST_URL = "$RELEASES_URL/latest/download/update-s
 internal const val RELEASE_CERTIFICATE_SHA256 = "48f87231fb0da0dbf6775aaa072421bced9967c91c93c41188d7cbe82b9305f8"
 internal const val MAX_APK_BYTES = 200L * 1024 * 1024
 internal const val AUTO_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
+internal const val COEXISTENCE_UPDATE_NOTICE = "当前为专属共存版，不自动覆盖原版官方更新"
 
 @Serializable
 data class UpdateManifest(

@@ -256,7 +256,7 @@ internal fun pinnedNeteaseTransportCookie(cookie: String?): String = cookie.orEm
 internal const val PRIVATE_PLAYBACK_MARKER = "private_playback_account"
 internal val Song.usesDedicatedPlaybackAccount: Boolean get() = platformData[PRIVATE_PLAYBACK_MARKER] == "dedicated"
 internal val Song.usesPrivatePlaybackAccount: Boolean get() = usesDedicatedPlaybackAccount || platformData[PRIVATE_PLAYBACK_MARKER] == "1"
-internal fun Song.withoutAccountPlaybackResolution(): Song = copy(remoteStreamUrl = null, isTrial = false,
+internal fun Song.withoutAccountPlaybackResolution(): Song = copy(remoteStreamUrl = null, remoteHeaders = emptyMap(), isTrial = false,
     platformData = platformData.filterKeys { !it.startsWith("playback_") && !it.startsWith("netease_quality_catalog_") &&
         it != "netease_play_quality_level" && it != PRIVATE_PLAYBACK_MARKER })
 
