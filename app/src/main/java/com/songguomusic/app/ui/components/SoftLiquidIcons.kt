@@ -84,6 +84,7 @@ enum class SoftLiquidGlyph {
     IMMERSIVE,
     USER,
     APPEARANCE,
+    DEDICATED_SOURCE_DOWNLOAD,
     PLAYBACK_SEARCH,
     LISTENING_ARCHIVE,
     BACKUP_RESTORE,
@@ -285,6 +286,7 @@ internal fun softLiquidDrawableFor(glyph: SoftLiquidGlyph): Int = when (glyph) {
     SoftLiquidGlyph.IMMERSIVE -> R.drawable.soft_liquid_immersive
     SoftLiquidGlyph.USER -> R.drawable.soft_liquid_user
     SoftLiquidGlyph.APPEARANCE -> R.drawable.soft_liquid_appearance
+    SoftLiquidGlyph.DEDICATED_SOURCE_DOWNLOAD -> R.drawable.soft_liquid_dedicated_source
     SoftLiquidGlyph.PLAYBACK_SEARCH -> R.drawable.soft_liquid_playback_search
     SoftLiquidGlyph.LISTENING_ARCHIVE -> R.drawable.soft_liquid_listening_archive
     SoftLiquidGlyph.BACKUP_RESTORE -> R.drawable.soft_liquid_backup_restore

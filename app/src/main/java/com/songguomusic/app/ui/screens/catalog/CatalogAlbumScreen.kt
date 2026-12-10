@@ -61,13 +61,15 @@ import com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin
 import com.songguomusic.app.ui.motion.LocalAlbumCoverEntry
 import com.songguomusic.app.ui.screens.home.animateListeningCardPalette
 import com.songguomusic.app.ui.screens.home.deriveAmbientCollectionPalette
+import com.songguomusic.app.ui.screens.playlist.PlaylistBatchBar
 import com.songguomusic.app.ui.screens.playlist.PlaylistDetailHero
 import com.songguomusic.app.ui.screens.playlist.PlaylistDetailScene
 import com.songguomusic.app.ui.screens.playlist.PlaylistDetailTopBar
 import com.songguomusic.app.ui.screens.playlist.PlaylistGlassListCard
 import com.songguomusic.app.ui.screens.playlist.PlaylistOverflowAction
-import com.songguomusic.app.ui.screens.playlist.PlaylistPlayAllControl
 import com.songguomusic.app.ui.screens.playlist.SongCollectionRefresh
+import com.songguomusic.app.ui.screens.playlist.playlistVisibleSongs
+import com.songguomusic.app.ui.screens.playlist.rememberPlaylistBatchSelection
 
 /** Both direct album references and same-source song resolution use this one album surface. */
 @Composable
@@ -83,6 +85,7 @@ fun CatalogAlbumScreen(
     val profile by viewModel.profile.collectAsStateWithLifecycle()
     val loadedSongs by viewModel.songs.collectAsStateWithLifecycle()
     val playbackBusy by viewModel.playbackBusy.collectAsStateWithLifecycle()
+    val batchBusy by viewModel.batchBusy.collectAsStateWithLifecycle()
     val awaitingBind = profile.album == null && initialAlbum != null
     val album = profile.album ?: initialAlbum
     val songs = if (awaitingBind) loadedSongs.copy(loading = true) else loadedSongs
@@ -97,9 +100,12 @@ fun CatalogAlbumScreen(
         remember(playbackGlassColor) { deriveAmbientCollectionPalette(playbackGlassColor) },
     )
     var addTarget by remember(album?.stableKey) { mutableStateOf<Song?>(null) }
+    var batchAddTarget by remember(album?.stableKey) { mutableStateOf<List<Song>?>(null) }
+    val selection = rememberPlaylistBatchSelection(songs.items, resetKey = album?.stableKey)
+    val visibleSongs = remember(songs.items) { playlistVisibleSongs(songs.items, "") }
     val descriptionMotion = rememberCatalogDescriptionMotion("catalog-album-info:${album?.stableKey.orEmpty()}")
     val navigation = LocalCatalogNavigation.current
-    val canPlay = songs.items.isNotEmpty() && !playbackBusy
+    val canPlay = songs.items.isNotEmpty() && !playbackBusy && !batchBusy
     val playAll = rememberPlayerLaunchWithoutSongOrigin { viewModel.playLoaded(onStarted = onOpenCollectionPlayer) }
     val shuffle = rememberPlayerLaunchWithoutSongOrigin { viewModel.playLoaded(true, onOpenCollectionPlayer) }
 
@@ -115,6 +121,7 @@ fun CatalogAlbumScreen(
     PlaylistDetailScene(
         songs = songs.items,
         palette = palette,
+        selectionActive = selection.active,
         modifier = Modifier.testTag("catalog_album_detail"),
         artworkFallbackUri = wallArtwork,
         artworkFallbackSeed = album?.stableKey.orEmpty(),
@@ -128,7 +135,8 @@ fun CatalogAlbumScreen(
         travelingTitleOnCollapse = true,
         hasHeroContent = album != null,
         refresh = SongCollectionRefresh(songs.refreshing,
-            album != null && !descriptionMotion.visible && addTarget == null && (songs.refreshing || !songs.loading),
+            album != null && !selection.active && !batchBusy && !descriptionMotion.visible &&
+                addTarget == null && batchAddTarget == null && (songs.refreshing || !songs.loading),
             viewModel::refreshSongs),
         overlay = {
             if (descriptionMotion.visible && album != null) {
@@ -155,7 +163,7 @@ fun CatalogAlbumScreen(
                 searchQuery = "",
                 onSearchActiveChange = {},
                 onSearchQueryChange = {},
-                onBack = onBack,
+                onBack = { if (selection.active) selection.finish() else onBack() },
                 menuGlassColor = palette.accent,
                 modifier = Modifier.testTag("catalog_album_topbar"),
                 showSearch = false,
@@ -163,10 +171,10 @@ fun CatalogAlbumScreen(
                 overflowActions = buildList {
                     add(PlaylistOverflowAction("随机播放", enabled = canPlay, onClick = shuffle))
                     if (album?.source == MusicSource.NETEASE && albumDownloadRequest != null) {
-                        add(PlaylistOverflowAction("下载专辑", enabled = songs.items.isNotEmpty() && !playbackBusy, onClick = { albumDownloadRequest(songs.items) }))
+                        add(PlaylistOverflowAction("下载专辑", enabled = songs.items.isNotEmpty() && !playbackBusy && !batchBusy, onClick = { albumDownloadRequest(songs.items) }))
                     }
                     add(coverSave.overflowAction)
-                    add(PlaylistOverflowAction("重新加载", enabled = !profileLoading, onClick = viewModel::reload))
+                    add(PlaylistOverflowAction("重新加载", enabled = !profileLoading && !batchBusy, onClick = viewModel::reload))
                 },
             )
             if (album == null) {
@@ -180,7 +188,7 @@ fun CatalogAlbumScreen(
                     fallbackSeed = album.stableKey,
                     title = album.name,
                     source = album.source,
-                    onLongPressCover = if (wallArtwork != null) coverSave.requestConfirm else null,
+                    onLongPressCover = if (wallArtwork != null && !selection.active) coverSave.requestConfirm else null,
                     creatorLabel = album.artistName,
                     metadataLabel = album.releaseDate.orEmpty(),
                     canPlay = canPlay,
@@ -203,12 +211,60 @@ fun CatalogAlbumScreen(
                         }
                     },
                 )
-                AlbumPlayBar(album, songs.items.size, songs.nextOffset != null, songs.loading, canPlay, playAll,
-                    onDescription = descriptionMotion::open, descriptionSourceKey = descriptionMotion.sourceKey,
-                    collection = collectionState.takeIf { it.albumKey == album.stableKey }
-                        ?: AlbumCollectionUiState(albumKey = album.stableKey, checking = true),
-                    collectionIdentityReady = !profileLoading,
-                    onCollection = { collectionViewModel.act(album.stableKey) })
+                val count = if (songs.loading && songs.items.isEmpty()) {
+                    album.songCount?.takeIf { it > 0 }?.let { "$it 首 · 正在加载" } ?: "正在加载曲目…"
+                } else if (songs.nextOffset != null) {
+                    album.songCount?.takeIf { it > songs.items.size }?.let { "${songs.items.size} / $it 首" }
+                        ?: "已加载 ${songs.items.size} 首"
+                } else "${songs.items.size} 首"
+                val albumCollection = collectionState.takeIf { it.albumKey == album.stableKey }
+                    ?: AlbumCollectionUiState(albumKey = album.stableKey, checking = true)
+                val supportsCollect = album.source in setOf(MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU)
+                PlaylistBatchBar(
+                    selection = selection,
+                    visibleSongs = visibleSongs,
+                    countLabel = count,
+                    canPlay = canPlay,
+                    onPlayAll = playAll,
+                    busy = playbackBusy || batchBusy,
+                    canRemove = false,
+                    onPlayNext = {
+                        viewModel.playNextBatch(selection.selectedSongs(songs.items), selection::finish)
+                    },
+                    onCollect = if (supportsCollect) {
+                        {
+                            val picked = selection.selectedSongs(songs.items)
+                            if (picked.isNotEmpty()) {
+                                batchAddTarget = picked
+                                viewModel.loadWritablePlaylists(album.source)
+                            }
+                        }
+                    } else null,
+                    onDownload = if (album.source == MusicSource.NETEASE && albumDownloadRequest != null) {
+                        {
+                            val picked = selection.selectedSongs(songs.items)
+                            if (picked.isNotEmpty()) {
+                                albumDownloadRequest(picked)
+                                selection.finish()
+                            }
+                        }
+                    } else null,
+                    playAllButtonTag = "catalog_album_play_all",
+                    barTag = "catalog_album_actions",
+                    inactiveTrailing = { interactive ->
+                        Box(Modifier.padding(end = PageHeaderMetrics.ButtonSurfaceInset)) {
+                            AlbumCollectionInfoCapsule(
+                                album = album,
+                                collection = albumCollection,
+                                identityReady = !profileLoading,
+                                onCollection = { collectionViewModel.act(album.stableKey) },
+                                onDescription = descriptionMotion::open,
+                                descriptionSourceKey = descriptionMotion.sourceKey,
+                                enabled = interactive,
+                            )
+                        }
+                    },
+                )
                 PlaylistGlassListCard(palette, Modifier.weight(1f)
                     .padding(horizontal = PageCardMetrics.HorizontalPadding)
                     .testTag("catalog_album_tracks")) {
@@ -217,9 +273,20 @@ fun CatalogAlbumScreen(
                         onOpenPlayer = onOpenPlayer, onLoadMore = { viewModel.loadSongs() },
                         onAddToPlaylist = { song -> addTarget = song; viewModel.loadWritablePlaylists(song.source) },
                         emptyMessage = "暂未获取到这张专辑的曲目", showToolbar = false,
+                        selection = selection,
+                        selectionEnabled = !playbackBusy && !batchBusy,
+                        visibleSongsOverride = visibleSongs,
                     )
                 }
             }
+        }
+        batchAddTarget?.let { targets ->
+            CatalogBatchPlaylistDialog(
+                songs = targets,
+                glassColor = palette.accent,
+                viewModel = viewModel,
+                onCompleted = selection::finish,
+            ) { batchAddTarget = null }
         }
         addTarget?.let { target ->
             CatalogPlaylistDialog(target, palette.accent, viewModel) { addTarget = null }
@@ -228,33 +295,10 @@ fun CatalogAlbumScreen(
 }
 
 @Composable
-private fun AlbumPlayBar(
-    album: CatalogAlbum, loadedCount: Int, hasMore: Boolean, loading: Boolean,
-    canPlay: Boolean, onPlay: () -> Unit, onDescription: () -> Unit, descriptionSourceKey: String,
-    collection: AlbumCollectionUiState, collectionIdentityReady: Boolean, onCollection: () -> Unit,
-) {
-    val count = if (loading && loadedCount == 0) {
-        album.songCount?.takeIf { it > 0 }?.let { "$it 首 · 正在加载" } ?: "正在加载曲目…"
-    } else if (hasMore) {
-        album.songCount?.takeIf { it > loadedCount }?.let { "$loadedCount / $it 首" } ?: "已加载 $loadedCount 首"
-    } else "$loadedCount 首"
-    Row(Modifier.fillMaxWidth().padding(
-        start = PageCardMetrics.HorizontalPadding - PageHeaderMetrics.ButtonSurfaceInset,
-        end = PageCardMetrics.HorizontalPadding,
-        top = 10.dp,
-        bottom = 10.dp,
-    )
-        .heightIn(min = 52.dp).testTag("catalog_album_actions"), verticalAlignment = Alignment.CenterVertically) {
-        PlaylistPlayAllControl(count, canPlay, onPlay, buttonTag = "catalog_album_play_all")
-        AlbumCollectionInfoCapsule(album, collection, collectionIdentityReady, onCollection, onDescription,
-            descriptionSourceKey)
-    }
-}
-
-@Composable
 private fun AlbumCollectionInfoCapsule(
     album: CatalogAlbum, collection: AlbumCollectionUiState, identityReady: Boolean,
     onCollection: () -> Unit, onDescription: () -> Unit, descriptionSourceKey: String,
+    enabled: Boolean = true,
 ) {
     val wall = LocalGlassBackgroundBackdrop.current ?: LocalCoverBackdrop.current
     val motion = LocalSongMotion.current
@@ -305,10 +349,10 @@ private fun AlbumCollectionInfoCapsule(
             }
             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
                 GlassIconButton(onClick = { favoriteFeedback.toggle(collection.collected, onCollection) },
-                    enabled = !busy, trackSource = false,
+                    enabled = enabled && !busy, trackSource = false,
                     modifier = Modifier.size(PageHeaderMetrics.TouchSize).testTag("catalog_album_collection_button")
                         .semantics { contentDescription = label }) {}
-                GlassIconButton(onClick = onDescription, trackSource = false,
+                GlassIconButton(onClick = onDescription, enabled = enabled, trackSource = false,
                     modifier = Modifier.size(PageHeaderMetrics.TouchSize).then(descriptionSource.hitModifier())
                         .testTag("catalog_album_description_button")) {}
             }

@@ -42,10 +42,15 @@ internal enum class SettingsCategory(
         description = "页面背景、字体颜色与动画速率",
         sectionKeys = setOf("home-background", "font-color", "animation-speed"),
     ),
+    DEDICATED_SOURCE_DOWNLOAD(
+        title = "专属音源与下载",
+        description = "专属网易云音源、下载目录与下载管理",
+        sectionKeys = setOf("dedicated-netease-source", "song-download"),
+    ),
     PLAYBACK(
         title = "播放与搜索",
-        description = "专属音源、歌曲下载、音质与搜索源",
-        sectionKeys = setOf("dedicated-netease-source", "song-download", "auto-adapt-quality",
+        description = "音质、续播、预加载与搜索源",
+        sectionKeys = setOf("auto-adapt-quality",
             "resume-after-interruption", "concurrent-playback",
             "neighbor-prefetch", "background-playback", "logged-in-sources"),
     ),
@@ -114,6 +119,7 @@ internal fun SettingsCategoryMenu(
                     tint = MaterialTheme.colorScheme.onSurface,
                     glyph = when (category) {
                         SettingsCategory.APPEARANCE -> SoftLiquidGlyph.APPEARANCE
+                        SettingsCategory.DEDICATED_SOURCE_DOWNLOAD -> SoftLiquidGlyph.DEDICATED_SOURCE_DOWNLOAD
                         SettingsCategory.PLAYBACK -> SoftLiquidGlyph.PLAYBACK_SEARCH
                         SettingsCategory.PLUGINS -> SoftLiquidGlyph.LIBRARY
                         SettingsCategory.LISTENING -> SoftLiquidGlyph.LISTENING_ARCHIVE

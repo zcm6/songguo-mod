@@ -3,6 +3,7 @@ package com.songguomusic.app.ui.components
 import java.util.concurrent.atomic.AtomicLong
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -33,6 +34,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -58,19 +61,33 @@ fun AccountPlaylistSongRow(
     onRemoveFromCurrent: () -> Unit,
     onDownload: (() -> Unit)? = null,
     selectionMode: Boolean = false,
+    onLongPress: (() -> Unit)? = null,
     canStartPlayback: () -> Boolean = { true },
 ) {
     val unavailable = song.platformData["unplayable_reason"] != null
     val playerOriginToken = remember(song.stableKey, song.albumArtUri) { Any() }
     val launchPlayer = rememberSongPlayerLaunch(song, onPlay, playerOriginToken)
+    val haptic = LocalHapticFeedback.current
+    val rowTapModifier = when {
+        selectionMode -> Modifier
+        onLongPress != null -> Modifier.combinedClickable(
+            enabled = !busy && canStartPlayback(),
+            onClick = { if (canStartPlayback()) launchPlayer() },
+            onLongClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onLongPress()
+            },
+        )
+        else -> Modifier.clickable(enabled = !busy && canStartPlayback(), onClick = {
+            if (canStartPlayback()) launchPlayer()
+        })
+    }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(musicListRowHeight())
-            .then(if (selectionMode) Modifier else Modifier.clickable(enabled = !busy && canStartPlayback(), onClick = {
-                if (canStartPlayback()) launchPlayer()
-            }))
+            .then(rowTapModifier)
             .padding(
                 start = MusicListRowMetrics.ArtworkStartPadding,
                 end = if (selectionMode) MusicListRowMetrics.ArtworkStartPadding else 4.dp,

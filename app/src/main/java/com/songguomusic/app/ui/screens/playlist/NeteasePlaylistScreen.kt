@@ -648,7 +648,6 @@ fun NeteasePlaylistScreen(
                 }
             }
         },
-        onDownloadAll = downloadRequest?.let { request -> { request(songs) } },
         isSongFavorite = remember(playlist?.favorite, likedSongIdsState) {
             val favoritePlaylist = playlist?.favorite == true
             { song: Song -> favoritePlaylist || song.id in likedSongIdsState.value }

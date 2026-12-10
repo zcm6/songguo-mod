@@ -790,7 +790,6 @@ internal fun RemotePlaylistDetailScaffold(
     onBatchCollect: () -> Unit,
     onBatchRemove: () -> Unit,
     onBatchDownload: (() -> Unit)? = null,
-    onDownloadAll: (() -> Unit)? = null,
     loadError: String? = null,
     onRetryLoad: (() -> Unit)? = null,
     isSongFavorite: (Song) -> Boolean,
@@ -903,7 +902,6 @@ internal fun RemotePlaylistDetailScaffold(
                             onCollect = onBatchCollect,
                             onRemove = onBatchRemove,
                             onDownload = onBatchDownload,
-                            onDownloadAll = onDownloadAll,
                             removeFromFavorites = hero.favorite,
                         )
                         PlaylistGlassListCard(
@@ -948,6 +946,11 @@ internal fun RemotePlaylistDetailScaffold(
                                                 isFavorite = rowFavorite,
                                                 busy = rowBusy,
                                                 selectionMode = selection.active,
+                                                onLongPress = {
+                                                    if (rowSelectionEnabled && !batchBarBusy) {
+                                                        selection.startWith(originalIndex, song)
+                                                    }
+                                                },
                                                 canStartPlayback = canStartPlayback,
                                                 canRemoveFromCurrent = hero.canRemoveFromCurrent,
                                                 onPlay = { onPlaySong(originalIndex, song) },

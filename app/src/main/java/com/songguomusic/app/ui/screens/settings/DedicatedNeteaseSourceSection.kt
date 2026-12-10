@@ -11,6 +11,7 @@ import android.provider.MediaStore
 import android.view.inputmethod.EditorInfo
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -135,6 +136,11 @@ private val cookiePasteIme = PlatformTextInputInterceptor { request, next ->
 private enum class DedicatedLoginTab {
     QR,
     COOKIE,
+}
+
+private enum class DedicatedQrAction {
+    SAVE,
+    SHARE,
 }
 
 @HiltViewModel
@@ -855,7 +861,7 @@ private fun DedicatedNeteaseLoginDialog(
     val scope = rememberCoroutineScope()
     var activeTab by rememberSaveable { mutableStateOf(DedicatedLoginTab.QR) }
     var cookieInput by remember { mutableStateOf("") }
-    var qrActionBusy by remember { mutableStateOf(false) }
+    var activeQrAction by remember { mutableStateOf<DedicatedQrAction?>(null) }
 
     val qrTicket by viewModel.qrTicket.collectAsStateWithLifecycle()
     val qrStatus by viewModel.qrStatus.collectAsStateWithLifecycle()
@@ -960,19 +966,26 @@ private fun DedicatedNeteaseLoginDialog(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         val currentUrl = qrTicket?.url
+                        val saveInteraction = remember { MutableInteractionSource() }
+                        val shareInteraction = remember { MutableInteractionSource() }
                         DedicatedDialogActionButton(
                             label = "保存二维码",
                             onClick = {
-                                if (currentUrl == null || qrActionBusy) return@DedicatedDialogActionButton
-                                qrActionBusy = true
+                                if (currentUrl == null || activeQrAction != null) return@DedicatedDialogActionButton
+                                activeQrAction = DedicatedQrAction.SAVE
                                 scope.launch {
-                                    saveDedicatedQrToGallery(context, currentUrl)
-                                        .onSuccess { folder -> AppNoticeCenter.post("二维码已保存至相册 $folder") }
-                                        .onFailure { AppNoticeCenter.post("保存二维码失败，请重试", failure = true) }
-                                    qrActionBusy = false
+                                    try {
+                                        saveDedicatedQrToGallery(context, currentUrl)
+                                            .onSuccess { folder -> AppNoticeCenter.post("二维码已保存至相册 $folder") }
+                                            .onFailure { AppNoticeCenter.post("保存二维码失败，请重试", failure = true) }
+                                    } finally {
+                                        activeQrAction = null
+                                    }
                                 }
                             },
-                            enabled = currentUrl != null && !qrActionBusy,
+                            enabled = currentUrl != null,
+                            busy = activeQrAction == DedicatedQrAction.SAVE,
+                            interactionSource = saveInteraction,
                             containerColor = Color.White.copy(alpha = 0.14f),
                             borderColor = Color.White.copy(alpha = 0.28f),
                             contentColor = MaterialTheme.colorScheme.onSurface,
@@ -981,15 +994,20 @@ private fun DedicatedNeteaseLoginDialog(
                         DedicatedDialogActionButton(
                             label = "分享二维码",
                             onClick = {
-                                if (currentUrl == null || qrActionBusy) return@DedicatedDialogActionButton
-                                qrActionBusy = true
+                                if (currentUrl == null || activeQrAction != null) return@DedicatedDialogActionButton
+                                activeQrAction = DedicatedQrAction.SHARE
                                 scope.launch {
-                                    shareDedicatedQr(context, currentUrl)
-                                        .onFailure { AppNoticeCenter.post("分享二维码失败，请先保存后发送", failure = true) }
-                                    qrActionBusy = false
+                                    try {
+                                        shareDedicatedQr(context, currentUrl)
+                                            .onFailure { AppNoticeCenter.post("分享二维码失败，请先保存后发送", failure = true) }
+                                    } finally {
+                                        activeQrAction = null
+                                    }
                                 }
                             },
-                            enabled = currentUrl != null && !qrActionBusy,
+                            enabled = currentUrl != null,
+                            busy = activeQrAction == DedicatedQrAction.SHARE,
+                            interactionSource = shareInteraction,
                             containerColor = PineGreen.copy(alpha = 0.72f),
                             borderColor = Color.White.copy(alpha = 0.34f),
                             contentColor = Color(0xFFFFFCF7),
@@ -1081,18 +1099,38 @@ private fun DedicatedDialogActionButton(
     contentColor: Color,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    busy: Boolean = false,
+    interactionSource: MutableInteractionSource = remember { MutableInteractionSource() },
 ) {
     val shape = RoundedCornerShape(14.dp)
-    val bg = if (enabled) containerColor else containerColor.copy(alpha = containerColor.alpha * 0.45f)
-    val border = if (enabled) borderColor else borderColor.copy(alpha = borderColor.alpha * 0.45f)
-    val fg = if (enabled) contentColor else contentColor.copy(alpha = 0.46f)
+    val bg = when {
+        !enabled -> containerColor.copy(alpha = containerColor.alpha * 0.45f)
+        busy -> containerColor.copy(alpha = containerColor.alpha * 0.84f)
+        else -> containerColor
+    }
+    val border = when {
+        !enabled -> borderColor.copy(alpha = borderColor.alpha * 0.45f)
+        busy -> borderColor.copy(alpha = borderColor.alpha * 0.84f)
+        else -> borderColor
+    }
+    val fg = when {
+        !enabled -> contentColor.copy(alpha = 0.46f)
+        busy -> contentColor.copy(alpha = 0.78f)
+        else -> contentColor
+    }
     Box(
         modifier = modifier
             .heightIn(min = 48.dp)
             .clip(shape)
             .background(bg)
             .border(1.dp, border, shape)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            )
             .padding(horizontal = 12.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center,
     ) {

@@ -116,6 +116,7 @@ internal fun CatalogDescriptionButton(
     onClick: () -> Unit,
     sourceKey: String,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     val wall = LocalGlassBackgroundBackdrop.current ?: LocalCoverBackdrop.current
     val dark = !LocalGlassDarkInk.current
@@ -139,7 +140,7 @@ internal fun CatalogDescriptionButton(
                         tint = MaterialTheme.colorScheme.onSurface)
                 }
             }
-            GlassIconButton(onClick = onClick, trackSource = false,
+            GlassIconButton(onClick = onClick, enabled = enabled, trackSource = false,
                 modifier = Modifier.fillMaxSize().then(source.hitModifier())) {}
         }
     }

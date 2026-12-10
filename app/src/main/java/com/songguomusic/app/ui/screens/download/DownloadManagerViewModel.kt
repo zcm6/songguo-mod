@@ -33,8 +33,13 @@ class DownloadManagerViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
 ) : ViewModel() {
     val tasks: StateFlow<List<DownloadTask>> = downloadRepository.tasks
+    val missingFileTaskIds: StateFlow<Set<String>> = downloadRepository.missingFileTaskIds
     val activeSummary: StateFlow<DownloadActiveSummary> = downloadRepository.activeSummary
     val location: StateFlow<DownloadLocation> = downloadRepository.location
+
+    fun refreshFileAvailability() {
+        viewModelScope.launch { downloadRepository.refreshCompletedFileAvailability() }
+    }
 
     fun pauseTask(taskId: String) {
         viewModelScope.launch { downloadRepository.pauseTask(taskId) }
@@ -104,18 +109,23 @@ class DownloadManagerViewModel @Inject constructor(
 
     fun playCompletedTask(task: DownloadTask, onStarted: () -> Unit) {
         val rawUri = task.savedUri?.takeIf(String::isNotBlank)
-        if (rawUri == null) {
-            AppNoticeCenter.post("该条记录缺少本地文件引用", failure = true)
+        if (rawUri == null || task.taskId in missingFileTaskIds.value) {
+            refreshFileAvailability()
             return
         }
         viewModelScope.launch {
             val readable = withContext(Dispatchers.IO) { isUriReadable(Uri.parse(rawUri)) }
             if (!readable) {
-                AppNoticeCenter.post("本地文件不存在或已被外部移除", failure = true)
+                downloadRepository.refreshCompletedFileAvailability()
                 return@launch
             }
+            val missingIds = missingFileTaskIds.value
             val completedTasks = tasks.value
-                .filter { it.status == DownloadTaskStatus.COMPLETED && !it.savedUri.isNullOrBlank() }
+                .filter {
+                    it.status == DownloadTaskStatus.COMPLETED &&
+                        !it.savedUri.isNullOrBlank() &&
+                        it.taskId !in missingIds
+                }
                 .sortedByDescending { it.updatedAtMs }
             val playableQueue = completedTasks.mapNotNull(::toPlayableLocalSong)
             val startIndex = playableQueue.indexOfFirst { it.remoteId == "download:${task.taskId}" }

@@ -181,6 +181,9 @@ fun PlaylistScreen(
                             isFavorite = isSongFavorite,
                             showFavorite = isFavorites,
                             selectionMode = selection.active,
+                            onLongPress = {
+                                if (!batchBusy) selection.startWith(originalIndex, song)
+                            },
                             onPlay = {
                                 viewModel.playAt(originalIndex)
                                 onOpenPlayer()

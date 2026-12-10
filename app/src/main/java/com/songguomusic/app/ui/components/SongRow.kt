@@ -3,6 +3,7 @@ package com.songguomusic.app.ui.components
 import java.util.concurrent.atomic.AtomicLong
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -29,6 +30,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,16 +60,29 @@ fun SongRow(
     onToggleFavorite: () -> Unit,
     onAddToPlaylist: () -> Unit,
     selectionMode: Boolean = false,
+    onLongPress: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val launchPlayer = rememberSongPlayerLaunch(song, onPlay)
     val favoriteFeedback = rememberFavoriteCelebration(song.stableKey, isFavorite)
+    val haptic = LocalHapticFeedback.current
+    val rowTapModifier = when {
+        selectionMode -> Modifier
+        onLongPress != null -> Modifier.combinedClickable(
+            onClick = launchPlayer,
+            onLongClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onLongPress()
+            },
+        )
+        else -> Modifier.clickable(onClick = launchPlayer)
+    }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(musicListRowHeight())
-            .then(if (selectionMode) Modifier else Modifier.clickable(onClick = launchPlayer))
+            .then(rowTapModifier)
             .padding(horizontal = 16.dp, vertical = MusicListRowMetrics.VerticalPadding),
         verticalAlignment = Alignment.CenterVertically,
     ) {

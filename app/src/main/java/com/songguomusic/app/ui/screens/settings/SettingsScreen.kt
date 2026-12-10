@@ -296,7 +296,7 @@ internal fun SettingsScreen(
         if (pluginOwnsBack) pluginViewModel.back() else expansion.close()
     }
     val appearancePrepared = rememberSettingsCategoryVisited(category == SettingsCategory.APPEARANCE)
-    val playbackPrepared = rememberSettingsCategoryVisited(category == SettingsCategory.PLAYBACK)
+    val dedicatedPrepared = rememberSettingsCategoryVisited(category == SettingsCategory.DEDICATED_SOURCE_DOWNLOAD)
     val listeningPrepared = rememberSettingsCategoryVisited(category == SettingsCategory.LISTENING)
     val backupPrepared = rememberSettingsCategoryVisited(category == SettingsCategory.BACKUP)
     val updatesPrepared = rememberSettingsCategoryVisited(category == SettingsCategory.UPDATES)
@@ -359,13 +359,13 @@ internal fun SettingsScreen(
             rememberAnimationSpeedSettingContent(
                 animationSpeed, viewModel::setAnimationSpeed, appearanceDialogsAllowed)
         } else ({})
-        val playbackDialogsAllowed = rootCardInteractive && expansion.isDetailInteractive &&
-            category == SettingsCategory.PLAYBACK && readyCategory == category
-        val playbackSourceAndDownload = if (playbackPrepared) rememberPlaybackSourceAndDownloadSections(
+        val dedicatedDialogsAllowed = rootCardInteractive && expansion.isDetailInteractive &&
+            category == SettingsCategory.DEDICATED_SOURCE_DOWNLOAD && readyCategory == category
+        val playbackSourceAndDownload = if (dedicatedPrepared) rememberPlaybackSourceAndDownloadSections(
             palette = palette,
             buttonContainerColor = updateButtonContainerColor,
             buttonBorderColor = updateButtonBorderColor,
-            showDialogs = playbackDialogsAllowed,
+            showDialogs = dedicatedDialogsAllowed,
             onOpenDownloads = onOpenDownloads,
             debugOpenLoginToken = debugOpenDedicatedLoginToken,
         ) else null
@@ -446,7 +446,7 @@ internal fun SettingsScreen(
             settingsSection(selectedCategory, "dedicated-netease-source", 12.dp) {
                 playbackSourceAndDownload?.dedicatedSourceCard?.invoke()
             }
-            settingsSection(selectedCategory, "song-download", 12.dp) {
+            settingsSection(selectedCategory, "song-download", 0.dp) {
                 playbackSourceAndDownload?.songDownloadCard?.invoke()
             }
             if (selectedCategory == SettingsCategory.PLAYBACK) {

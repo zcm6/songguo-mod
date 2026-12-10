@@ -27,6 +27,8 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,6 +37,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlin.random.Random
+
+private const val MAX_ARTIST_DOWNLOAD_PAGES = 100
 
 /** A failed next page leaves already visible rows and its retry cursor intact. */
 data class CatalogSectionState<T>(
@@ -167,6 +171,8 @@ abstract class CatalogViewModel(
     val busyKeys: StateFlow<Set<String>> = _busyKeys.asStateFlow()
     private val _playbackBusy = MutableStateFlow(false)
     val playbackBusy: StateFlow<Boolean> = _playbackBusy.asStateFlow()
+    private val _batchBusy = MutableStateFlow(false)
+    val batchBusy: StateFlow<Boolean> = _batchBusy.asStateFlow()
     private val _notice = MutableStateFlow<String?>(null)
     val notice: StateFlow<String?> = _notice.asStateFlow()
     val neteaseLikedIds = neteaseAccount.likedSongIds
@@ -331,6 +337,126 @@ abstract class CatalogViewModel(
         }
     }
 
+    fun playNextBatch(selected: List<Song>, onCompleted: () -> Unit) {
+        val tracks = selected.distinctBy(Song::stableKey)
+        if (tracks.isEmpty() || _batchBusy.value || _playbackBusy.value) return
+        _batchBusy.value = true
+        viewModelScope.launch {
+            val ready = mutableListOf<Song>()
+            try {
+                for (song in tracks) {
+                    currentCoroutineContext().ensureActive()
+                    try {
+                        remoteMusic.resolvePlayback(song).song?.let(ready::add)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Other selected songs can still resolve.
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                if (ready.isEmpty()) {
+                    _notice.value = "所选歌曲暂时无法播放，未加入下一首"
+                    AppNoticeCenter.post("所选歌曲暂时无法播放", failure = true)
+                    return@launch
+                }
+                player.playNextBatch(ready.toList())
+                val message = if (ready.size == tracks.size) {
+                    "已将 ${ready.size} 首歌曲按原顺序设为下一首"
+                } else {
+                    "已按原顺序加入下一首 ${ready.size}/${tracks.size} 首，其余歌曲暂时无法播放"
+                }
+                _notice.value = message
+                AppNoticeCenter.post(message)
+                if (ready.size == tracks.size) onCompleted()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                _notice.value = "批量加入下一首未完成，请查看当前队列"
+                AppNoticeCenter.post("批量加入下一首未完成", failure = true)
+            } finally {
+                _batchBusy.value = false
+            }
+        }
+    }
+
+    fun addBatchToPlaylist(target: RemotePlaylist, selected: List<Song>, onCompleted: () -> Unit) {
+        val tracks = selected.filter { it.source == MusicSource.NETEASE }.distinctBy(Song::stableKey)
+        if (!target.owned || tracks.isEmpty() || _batchBusy.value) return
+        _batchBusy.value = true
+        viewModelScope.launch {
+            var completed = 0
+            var failed = 0
+            try {
+                for (song in tracks) {
+                    currentCoroutineContext().ensureActive()
+                    try {
+                        check(if (target.favorite) neteaseAccount.setSongLikedConfirmed(song.id, true, song)
+                        else neteaseAccount.addSongToPlaylistConfirmed(target.id, song.id, song))
+                        completed++
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        failed++
+                    }
+                }
+                val message = when {
+                    failed == 0 -> "已将 $completed 首歌曲收藏到《${target.name}》"
+                    completed == 0 -> "未能加入到《${target.name}》"
+                    else -> "已收藏 $completed/${tracks.size} 首到《${target.name}》"
+                }
+                _notice.value = message
+                AppNoticeCenter.post(message, failure = completed == 0)
+                if (completed == tracks.size) onCompleted()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                _notice.value = "批量收藏未完成"
+                AppNoticeCenter.post("批量收藏未完成", failure = true)
+            } finally {
+                _batchBusy.value = false
+            }
+        }
+    }
+
+    fun addBatchToPlaylist(target: PlatformPlaylist, selected: List<Song>, onCompleted: () -> Unit) {
+        val tracks = selected.filter { it.source == target.source }.distinctBy(Song::stableKey)
+        if (!target.writable || tracks.isEmpty() || _batchBusy.value) return
+        _batchBusy.value = true
+        viewModelScope.launch {
+            var completed = 0
+            var failed = 0
+            try {
+                for (song in tracks) {
+                    currentCoroutineContext().ensureActive()
+                    try {
+                        platformAccount.addToPlaylist(target, song)
+                        completed++
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        failed++
+                    }
+                }
+                val message = when {
+                    failed == 0 -> "已将 $completed 首歌曲收藏到《${target.name}》"
+                    completed == 0 -> "未能加入到《${target.name}》"
+                    else -> "已收藏 $completed/${tracks.size} 首到《${target.name}》"
+                }
+                _notice.value = message
+                AppNoticeCenter.post(message, failure = completed == 0)
+                if (completed == tracks.size) onCompleted()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                _notice.value = "批量收藏未完成"
+                AppNoticeCenter.post("批量收藏未完成", failure = true)
+            } finally {
+                _batchBusy.value = false
+            }
+        }
+    }
+
     private fun beginAction(song: Song): Boolean {
         if (song.stableKey in _busyKeys.value) return false
         _busyKeys.update { it + song.stableKey }
@@ -372,6 +498,9 @@ class CatalogArtistViewModel @Inject constructor(
     private var profileJob: Job? = null
     private var songsJob: Job? = null
     private var albumsJob: Job? = null
+    private var loadAllForDownloadJob: Job? = null
+    private val _loadingAllForDownload = MutableStateFlow(false)
+    val loadingAllForDownload: StateFlow<Boolean> = _loadingAllForDownload.asStateFlow()
     private val songPages = CatalogLoadedPages<Song>(Song::stableKey)
     private val albumPages = CatalogLoadedPages<CatalogAlbum>(CatalogAlbum::stableKey)
     private val appliedVersions = mutableMapOf<CatalogMetadataChange, Long>()
@@ -399,6 +528,8 @@ class CatalogArtistViewModel @Inject constructor(
         profileJob?.cancel()
         songsJob?.cancel()
         albumsJob?.cancel()
+        loadAllForDownloadJob?.cancel()
+        _loadingAllForDownload.value = false
         activeArtist = artist
         songPages.clear()
         albumPages.clear()
@@ -419,6 +550,8 @@ class CatalogArtistViewModel @Inject constructor(
     fun reload() = reloadPages(force = true)
 
     private fun reloadPages(force: Boolean) {
+        loadAllForDownloadJob?.cancel()
+        _loadingAllForDownload.value = false
         loadProfile(force)
         loadSongs(reset = true, force = force)
         if (force) {
@@ -470,7 +603,7 @@ class CatalogArtistViewModel @Inject constructor(
         val artist = activeArtist ?: return
         val revision = routeRevision
         val before = _songs.value
-        if (before.loading) return
+        if (before.loading || _loadingAllForDownload.value) return
         val offset = if (reset || !before.initialized) 0 else before.retryOffset ?: before.nextOffset ?: return
         val request = request(artist, CatalogMetadataKind.ARTIST_SONGS, offset, 30)
         val appliedBefore = appliedVersion(request)
@@ -496,6 +629,86 @@ class CatalogArtistViewModel @Inject constructor(
                         catalog.metadataRefreshState(request) else MetadataRefreshState())
                     _songs.update { it.copy(loading = false, refreshing = false) }
                 }
+            }
+        }
+    }
+
+    fun loadAllSongsForDownload(onReady: (List<Song>) -> Unit) {
+        val artist = activeArtist ?: return
+        val revision = routeRevision
+        if (_loadingAllForDownload.value) return
+        val initial = _songs.value
+        if (initial.initialized && initial.nextOffset == null && initial.retryOffset == null && !initial.loading) {
+            val ready = initial.items.distinctBy(Song::stableKey)
+            if (ready.isNotEmpty()) onReady(ready)
+            return
+        }
+        _loadingAllForDownload.value = true
+        loadAllForDownloadJob = viewModelScope.launch {
+            var partialFailure = false
+            try {
+                songsJob?.join()
+                if (!owns(artist, revision)) return@launch
+                if (_songs.value.nextOffset != null || !_songs.value.initialized || _songs.value.retryOffset != null) {
+                    AppNoticeCenter.post("正在加载歌手全部歌曲…")
+                }
+                var pagesLoaded = 0
+                while (pagesLoaded < MAX_ARTIST_DOWNLOAD_PAGES) {
+                    currentCoroutineContext().ensureActive()
+                    if (!owns(artist, revision)) return@launch
+                    val before = _songs.value
+                    val offset = if (!before.initialized) 0 else before.retryOffset ?: before.nextOffset ?: break
+                    val request = request(artist, CatalogMetadataKind.ARTIST_SONGS, offset, 30)
+                    val appliedBefore = appliedVersion(request)
+                    _songs.value = before.copy(loading = true, error = null)
+                    activeReads.add(request)
+                    val page = try {
+                        catalog.getArtistSongs(artist, offset, 30, before.retryOffset == offset)
+                    } finally {
+                        if (owns(artist, revision)) {
+                            activeReads.remove(request)
+                            updateRefresh(
+                                request,
+                                if (songPages.acceptsCompletion(request, _songs.value)) {
+                                    catalog.metadataRefreshState(request)
+                                } else MetadataRefreshState(),
+                            )
+                        }
+                    }
+                    if (!owns(artist, revision)) return@launch
+                    val merged = if (appliedVersion(request) == appliedBefore) {
+                        songPages.record(request, page, _songs.value)
+                    } else {
+                        _songs.value
+                    }
+                    val next = merged.nextOffset
+                    _songs.value = merged.copy(loading = next != null && next > offset)
+                    pagesLoaded++
+                    if (next == null || next <= offset) break
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (owns(artist, revision)) {
+                    partialFailure = true
+                    val failedOffset = _songs.value.retryOffset ?: _songs.value.nextOffset ?: 0
+                    _songs.value = catalogSectionFailure(_songs.value, catalogMessage(error, "歌曲加载失败，请重试"), failedOffset)
+                }
+            } finally {
+                if (owns(artist, revision)) {
+                    _songs.update { it.copy(loading = false, refreshing = false) }
+                    _loadingAllForDownload.value = false
+                }
+            }
+            if (!owns(artist, revision)) return@launch
+            val allSongs = _songs.value.items.distinctBy(Song::stableKey)
+            if (allSongs.isNotEmpty()) {
+                if (partialFailure) {
+                    AppNoticeCenter.post("已加载 ${allSongs.size} 首（后续分页失败），可先下载已加载曲目")
+                }
+                onReady(allSongs)
+            } else if (partialFailure) {
+                AppNoticeCenter.post("加载歌手全部歌曲失败，请稍后重试", failure = true)
             }
         }
     }

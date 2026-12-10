@@ -110,11 +110,14 @@ import com.songguomusic.app.ui.motion.referenceCardSmoothPhase
 import com.songguomusic.app.ui.motion.rememberSurfaceVisual
 import com.songguomusic.app.ui.motion.surfaceControlSource
 import com.songguomusic.app.ui.screens.home.ListeningCardPalette
+import com.songguomusic.app.ui.screens.playlist.PlaylistBatchSelection
 import com.songguomusic.app.ui.screens.playlist.PlaylistGlassLazyColumn
 import com.songguomusic.app.ui.screens.playlist.LocalGlassListActive
 import com.songguomusic.app.ui.screens.playlist.glassListViewport
 import com.songguomusic.app.ui.screens.playlist.PlaylistGlassListCard
+import com.songguomusic.app.ui.screens.playlist.PlaylistSelectableSongRow
 import com.songguomusic.app.ui.screens.playlist.PlaylistSongDivider
+import com.songguomusic.app.ui.screens.playlist.playlistVisibleSongs
 import kotlinx.coroutines.launch
 
 @Composable
@@ -292,14 +295,18 @@ internal fun CatalogSongSection(
     isPageActive: Boolean = true,
     showToolbar: Boolean = true,
     showPagingHint: Boolean = true,
+    selection: PlaylistBatchSelection? = null,
+    selectionEnabled: Boolean = true,
+    visibleSongsOverride: List<Pair<Int, Song>>? = null,
 ) {
     val busy by viewModel.busyKeys.collectAsStateWithLifecycle()
+    val batchBusy by viewModel.batchBusy.collectAsStateWithLifecycle()
     val neteaseLiked by viewModel.neteaseLikedIds.collectAsStateWithLifecycle()
     val platformLiked by viewModel.platformLikedKeys.collectAsStateWithLifecycle()
     val scroll = rememberLazyListState()
     val query = searchQuery.takeIf { searchActive }.orEmpty()
     val searching = query.isNotBlank()
-    val visible = remember(state.items, query) { filterCatalogSongs(state.items, query) }
+    val visible = visibleSongsOverride ?: remember(state.items, query) { playlistVisibleSongs(state.items, query) }
     val arrival = Modifier.contentArrival(viewModel, hasContent = state.items.isNotEmpty(), loading = state.loading && !state.refreshing)
     val autoLoad by remember(scroll, state.loading, state.error, state.nextOffset, searching, isPageActive) {
         derivedStateOf {
@@ -321,20 +328,31 @@ internal fun CatalogSongSection(
                 state.items.isEmpty() -> CatalogStatus(state.error ?: emptyMessage,
                     onRetry = onLoadMore.takeIf { state.error != null })
                 else -> PlaylistGlassLazyColumn(Modifier.fillMaxSize().then(arrival), state = scroll, contentPadding = PaddingValues(bottom = 132.dp)) {
-                    itemsIndexed(visible, key = { _, song -> song.stableKey }, contentType = { _, _ -> "catalog_song" }) { index, song ->
-                        AccountPlaylistSongRow(
-                            song = song,
-                            isFavorite = if (song.source == MusicSource.NETEASE) song.id in neteaseLiked else song.stableKey in platformLiked,
-                            busy = song.stableKey in busy,
-                            canStartPlayback = { !viewModel.playbackBusy.value },
-                            canRemoveFromCurrent = false,
-                            onPlay = { viewModel.play(song, onOpenPlayer) },
-                            onPlayNext = { viewModel.playNext(song) },
-                            onToggleFavorite = { viewModel.toggleFavorite(song) },
-                            onAddToPlaylist = { onAddToPlaylist(song) },
-                            onRemoveFromCurrent = {},
-                        )
-                        if (index < visible.lastIndex) PlaylistSongDivider(palette, 80.dp)
+                    itemsIndexed(visible, key = { _, (_, song) -> song.stableKey }, contentType = { _, _ -> "catalog_song" }) { visibleIndex, (originalIndex, song) ->
+                        val row: @Composable () -> Unit = {
+                            AccountPlaylistSongRow(
+                                song = song,
+                                isFavorite = if (song.source == MusicSource.NETEASE) song.id in neteaseLiked else song.stableKey in platformLiked,
+                                busy = song.stableKey in busy || batchBusy,
+                                selectionMode = selection?.active == true,
+                                onLongPress = if (selection != null && selectionEnabled) {
+                                    { selection.startWith(originalIndex, song) }
+                                } else null,
+                                canStartPlayback = { !viewModel.playbackBusy.value && !viewModel.batchBusy.value },
+                                canRemoveFromCurrent = false,
+                                onPlay = { viewModel.play(song, onOpenPlayer) },
+                                onPlayNext = { viewModel.playNext(song) },
+                                onToggleFavorite = { viewModel.toggleFavorite(song) },
+                                onAddToPlaylist = { onAddToPlaylist(song) },
+                                onRemoveFromCurrent = {},
+                            )
+                        }
+                        if (selection != null) {
+                            PlaylistSelectableSongRow(selection, originalIndex, song, enabled = selectionEnabled, content = row)
+                        } else {
+                            row()
+                        }
+                        if (visibleIndex < visible.lastIndex) PlaylistSongDivider(palette, 80.dp)
                     }
                     item("catalog-song-footer") {
                         CatalogSectionFooter(state.loading, state.error, state.nextOffset != null, onLoadMore)
@@ -680,6 +698,60 @@ internal fun CatalogPlaylistDialog(song: Song, glassColor: Color, viewModel: Cat
             onRefresh = { viewModel.loadWritablePlaylists(song.source, forceRefresh = true) },
             onDismiss = onDismiss,
             song = song,
+            glassColor = glassColor,
+        )
+    }
+}
+
+@Composable
+internal fun CatalogBatchPlaylistDialog(
+    songs: List<Song>,
+    glassColor: Color,
+    viewModel: CatalogViewModel,
+    onCompleted: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val first = songs.firstOrNull() ?: return
+    val source = first.source
+    val neteasePlaylists by viewModel.neteasePlaylists.collectAsStateWithLifecycle()
+    val platformPlaylists by viewModel.platformPlaylists.collectAsStateWithLifecycle()
+    val loading by viewModel.playlistsLoading.collectAsStateWithLifecycle()
+    val error by viewModel.playlistsError.collectAsStateWithLifecycle()
+    if (error != null) {
+        LiquidGlassDialogFrame("收藏到歌单", null, glassColor, onDismiss, ambientGlass = true, playbackBarMaterial = true) {
+            Text(error.orEmpty(), Modifier.padding(22.dp), color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium)
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = glassDismissAction(onDismiss)) { Text("关闭") }
+                TextButton(onClick = { viewModel.loadWritablePlaylists(source, forceRefresh = true) }) { Text("重试") }
+            }
+        }
+    } else if (source == MusicSource.NETEASE) {
+        NeteaseAddToPlaylistDialog(
+            playlists = neteasePlaylists,
+            loading = loading,
+            onRefresh = { viewModel.loadWritablePlaylists(source, forceRefresh = true) },
+            onAddTo = { id ->
+                neteasePlaylists.firstOrNull { it.id == id }?.let { target ->
+                    onDismiss()
+                    viewModel.addBatchToPlaylist(target, songs, onCompleted)
+                }
+            },
+            onDismiss = onDismiss,
+            song = null,
+            glassColor = glassColor,
+        )
+    } else {
+        PlatformAddToPlaylistDialog(
+            source = source,
+            playlists = platformPlaylists,
+            loading = loading,
+            onAddTo = { target ->
+                onDismiss()
+                viewModel.addBatchToPlaylist(target, songs, onCompleted)
+            },
+            onRefresh = { viewModel.loadWritablePlaylists(source, forceRefresh = true) },
+            onDismiss = onDismiss,
+            song = null,
             glassColor = glassColor,
         )
     }

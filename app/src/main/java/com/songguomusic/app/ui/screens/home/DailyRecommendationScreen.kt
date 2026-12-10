@@ -774,9 +774,6 @@ fun DailyRecommendationScreen(
                             }
                         }
                     } else null,
-                    onDownloadAll = if (viewModel.source == MusicSource.NETEASE && dailyDownloadRequest != null) {
-                        { dailyDownloadRequest(songs) }
-                    } else null,
                 )
     
                 when {
@@ -1041,6 +1038,13 @@ private fun RecommendationSongList(
                         isFavorite = isFavorite,
                         busy = resolvingKey == song.stableKey || batchBusy,
                         selectionMode = selection?.active == true,
+                        onLongPress = if (selection != null) {
+                            {
+                                if (!batchBusy && resolvingKey == null) {
+                                    selection.startWith(index, song)
+                                }
+                            }
+                        } else null,
                         canStartPlayback = canStartPlayback,
                         canRemoveFromCurrent = false,
                         onPlay = { onPlay(index) },

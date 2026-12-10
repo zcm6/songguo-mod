@@ -40,6 +40,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,6 +49,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -56,10 +59,14 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.download.DownloadLocation
 import com.songguomusic.app.data.download.DownloadTask
@@ -106,7 +113,22 @@ fun DownloadManagerScreen(
     viewModel: DownloadManagerViewModel = hiltViewModel(),
 ) {
     val tasks by viewModel.tasks.collectAsStateWithLifecycle()
+    val missingFileTaskIds by viewModel.missingFileTaskIds.collectAsStateWithLifecycle()
     val location by viewModel.location.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshFileAvailability()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(tasks) {
+        viewModel.refreshFileAvailability()
+    }
 
     val palette = animateListeningCardPalette(
         remember(playbackGlassColor) { deriveAmbientCollectionPalette(playbackGlassColor) },
@@ -416,13 +438,15 @@ fun DownloadManagerScreen(
                                 key = { _, task -> task.taskId },
                                 contentType = { _, _ -> "completed_download" },
                             ) { _, task ->
+                                val fileMissing = task.savedUri.isNullOrBlank() || task.taskId in missingFileTaskIds
                                 DownloadGlassCard(
                                     shape = cardShape,
                                     modifier = Modifier.testTag("download_completed_${task.taskId}"),
                                 ) {
                                     CompletedDownloadRow(
                                         task = task,
-                                        onPlay = { viewModel.playCompletedTask(task, onOpenPlayer) },
+                                        fileMissing = fileMissing,
+                                        onPlay = { if (!fileMissing) viewModel.playCompletedTask(task, onOpenPlayer) },
                                         onDelete = { deleteTarget = task },
                                     )
                                 }
@@ -479,7 +503,7 @@ fun DownloadManagerScreen(
 
         // Delete completed task dialog (remove record only vs delete local file)
         deleteTarget?.let { target ->
-            val hasFile = !target.savedUri.isNullOrBlank()
+            val hasFile = !target.savedUri.isNullOrBlank() && target.taskId !in missingFileTaskIds
             LiquidGlassDialogFrame(
                 title = "移除下载记录",
                 song = null,
@@ -756,6 +780,7 @@ private fun ActiveDownloadRow(
 @Composable
 private fun CompletedDownloadRow(
     task: DownloadTask,
+    fileMissing: Boolean,
     onPlay: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -765,58 +790,69 @@ private fun CompletedDownloadRow(
     val sizeText = remember(task.totalBytes) {
         if (task.totalBytes > 0L) formatBytes(task.totalBytes) else ""
     }
+    val decoration = if (fileMissing) TextDecoration.LineThrough else TextDecoration.None
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 74.dp)
-            .clickable(role = Role.Button, onClick = onPlay)
+            .clickable(enabled = !fileMissing, role = Role.Button, onClick = onPlay)
             .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        ArtworkImage(
-            uri = task.song.albumArtUri,
-            modifier = Modifier.size(50.dp),
-            cornerRadius = 11.dp,
-            fallbackSeed = task.song.albumId,
-        )
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .alpha(if (fileMissing) 0.42f else 1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = task.song.title,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (qualityBadge.isNotBlank()) {
-                    DownloadQualityTag(qualityBadge)
-                }
-            }
-            Text(
-                text = listOf(task.song.displayArtist, sizeText)
-                    .filter(String::isNotBlank)
-                    .joinToString(" · "),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            ArtworkImage(
+                uri = task.song.albumArtUri,
+                modifier = Modifier.size(50.dp),
+                cornerRadius = 11.dp,
+                fallbackSeed = task.song.albumId,
             )
-            if (task.fileName.isNotBlank()) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = task.song.title,
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        textDecoration = decoration,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (qualityBadge.isNotBlank()) {
+                        DownloadQualityTag(qualityBadge)
+                    }
+                }
                 Text(
-                    text = task.fileName,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                    text = listOf(task.song.displayArtist, sizeText)
+                        .filter(String::isNotBlank)
+                        .joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (task.fileName.isNotBlank()) {
+                    Text(
+                        text = task.fileName,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                        textDecoration = decoration,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
         GlassIconButton(

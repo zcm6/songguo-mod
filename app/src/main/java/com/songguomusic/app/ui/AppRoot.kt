@@ -1560,10 +1560,16 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                     debugSettingsCategory = SettingsCategory.PLAYBACK
                                     debugSettingsCategoryToken++
                                 }
+                                "settings_dedicated" -> {
+                                    navController.popBackStack(Routes.ROOT, inclusive = false)
+                                    topLevelPagerState.requestScrollToPage(SongChromeDestination.Settings.ordinal)
+                                    debugSettingsCategory = SettingsCategory.DEDICATED_SOURCE_DOWNLOAD
+                                    debugSettingsCategoryToken++
+                                }
                                 "settings_dedicated_login" -> {
                                     navController.popBackStack(Routes.ROOT, inclusive = false)
                                     topLevelPagerState.requestScrollToPage(SongChromeDestination.Settings.ordinal)
-                                    debugSettingsCategory = SettingsCategory.PLAYBACK
+                                    debugSettingsCategory = SettingsCategory.DEDICATED_SOURCE_DOWNLOAD
                                     debugSettingsCategoryToken++
                                     kotlinx.coroutines.delay(350L)
                                     debugOpenDedicatedLoginToken++
@@ -2246,7 +2252,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                     topLevelPage = true,
                                     pageActive = isTopLevelRoute && !accountOwnsInput && !playerOwnsInput &&
                                         topLevelPagerState.currentPage == SongChromeDestination.Settings.ordinal,
-                                    pageRetained = isTopLevelRoute &&
+                                    pageRetained = (isTopLevelRoute || currentRoute == Routes.DOWNLOADS || currentRoute == Routes.PLAYER) &&
                                         topLevelPagerState.settledPage == SongChromeDestination.Settings.ordinal,
                                     contentBottomPadding = topLevelContentBottomPadding,
                                     onScrollAtTopChanged = { rootScrollAtTop[3] = it },

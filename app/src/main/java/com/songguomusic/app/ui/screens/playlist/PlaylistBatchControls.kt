@@ -9,7 +9,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.QueueMusic
@@ -56,7 +55,6 @@ import com.songguomusic.app.ui.components.PageHeaderMetrics
 import com.songguomusic.app.ui.components.SoftLiquidGlyph
 import com.songguomusic.app.ui.components.SoftLiquidIcon
 import com.songguomusic.app.ui.components.clearLiquidGlass
-import com.songguomusic.app.ui.components.onboardingAnchor
 import com.songguomusic.app.ui.components.chrome.ProvideSongChromePlaybackMaterial
 import com.songguomusic.app.ui.components.rememberGlassIconIndication
 import com.songguomusic.app.ui.motion.LocalSongMotion
@@ -72,6 +70,10 @@ internal class PlaylistBatchSelection {
     private var selected by mutableStateOf(emptySet<String>())
     val selectedCount: Int get() = selected.size
     fun start() { active = true }
+    fun startWith(index: Int, song: Song) {
+        active = true
+        selected = setOf(playlistSelectionKey(index, song))
+    }
     fun finish() { active = false; selected = emptySet() }
     fun contains(index: Int, song: Song) = playlistSelectionKey(index, song) in selected
     fun toggle(index: Int, song: Song) {
@@ -106,10 +108,12 @@ internal fun PlaylistBatchBar(
     selection: PlaylistBatchSelection, visibleSongs: List<Pair<Int, Song>>, countLabel: String,
     canPlay: Boolean, onPlayAll: () -> Unit, busy: Boolean = false,
     canRemove: Boolean,
-    onPlayNext: () -> Unit, onCollect: () -> Unit, onRemove: () -> Unit = {},
+    onPlayNext: () -> Unit, onCollect: (() -> Unit)? = null, onRemove: () -> Unit = {},
     onDownload: (() -> Unit)? = null,
-    onDownloadAll: (() -> Unit)? = null,
     removeFromFavorites: Boolean = false,
+    playAllButtonTag: String = "playlist_play_all",
+    barTag: String = "playlist_action_bar",
+    inactiveTrailing: (@Composable RowScope.(interactive: Boolean) -> Unit)? = null,
 ) {
     val entry = LocalViewModelStoreOwner.current as? NavBackStackEntry
     val shareActionRoleProgram = when (entry?.destination?.route) {
@@ -126,10 +130,12 @@ internal fun PlaylistBatchBar(
     val progress = animateFloatAsState(if (active) 1f else 0f, motion.capsuleSurface(active), label = "batchToolbar")
     val nearOpen by remember { derivedStateOf { progress.value >= .93f } }
     val nearClosed by remember { derivedStateOf { progress.value <= .1f } }
+    val showBatchGlass by remember { derivedStateOf { active || progress.value > .01f } }
     val showBatchControls by remember { derivedStateOf { progress.value > .12f } }
     val actionInset = PageCardMetrics.HorizontalPadding - PageHeaderMetrics.ButtonSurfaceInset
     val touchSize = PageHeaderMetrics.TouchSize
-    val actionCount = 2 + (if (onDownload != null) 1 else 0) + (if (canRemove) 1 else 0)
+    val actionCount = (1 + (if (onCollect != null) 1 else 0) + (if (onDownload != null) 1 else 0) + (if (canRemove) 1 else 0))
+        .coerceAtLeast(1)
     val density = LocalDensity.current
     val source = LocalGlassBackgroundBackdrop.current
     val dark = !LocalGlassDarkInk.current
@@ -142,7 +148,7 @@ internal fun PlaylistBatchBar(
         LocalLayoutDirection provides LayoutDirection.Ltr,
     ) {
         BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = actionInset, vertical = 10.dp)
-            .height(52.dp).testTag("playlist_action_bar")) {
+            .height(52.dp).testTag(barTag)) {
             val capsuleWidth = (touchSize * actionCount)
                 .coerceAtMost((maxWidth - touchSize).coerceAtLeast(touchSize))
             val slotWidth = capsuleWidth / actionCount
@@ -156,41 +162,23 @@ internal fun PlaylistBatchBar(
                     playlistBatchGlassShape(progress.value, widthPx, heightPx, touchPx, insetPx, capsulePx, density.density)
                 }
             }
-            Row(Modifier.matchParentSize().padding(end = touchSize)
+            val inactiveInteractive = !active && nearClosed
+            Row(Modifier.matchParentSize()
                 .graphicsLayer { alpha = 1f - referenceCardSmoothPhase(progress.value, 0f, .35f) }
-                .then(if (active || !nearClosed) Modifier.clearAndSetSemantics { } else Modifier),
+                .then(if (!inactiveInteractive) Modifier.clearAndSetSemantics { } else Modifier),
                 verticalAlignment = Alignment.CenterVertically) {
-                PlaylistPlayAllControl(countLabel, canPlay && !active && nearClosed, onPlayAll)
-                if (onDownloadAll != null) {
-                    Box(
-                        Modifier.size(touchSize),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(
-                            Modifier.matchParentSize().padding(PageHeaderMetrics.ButtonSurfaceInset)
-                                .clearLiquidGlass(CircleShape, role = com.songguomusic.app.ui.glass.UiLayerSpec.FloatingControlRole),
-                        )
-                        PlaylistBatchIcon(
-                            icon = Icons.Rounded.Download,
-                            label = "下载歌单",
-                            tag = "playlist_download_all",
-                            enabled = nearClosed && visibleSongs.isNotEmpty() && !busy,
-                            onClick = onDownloadAll,
-                        )
-                    }
+                PlaylistPlayAllControl(countLabel, canPlay && inactiveInteractive, onPlayAll, buttonTag = playAllButtonTag)
+                inactiveTrailing?.invoke(this, inactiveInteractive)
+            }
+            if (showBatchGlass) {
+                ProvideSongChromePlaybackMaterial(source = source, dark = dark, reducedMotion = !motion.spatialMotionEnabled) {
+                    PlaylistBatchGlass(
+                        shape = frame,
+                        modifier = Modifier
+                            .matchParentSize()
+                            .graphicsLayer { alpha = referenceCardSmoothPhase(progress.value, 0f, .22f) },
+                    )
                 }
-            }
-            ProvideSongChromePlaybackMaterial(source = source, dark = dark, reducedMotion = !motion.spatialMotionEnabled) {
-                PlaylistBatchGlass(frame, Modifier.matchParentSize())
-            }
-
-            Box(Modifier.align(Alignment.CenterEnd).size(touchSize)
-                .onboardingAnchor("playlist_batch_btn", enabled = !active && visibleSongs.isNotEmpty())
-                .graphicsLayer { alpha = 1f - referenceCardSmoothPhase(progress.value, .03f, .34f) },
-                contentAlignment = Alignment.Center) {
-                if (!active) PlaylistBatchIcon(Icons.Filled.Checklist, "批量操作", "playlist_batch_enter",
-                    enabled = nearClosed && visibleSongs.isNotEmpty() && !busy, onClick = selection::start)
-                else Icon(Icons.Filled.Checklist, null, Modifier.size(PageHeaderMetrics.IconSize))
             }
             if (active || showBatchControls) {
                 val acceptsInput = active && nearOpen
@@ -235,7 +223,7 @@ internal fun PlaylistBatchBar(
                     val iconSize = Modifier.width(slotWidth).height(touchSize)
                     PlaylistBatchIcon(Icons.Filled.QueueMusic, "下一首播放", "playlist_batch_next",
                         enableActions, onPlayNext, iconSize)
-                    PlaylistBatchIcon(Icons.Filled.PlaylistAdd, "收藏到歌单", "playlist_batch_collect",
+                    if (onCollect != null) PlaylistBatchIcon(Icons.Filled.PlaylistAdd, "收藏到歌单", "playlist_batch_collect",
                         enableActions, onCollect, iconSize, trackSource = true)
                     if (onDownload != null) PlaylistBatchIcon(Icons.Rounded.Download, "下载所选",
                         "playlist_batch_download", enableActions, onDownload, iconSize)
