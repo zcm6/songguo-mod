@@ -51,4 +51,74 @@ class DedicatedNeteasePlaybackTest {
         assertFalse(full.copy(url = null).isFullDownloadFor(7))
         assertFalse(full.isFullDownloadFor(8))
     }
+
+    @Test fun profileDisplayRefreshDoesNotEmitNewPlaybackPolicyKey() {
+        val initial = account(34, true)
+        val renamed = initial.copy(
+            profile = initial.profile.copy(
+                nickname = "新昵称",
+                avatarUrl = "https://example.invalid/new-avatar.jpg",
+            ),
+        )
+        val keyBefore = DedicatedPlaybackPolicyKey.from(enabled = true, session = initial)
+        val keyAfterDisplayOnly = DedicatedPlaybackPolicyKey.from(enabled = true, session = renamed)
+        assertEquals(keyBefore, keyAfterDisplayOnly)
+
+        val keyAfterEntitlementChange = DedicatedPlaybackPolicyKey.from(
+            enabled = true,
+            session = initial.copy(profile = initial.profile.copy(svipActive = false)),
+        )
+        assertNotEquals(keyBefore, keyAfterEntitlementChange)
+
+        val keyAfterCookieRotation = DedicatedPlaybackPolicyKey.from(
+            enabled = true,
+            session = initial.copy(cookie = UUID.randomUUID().toString()),
+        )
+        assertNotEquals(keyBefore, keyAfterCookieRotation)
+        assertNotEquals(keyBefore, DedicatedPlaybackPolicyKey.from(enabled = false, session = initial))
+    }
+
+    @Test fun dedicatedRefreshOutcomeDistinguishesRefreshedExpiredAndNetworkUnavailable() = runBlocking {
+        val current = account(34, true)
+        var expiredCalls = 0
+        var savedProfile: NeteaseSessionProfile? = null
+
+        val offline = resolveDedicatedRefreshOutcome(
+            current = current,
+            fetchProfile = { throw java.io.IOException("offline") },
+            currentCookie = { current.cookie },
+            onSave = { _, p -> savedProfile = p },
+            onExpire = { expiredCalls++ },
+        )
+        assertEquals(DedicatedRefreshOutcome.NETWORK_UNAVAILABLE, offline)
+        assertEquals(0, expiredCalls)
+        assertNull(savedProfile)
+
+        val expired = resolveDedicatedRefreshOutcome(
+            current = current,
+            fetchProfile = { null },
+            currentCookie = { current.cookie },
+            onSave = { _, p -> savedProfile = p },
+            onExpire = { expiredCalls++ },
+        )
+        assertEquals(DedicatedRefreshOutcome.EXPIRED, expired)
+        assertEquals(1, expiredCalls)
+
+        val refreshedProfile = current.profile.copy(nickname = "已刷新")
+        val refreshed = resolveDedicatedRefreshOutcome(
+            current = current,
+            fetchProfile = { refreshedProfile },
+            currentCookie = { current.cookie },
+            onSave = { _, p -> savedProfile = p },
+            onExpire = { expiredCalls++ },
+        )
+        assertEquals(DedicatedRefreshOutcome.REFRESHED, refreshed)
+        assertEquals("已刷新", savedProfile?.nickname)
+        assertEquals(1, expiredCalls)
+
+        assertEquals(
+            DedicatedRefreshOutcome.NOT_CONFIGURED,
+            resolveDedicatedRefreshOutcome(null, { error("unused") }, { null }, { _, _ -> }, {}),
+        )
+    }
 }

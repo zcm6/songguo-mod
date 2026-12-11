@@ -18,6 +18,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.DigestInputStream
@@ -32,6 +33,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
 
 internal const val LEGACY_STORAGE_PERMISSION_MESSAGE =
     "Android 8–9 请先授权存储权限，或在下载设置中选择自定义目录"
@@ -41,9 +45,161 @@ internal interface DownloadStorage {
     fun isUriAccessible(uri: Uri): Boolean
     fun entries(location: DownloadLocation): Map<String, Uri>
     fun releaseUnusedTreePermissions(activeTreeUri: String?, referencedTreeUris: Set<String>)
+    suspend fun recoverPendingOverwrites() {}
     suspend fun deleteSaved(uri: Uri, stillOwned: () -> Boolean)
     suspend fun save(location: DownloadLocation, fileName: String, source: File, overwrite: Boolean,
         onPublished: (uri: Uri, replaced: Uri?) -> Unit): Uri?
+}
+
+@Serializable
+internal data class OverwriteJournalLocation(
+    val isTree: Boolean,
+    val treeUri: String? = null,
+    val label: String = "",
+    val relativePath: String = "Music/松果SONG",
+) {
+    fun toDownloadLocation(): DownloadLocation = if (isTree) {
+        DownloadLocation.CustomTree(requireNotNull(treeUri), label)
+    } else {
+        DownloadLocation.DefaultMediaStore(relativePath)
+    }
+
+    companion object {
+        fun from(location: DownloadLocation): OverwriteJournalLocation = when (location) {
+            is DownloadLocation.CustomTree -> OverwriteJournalLocation(
+                isTree = true,
+                treeUri = location.treeUri,
+                label = location.label,
+            )
+            is DownloadLocation.DefaultMediaStore -> OverwriteJournalLocation(
+                isTree = false,
+                relativePath = location.relativePath,
+            )
+        }
+    }
+}
+
+@Serializable
+internal data class OverwriteJournalEntry(
+    val id: String,
+    val targetName: String,
+    val originalName: String,
+    val backupName: String,
+    val stageName: String,
+    val stageUri: String,
+    val backupUri: String? = null,
+    val isTree: Boolean,
+    val location: OverwriteJournalLocation,
+)
+
+internal class OverwriteRecoveryJournal(
+    private val file: () -> File,
+    private val json: Json = Json { ignoreUnknownKeys = true },
+) {
+    private val lock = Any()
+    private val serializer = ListSerializer(OverwriteJournalEntry.serializer())
+
+    fun read(): List<OverwriteJournalEntry> = synchronized(lock) {
+        val target = file()
+        if (!target.isFile) return@synchronized emptyList()
+        runCatching { json.decodeFromString(serializer, target.readText()) }.getOrDefault(emptyList())
+    }
+
+    fun upsert(entry: OverwriteJournalEntry) = synchronized(lock) {
+        val updated = read().filterNot { it.id == entry.id } + entry
+        writeLocked(updated)
+    }
+
+    fun remove(id: String) = synchronized(lock) {
+        val current = read()
+        val remaining = current.filterNot { it.id == id }
+        if (remaining.size != current.size) writeLocked(remaining)
+    }
+
+    fun write(entries: List<OverwriteJournalEntry>) = synchronized(lock) {
+        writeLocked(entries)
+    }
+
+    private fun writeLocked(entries: List<OverwriteJournalEntry>) {
+        val target = file()
+        if (entries.isEmpty()) {
+            target.delete()
+            return
+        }
+        target.parentFile?.mkdirs()
+        val temp = File(target.parentFile, target.name + ".tmp")
+        try {
+            temp.writeText(json.encodeToString(serializer, entries))
+            try {
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            temp.delete()
+        }
+    }
+}
+
+internal interface OverwriteRecoveryOps {
+    fun entries(location: DownloadLocation): Map<String, String>
+    fun displayName(uri: String): String?
+    fun rename(uri: String, newName: String, isTree: Boolean): String
+    fun delete(uri: String)
+}
+
+internal fun recoverPendingOverwriteEntries(
+    journal: OverwriteRecoveryJournal,
+    ops: OverwriteRecoveryOps,
+) {
+    val pending = journal.read()
+    if (pending.isEmpty()) return
+    for (entry in pending) {
+        try {
+            val location = entry.location.toDownloadLocation()
+            val currentEntries = ops.entries(location)
+            val targetEntry = currentEntries.entries.firstOrNull {
+                it.key.equals(entry.targetName, ignoreCase = true) ||
+                    it.key.equals(entry.originalName, ignoreCase = true)
+            }
+            val backupEntry = currentEntries.entries.firstOrNull {
+                it.key.equals(entry.backupName, ignoreCase = true)
+            }
+            val resolvedBackupUri = backupEntry?.value ?: entry.backupUri?.takeIf { candidate ->
+                candidate != targetEntry?.value &&
+                    runCatching { ops.displayName(candidate) }.getOrNull()?.equals(entry.backupName, ignoreCase = true) == true
+            }
+
+            if (targetEntry != null) {
+                if (resolvedBackupUri != null && resolvedBackupUri != targetEntry.value) {
+                    ops.delete(resolvedBackupUri)
+                }
+                if (entry.stageUri != targetEntry.value) {
+                    val stageName = runCatching { ops.displayName(entry.stageUri) }.getOrNull()
+                    if (stageName != null && stageName.equals(entry.stageName, ignoreCase = true)) {
+                        runCatching { ops.delete(entry.stageUri) }
+                    }
+                }
+                journal.remove(entry.id)
+            } else if (resolvedBackupUri != null) {
+                if (entry.stageUri != resolvedBackupUri) {
+                    runCatching { ops.delete(entry.stageUri) }
+                }
+                ops.rename(resolvedBackupUri, entry.originalName, entry.isTree)
+                journal.remove(entry.id)
+            } else {
+                val stageName = runCatching { ops.displayName(entry.stageUri) }.getOrNull()
+                if (stageName != null && stageName.equals(entry.stageName, ignoreCase = true)) {
+                    runCatching { ops.delete(entry.stageUri) }
+                }
+                journal.remove(entry.id)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Retain the journal entry so the next startup can retry recovery.
+        }
+    }
 }
 
 internal fun unusedDownloadTrees(
@@ -56,8 +212,31 @@ internal fun unusedDownloadTrees(
 internal class DownloadStorageManager @Inject constructor(@ApplicationContext private val context: Context) : DownloadStorage {
     private val resolver = context.contentResolver
     private val publication = Mutex()
+    private val overwriteJournal = OverwriteRecoveryJournal(
+        file = { File(context.filesDir, "download_overwrite_journal.json") },
+    )
     private val music = if (Build.VERSION.SDK_INT >= 29) MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         else MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+
+    override suspend fun recoverPendingOverwrites() = publication.withLock {
+        recoverPendingOverwriteEntries(
+            journal = overwriteJournal,
+            ops = object : OverwriteRecoveryOps {
+                override fun entries(location: DownloadLocation): Map<String, String> =
+                    this@DownloadStorageManager.entries(location).mapValues { it.value.toString() }
+
+                override fun displayName(uri: String): String? =
+                    this@DownloadStorageManager.name(Uri.parse(uri))
+
+                override fun rename(uri: String, newName: String, isTree: Boolean): String =
+                    this@DownloadStorageManager.rename(Uri.parse(uri), newName, isTree).toString()
+
+                override fun delete(uri: String) {
+                    this@DownloadStorageManager.delete(Uri.parse(uri))
+                }
+            },
+        )
+    }
 
     override fun choose(tree: Uri): DownloadLocation.CustomTree {
         require(DocumentsContract.isTreeUri(tree))
@@ -226,12 +405,37 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
                 }
                 currentCoroutineContext().ensureActive()
                 withContext(NonCancellable) {
+                    val journalId = existing?.let { nonce.toString() }
+                    val backupName = existing?.let { "song-backup-$nonce.$suffix" }
+                    var journalEntry = if (existing != null && journalId != null && backupName != null) {
+                        OverwriteJournalEntry(
+                            id = journalId,
+                            targetName = fileName,
+                            originalName = existing.key,
+                            backupName = backupName,
+                            stageName = temporary,
+                            stageUri = uri.toString(),
+                            backupUri = existing.value.toString(),
+                            isTree = tree,
+                            location = OverwriteJournalLocation.from(location),
+                        ).also { overwriteJournal.upsert(it) }
+                    } else null
+
                     val backup = existing?.let {
-                        try {
-                            rename(it.value, "song-backup-$nonce.$suffix", tree)
+                        val renamedBackup = try {
+                            rename(it.value, requireNotNull(backupName), tree)
                         } catch (security: SecurityException) {
+                            journalId?.let { id -> runCatching { overwriteJournal.remove(id) } }
                             throw IllegalStateException("同名文件由其他应用创建，无法覆盖；请先手动删除或更换目录", security)
+                        } catch (failure: Exception) {
+                            journalId?.let { id -> runCatching { overwriteJournal.remove(id) } }
+                            throw failure
                         }
+                        journalEntry?.copy(backupUri = renamedBackup.toString())?.let { updated ->
+                            journalEntry = updated
+                            runCatching { overwriteJournal.upsert(updated) }
+                        }
+                        renamedBackup
                     }
                     val published = try {
                         rename(uri, fileName, tree).also { renamed ->
@@ -240,16 +444,26 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
                             if (!tree) check(resolver.update(renamed, ContentValues().apply { put("is_pending", 0) }, null, null) == 1)
                         }
                     } catch (failure: Exception) {
-                        runCatching {
+                        val stageCleaned = runCatching {
                             stage?.let { delete(it) }
                             stage = null
-                        }.exceptionOrNull()?.let(failure::addSuppressed)
-                        if (backup != null) runCatching { rename(backup, existing.key, tree) }
-                            .exceptionOrNull()?.let(failure::addSuppressed)
+                        }
+                        stageCleaned.exceptionOrNull()?.let(failure::addSuppressed)
+                        val backupRestored = if (backup != null) {
+                            runCatching { rename(backup, existing.key, tree) }.also {
+                                it.exceptionOrNull()?.let(failure::addSuppressed)
+                            }.isSuccess
+                        } else true
+                        if (journalId != null && stageCleaned.isSuccess && backupRestored) {
+                            runCatching { overwriteJournal.remove(journalId) }
+                        }
                         throw failure
                     }
                     stage = null
-                    if (backup != null) runCatching { delete(backup) }
+                    val backupCleaned = if (backup != null) runCatching { delete(backup) }.isSuccess else true
+                    if (journalId != null && backupCleaned) {
+                        runCatching { overwriteJournal.remove(journalId) }
+                    }
                     onPublished(published, existing?.value)
                     published
                 }

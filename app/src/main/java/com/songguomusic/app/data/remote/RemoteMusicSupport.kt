@@ -21,10 +21,15 @@ import javax.inject.Singleton
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
@@ -281,10 +286,20 @@ internal fun parsePrivatePlaybackAccounts(text: String): Map<MusicSource, Privat
 
 @Singleton
 class PrivatePlaybackAccounts @Inject constructor(@ApplicationContext private val context: Context) {
+    private val loadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val credentials by lazy {
         try { context.assets.open("private-playback-accounts.json").bufferedReader().use { parsePrivatePlaybackAccounts(it.readText()) } }
         catch (_: Exception) { emptyMap() }
     }
+    private val _configuredSourcesFlow = MutableStateFlow<Set<MusicSource>>(emptySet())
+    val configuredSourcesFlow: StateFlow<Set<MusicSource>> = _configuredSourcesFlow.asStateFlow()
+
+    init {
+        loadScope.launch {
+            _configuredSourcesFlow.value = credentials.keys
+        }
+    }
+
     val configuredSources: Set<MusicSource> get() = credentials.keys
     internal fun credential(source: MusicSource): PrivatePlaybackCredential? = credentials[source]
 }

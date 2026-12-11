@@ -402,11 +402,15 @@ class PlayerController @Inject constructor(
         observeListeningAccounts()
         scope.launch {
             var previousEnabled: Boolean? = null
-            dedicatedAccounts.policy.collect { (enabled, dedicated) ->
+            dedicatedAccounts.policy.collect { policyKey ->
                 previousEnabled?.let { previous ->
-                    refreshPrivatePlaybackPolicy(enabled, dedicated != null, toggleChanged = previous != enabled)
+                    refreshPrivatePlaybackPolicy(
+                        policyKey.enabled,
+                        policyKey.hasActiveDedicatedAccount,
+                        toggleChanged = previous != policyKey.enabled,
+                    )
                 }
-                previousEnabled = enabled
+                previousEnabled = policyKey.enabled
             }
         }
         scope.launch {

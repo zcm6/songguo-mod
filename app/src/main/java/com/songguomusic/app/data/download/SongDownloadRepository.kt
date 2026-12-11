@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import com.songguomusic.app.data.download.DownloadTaskStatus.*
 import com.songguomusic.app.data.model.*
+import com.songguomusic.app.data.prefs.PlaybackSessionRepository
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.remote.NeteasePlaybackData
 import com.songguomusic.app.data.remote.RemoteMusicRepository
@@ -39,6 +40,7 @@ class SongDownloadRepository internal constructor(
     private val resolveDownload: suspend (Song, PlaybackQuality) -> RemoteMusicRepository.DownloadGrant,
     private val requireCurrentGrant: suspend (Song, PlaybackQuality, RemoteMusicRepository.DownloadGrant) -> Unit,
     private val fetchCover: suspend (String?) -> CoverJpeg?,
+    private val referencedPlaybackUris: suspend () -> Collection<String> = { emptyList() },
 ) {
     @Inject internal constructor(
         @ApplicationContext context: Context,
@@ -47,6 +49,7 @@ class SongDownloadRepository internal constructor(
         covers: EchoCoverProcessor,
         clients: SongHttpClients,
         settings: SettingsRepository,
+        playbackSessions: PlaybackSessionRepository,
         json: Json,
     ) : this(
         storage, settings,
@@ -58,12 +61,16 @@ class SongDownloadRepository internal constructor(
         remote::resolveDownload,
         remote::requireCurrentGrant,
         covers::fetch,
+        { playbackSessions.session.first()?.songs?.mapNotNull(Song::localContentUri).orEmpty() },
     )
 
     private val controls = Mutex()
+    private val rowLock = Any()
     private val slots = Semaphore(3)
     private val historyLoaded = CompletableDeferred<Unit>()
     private val historySaves = Channel<Unit>(Channel.CONFLATED)
+    @Volatile private var historyWriteBlocked = false
+    internal val isHistoryWriteBlocked: Boolean get() = historyWriteBlocked
     private val scratch by lazy {
         File(cacheDirectory(), "song_download_staging").apply {
             check(isDirectory || mkdirs())
@@ -80,20 +87,39 @@ class SongDownloadRepository internal constructor(
     private fun discardPartial(id: String) { partials.remove(id)?.file?.delete() }
     private data class Destination(val location: DownloadLocation, val overwrite: Boolean)
     private val rows = MutableStateFlow(emptyList<DownloadTask>())
-    val tasks = rows.asStateFlow()
+    val tasks: StateFlow<List<DownloadTask>> = rows.asStateFlow()
+    private val workingState = MutableStateFlow(false)
+    val hasWorkingTasks: StateFlow<Boolean> = workingState.asStateFlow()
+    private val progressByTask = MutableStateFlow<Map<String, DownloadTransferProgress>>(emptyMap())
+    val transferProgress: StateFlow<Map<String, DownloadTransferProgress>> = progressByTask.asStateFlow()
     private val completedFileAvailability = CompletedDownloadFileAvailability(tasks, scope) { uri ->
         storage.isUriAccessible(Uri.parse(uri))
     }
     /** IDs of completed downloads whose saved file is missing or unreadable. */
     val missingFileTaskIds: StateFlow<Set<String>> = completedFileAvailability.missingFileTaskIds
+    val completedPlayableSongs: StateFlow<List<Song>> = combine(rows, missingFileTaskIds) { list, missing ->
+        list.asSequence()
+            .filter { it.status == COMPLETED && !it.savedUri.isNullOrBlank() && it.taskId !in missing }
+            .sortedByDescending { it.updatedAtMs }
+            .mapNotNull { it.toPlayableLocalSong() }
+            .distinctBy { it.id }
+            .toList()
+    }.stateIn(scope, SharingStarted.Eagerly, emptyList())
     private val batchStart = MutableStateFlow(0L)
-    val activeSummary = combine(rows, batchStart) { list, since ->
+    val activeSummary: StateFlow<DownloadActiveSummary> = combine(rows, progressByTask, batchStart) { list, progress, since ->
         val running = list.filter { it.status in working && it.status != QUEUED }
         val current = running.firstOrNull()
-        DownloadActiveSummary(running.size, list.count { it.status == QUEUED },
-            list.count { it.status == COMPLETED && it.updatedAtMs >= since },
-            current?.song?.title.orEmpty(),
-            if (current != null && current.totalBytes > 0) (current.downloadedBytes * 100.0 / current.totalBytes).toInt().coerceIn(0,100) else 0)
+        val live = current?.let { progress[it.taskId] }
+        val downloaded = live?.downloadedBytes ?: current?.downloadedBytes ?: 0L
+        val total = live?.totalBytes?.takeIf { it > 0L } ?: current?.totalBytes ?: 0L
+        val percent = if (current != null && total > 0L) (downloaded * 100.0 / total).toInt().coerceIn(0, 100) else 0
+        DownloadActiveSummary(
+            activeCount = running.size,
+            queuedCount = list.count { it.status == QUEUED },
+            completedInBatch = list.count { it.status == COMPLETED && it.updatedAtMs >= since },
+            currentTitle = current?.song?.title.orEmpty(),
+            progressPercent = percent,
+        )
     }.stateIn(scope, SharingStarted.Eagerly, DownloadActiveSummary())
     private val selected = settings.downloadTree.map { tree ->
         tree?.let { DownloadLocation.CustomTree(it.first, it.second) } ?: DownloadLocation.DefaultMediaStore()
@@ -104,6 +130,13 @@ class SongDownloadRepository internal constructor(
     init {
         scope.launch {
             try {
+                try {
+                    storage.recoverPendingOverwrites()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Pending overwrite recovery must not prevent startup.
+                }
                 restoreHistory()
             } finally {
                 historyLoaded.complete(Unit)
@@ -112,20 +145,46 @@ class SongDownloadRepository internal constructor(
         }
     }
 
+    private fun mutateRows(transform: (List<DownloadTask>) -> List<DownloadTask>): List<DownloadTask> = synchronized(rowLock) {
+        val updated = transform(rows.value)
+        rows.value = updated
+        workingState.value = updated.any { it.status in working }
+        updated
+    }
+
+    private fun updateTransferProgress(id: String, progress: DownloadTransferProgress) {
+        progressByTask.update { current -> current + (id to progress) }
+    }
+
+    private fun clearTransferProgress(ids: Collection<String>) {
+        if (ids.isEmpty()) return
+        progressByTask.update { current ->
+            if (ids.any(current::containsKey)) current - ids.toSet() else current
+        }
+    }
+
     private suspend fun restoreHistory() {
-        val loaded = try {
+        val loaded = when (val result = try {
             history.read()
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            // A missing or unreadable history must not prevent starting new downloads.
-            return
+        } catch (cause: Throwable) {
+            HistoryLoadResult.Failed(cause)
+        }) {
+            HistoryLoadResult.Missing -> emptyList()
+            is HistoryLoadResult.Loaded -> result.tasks
+            is HistoryLoadResult.Failed -> {
+                // Keep the on-disk history file untouched and prevent any subsequent write from overwriting it.
+                historyWriteBlocked = true
+                runCatching { history.backupUnreadable() }
+                return
+            }
         }
         val restored = loaded.map { task ->
             val clean = task.withoutTransientPlayback()
             if (clean.status.isUnfinished) clean.copy(status = PAUSED, downloadedBytes = 0L) else clean
         }
-        completedFileAvailability.updateCompletedTasks { rows.value = restored }
+        completedFileAvailability.updateCompletedTasks { mutateRows { restored } }
         if (restored != loaded || restored.historySnapshot().size < restored.size) scheduleHistorySave()
     }
 
@@ -140,13 +199,22 @@ class SongDownloadRepository internal constructor(
     }
 
     private suspend fun saveHistory() {
+        if (historyWriteBlocked) return
         // Read the latest state only after the previous write has finished.
         val snapshot = rows.value.historySnapshot()
         try {
             history.write(snapshot)
+            val playbackTrees = try {
+                referencedPlaybackUris().mapNotNull(::extractSafTreeUri).toSet()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Do not release SAF grants if the persisted playback queue could not be read.
+                return
+            }
             controls.withLock {
-                // Keep grants referenced by either the saved history or the live queue.
-                val referenced = (snapshot.asSequence() + rows.value.asSequence()).referencedDownloadTrees()
+                // Keep grants referenced by saved history, live tasks (including retryable tasks), or the playback queue.
+                val referenced = (snapshot.asSequence() + rows.value.asSequence()).referencedDownloadTrees() + playbackTrees
                 storage.releaseUnusedTreePermissions(settings.downloadTree.first()?.first, referenced)
             }
         } catch (cancelled: CancellationException) {
@@ -204,7 +272,7 @@ class SongDownloadRepository internal constructor(
         }
         if (new.isEmpty()) return@controlDownloads 0
         if (tasks.value.none { it.status in working }) batchStart.value = now
-        rows.update { it + new }
+        mutateRows { it + new }
         scheduleHistorySave()
         start(new)
         new.size
@@ -215,6 +283,7 @@ class SongDownloadRepository internal constructor(
         try {
             startDownloadService()
         } catch (failure: Exception) {
+            clearTransferProgress(list.map { it.taskId })
             list.forEach { row -> update(row.taskId) { it.copy(status = FAILED, errorMessage = "下载前台服务未能启动") } }
             return
         }
@@ -227,17 +296,27 @@ class SongDownloadRepository internal constructor(
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (failure: Exception) {
                     currentCoroutineContext().ensureActive()
+                    val latest = progressByTask.value[id]
+                    clearTransferProgress(setOf(id))
                     // HTTP and provider exceptions may contain signed URLs.
-                    update(id) { it.copy(status = FAILED, errorMessage = when (failure) {
-                        is SecurityException -> if (failure.message == LEGACY_STORAGE_PERMISSION_MESSAGE)
-                            LEGACY_STORAGE_PERMISSION_MESSAGE else "目标目录没有写入权限，请重新选择下载目录"
-                        is IOException -> "网络或文件写入失败"
-                        is IllegalStateException -> failure.message?.takeIf { it.length <= 48 && !it.contains("http", true) }
-                            ?: "未取得完整音频或文件处理失败"
-                        else -> "未取得完整音频或文件处理失败"
-                    }) }
+                    update(id) { task ->
+                        task.copy(
+                            status = FAILED,
+                            downloadedBytes = latest?.downloadedBytes ?: partials[id]?.file?.length() ?: task.downloadedBytes,
+                            totalBytes = latest?.totalBytes?.takeIf { it > 0L } ?: task.totalBytes,
+                            errorMessage = when (failure) {
+                                is SecurityException -> if (failure.message == LEGACY_STORAGE_PERMISSION_MESSAGE)
+                                    LEGACY_STORAGE_PERMISSION_MESSAGE else "目标目录没有写入权限，请重新选择下载目录"
+                                is IOException -> "网络或文件写入失败"
+                                is IllegalStateException -> failure.message?.takeIf { it.length <= 48 && !it.contains("http", true) }
+                                    ?: "未取得完整音频或文件处理失败"
+                                else -> "未取得完整音频或文件处理失败"
+                            },
+                        )
+                    }
                 } finally {
                     if (id !in pausing) discardPartial(id)
+                    if (rows.value.find { it.taskId == id }?.status !in working) clearTransferProgress(setOf(id))
                 }
             }
             jobs[id] = job
@@ -248,7 +327,7 @@ class SongDownloadRepository internal constructor(
 
     private fun update(id: String, change: (DownloadTask) -> DownloadTask) {
         var statusChanged = false
-        rows.update { items -> items.map { item ->
+        mutateRows { items -> items.map { item ->
             if (item.taskId == id) {
                 val updated = change(item).copy(updatedAtMs = System.currentTimeMillis())
                 if (updated.status != item.status) statusChanged = true
@@ -269,6 +348,7 @@ class SongDownloadRepository internal constructor(
         val resolved = inferPlaybackQuality(data.level, data.br, row.requestedQuality)
         update(id) { it.copy(fileName = name, resolvedQuality = resolved, status = DOWNLOADING, totalBytes = data.size) }
         if (!target.overwrite && storage.entries(target.location).keys.any { it.equals(name, true) }) {
+            clearTransferProgress(setOf(id))
             update(id) { it.copy(status = CANCELLED, errorMessage = "已跳过同名文件") }
             return
         }
@@ -282,23 +362,33 @@ class SongDownloadRepository internal constructor(
             Partial(File.createTempFile("song-", ".part", scratch), grant, resource).also { partials[id] = it }
         }
         val raw = partial.file
-        transfer(id, data, partial, cdn)
-        update(id) { it.copy(status = TAGGING) }
+        val finalBytes = transfer(id, data, partial, cdn)
+        update(id) { it.copy(status = TAGGING, downloadedBytes = finalBytes, totalBytes = finalBytes) }
         val tagged = File.createTempFile("song-", ".tagged", scratch)
         try {
             val albumArtist = song.catalogAlbum?.artistName?.takeIf { it.isNotBlank() } ?: song.artist
             val tags = AudioTags(song.title, song.artist, song.album, albumArtist, song.track.takeIf { it > 0 }?.toString().orEmpty())
             val cover = if (ext == "mp3" || ext == "flac") fetchCover(song.remoteArtworkUrl) else null
-            LosslessAudioTagger.rewrite(raw, tagged, ext, tags, cover)
+            val coroutineContext = currentCoroutineContext()
+            LosslessAudioTagger.rewrite(raw, tagged, ext, tags, cover) {
+                coroutineContext.ensureActive()
+            }
             requireCurrentGrant(song, row.requestedQuality, grant)
             currentCoroutineContext().ensureActive()
             update(id) { it.copy(status = SAVING) }
             val saved = storage.save(target.location, name, tagged, target.overwrite) { uri, replaced ->
+                clearTransferProgress(setOf(id))
                 completedFileAvailability.updateCompletedTasks {
-                    rows.update { list -> list.map { task ->
+                    mutateRows { list -> list.map { task ->
                         when {
-                            task.taskId == id -> task.copy(status = COMPLETED, savedUri = uri.toString(),
-                                savedDisplayPath = target.location.displayPath + "/" + name, updatedAtMs = System.currentTimeMillis())
+                            task.taskId == id -> task.copy(
+                                status = COMPLETED,
+                                downloadedBytes = finalBytes,
+                                totalBytes = finalBytes,
+                                savedUri = uri.toString(),
+                                savedDisplayPath = target.location.displayPath + "/" + name,
+                                updatedAtMs = System.currentTimeMillis(),
+                            )
                             replaced != null && task.savedUri == replaced.toString() -> task.copy(savedUri = null)
                             else -> task
                         }
@@ -306,11 +396,14 @@ class SongDownloadRepository internal constructor(
                 }
                 scheduleHistorySave()
             }
-            if (saved == null) update(id) { it.copy(status = CANCELLED, errorMessage = "已跳过同名文件") }
+            if (saved == null) {
+                clearTransferProgress(setOf(id))
+                update(id) { it.copy(status = CANCELLED, errorMessage = "已跳过同名文件") }
+            }
         } finally { tagged.delete() }
     }
 
-    private suspend fun transfer(id: String, data: NeteasePlaybackData, part: Partial, url: okhttp3.HttpUrl) {
+    private suspend fun transfer(id: String, data: NeteasePlaybackData, part: Partial, url: okhttp3.HttpUrl): Long {
         val offset = part.file.length()
         val resume = offset > 0 && part.etag != null && (data.size <= 0 || offset < data.size)
         val request = Request.Builder().url(url).apply {
@@ -321,6 +414,7 @@ class SongDownloadRepository internal constructor(
             }
         }.build()
         val context = currentCoroutineContext()
+        var finalReceived = offset
         cdnCalls.newCall(request).runCancellable { response ->
             val append = resume && response.code == 206
             check(response.code == 200 || append)
@@ -338,7 +432,10 @@ class SongDownloadRepository internal constructor(
             val total = data.size.takeIf { it > 0 } ?: if (length >= 0) start + length else 0L
             val buffer = ByteArray(64 * 1024)
             var received = start
-            var nextUpdate = 0L
+            var lastMeasuredBytes = start
+            var lastMeasuredMs = System.nanoTime() / 1_000_000L
+            var nextUpdate = lastMeasuredMs + 250L
+            updateTransferProgress(id, DownloadTransferProgress(downloadedBytes = start, totalBytes = total, speedBytesPerSec = 0L))
             java.io.FileOutputStream(part.file, append).use { out ->
                 val stream = body.byteStream()
                 while (true) {
@@ -350,14 +447,21 @@ class SongDownloadRepository internal constructor(
                     received += count
                     val now = System.nanoTime() / 1_000_000L
                     if (now >= nextUpdate) {
-                        update(id) { it.copy(downloadedBytes = received, totalBytes = total) }
-                        nextUpdate = now + 250
+                        val elapsedMs = (now - lastMeasuredMs).coerceAtLeast(1L)
+                        val deltaBytes = (received - lastMeasuredBytes).coerceAtLeast(0L)
+                        val speed = (deltaBytes * 1000L) / elapsedMs
+                        updateTransferProgress(id, DownloadTransferProgress(received, total, speed))
+                        lastMeasuredBytes = received
+                        lastMeasuredMs = now
+                        nextUpdate = now + 250L
                     }
                 }
             }
             check(received > 0 && (length < 0 || received - start == length) && (data.size <= 0 || received == data.size))
-            update(id) { it.copy(downloadedBytes = received, totalBytes = received) }
+            finalReceived = received
+            updateTransferProgress(id, DownloadTransferProgress(received, received, 0L))
         }
+        return finalReceived
     }
 
     // Called with controls held. Once jobs are cancelled, finish the corresponding row changes.
@@ -369,11 +473,26 @@ class SongDownloadRepository internal constructor(
                 stopping.forEach { it.cancel() }
                 stopping.joinAll()
             } finally { pausing.removeAll(targets) }
+            val progressSnapshot = progressByTask.value
+            val partialBytes = targets.associateWith { partials[it]?.file?.length() }
             val terminal = rows.value.filter { it.taskId in targets && !it.status.isUnfinished }
             if (next == CANCELLED) targets.forEach(::discardPartial) else terminal.forEach { discardPartial(it.taskId) }
-            rows.update { list -> list.map {
-                if (it.taskId in targets && (it.status in working || next == CANCELLED && it.status == PAUSED))
-                    it.copy(status = next, updatedAtMs = System.currentTimeMillis()) else it
+            clearTransferProgress(targets)
+            mutateRows { list -> list.map { task ->
+                if (task.taskId in targets && (task.status in working || next == CANCELLED && task.status == PAUSED)) {
+                    val progress = progressSnapshot[task.taskId]
+                    val persistedBytes = when (next) {
+                        PAUSED -> partialBytes[task.taskId] ?: progress?.downloadedBytes ?: task.downloadedBytes
+                        else -> progress?.downloadedBytes ?: task.downloadedBytes
+                    }
+                    val persistedTotal = progress?.totalBytes?.takeIf { it > 0L } ?: task.totalBytes
+                    task.copy(
+                        status = next,
+                        downloadedBytes = persistedBytes,
+                        totalBytes = persistedTotal,
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                } else task
             } }
             scheduleHistorySave()
         }
@@ -386,7 +505,8 @@ class SongDownloadRepository internal constructor(
         }.associateBy { it.taskId }
         if (pending.isEmpty()) return
         if (rows.value.none { it.status in working }) batchStart.value = System.currentTimeMillis()
-        rows.update { list -> list.map { pending[it.taskId] ?: it } }
+        clearTransferProgress(pending.keys)
+        mutateRows { list -> list.map { pending[it.taskId] ?: it } }
         scheduleHistorySave()
         start(pending.values.toList())
     }
@@ -406,15 +526,18 @@ class SongDownloadRepository internal constructor(
             storage.deleteSaved(Uri.parse(uri)) { rows.value.any { it.taskId == taskId && it.savedUri == uri } }
         }
         discardPartial(taskId)
+        clearTransferProgress(setOf(taskId))
         completedFileAvailability.updateCompletedTasks {
-            rows.update { list -> list.filterNot { it.taskId == taskId } }
+            mutateRows { list -> list.filterNot { it.taskId == taskId } }
         }
         scheduleHistorySave()
     }
 
     suspend fun clearCompleted() = controlDownloads {
+        val completedIds = rows.value.filter { it.status == COMPLETED }.map { it.taskId }
+        clearTransferProgress(completedIds)
         completedFileAvailability.updateCompletedTasks {
-            rows.update { list -> list.filterNot { it.status == COMPLETED } }
+            mutateRows { list -> list.filterNot { it.status == COMPLETED } }
         }
         scheduleHistorySave()
     }
@@ -443,5 +566,7 @@ private suspend fun Call.runCancellable(read: (okhttp3.Response) -> Unit) =
             continuation.context.ensureActive()
             execute().use(read)
         }
-        continuation.resumeWith(result)
+        if (continuation.isActive) {
+            continuation.resumeWith(result)
+        }
     }

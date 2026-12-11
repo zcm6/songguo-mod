@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.songguomusic.app.data.prefs.SettingsRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.*
@@ -18,8 +19,60 @@ import kotlinx.serialization.json.Json
 
 private val Context.playbackAuth by preferencesDataStore("netease_playback_auth")
 enum class DedicatedPlaybackAccountStatus { UNCONFIGURED, ACTIVE, EXPIRED }
+enum class DedicatedRefreshOutcome { REFRESHED, EXPIRED, NETWORK_UNAVAILABLE, NOT_CONFIGURED }
 
 internal fun NeteaseSession.knownSvip() = profile.svipActive.takeIf { profile.svipKnown }
+
+private fun sha256Hex(value: String): String =
+    MessageDigest.getInstance("SHA-256")
+        .digest(value.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+
+internal data class DedicatedPlaybackPolicyKey(
+    val enabled: Boolean,
+    val userId: Long?,
+    val cookieFingerprint: String?,
+    val svipActive: Boolean?,
+) {
+    val hasActiveDedicatedAccount: Boolean get() = enabled && userId != null && cookieFingerprint != null
+
+    companion object {
+        internal fun from(enabled: Boolean, session: NeteaseSession?): DedicatedPlaybackPolicyKey {
+            val active = session.takeIf { enabled }
+            return DedicatedPlaybackPolicyKey(
+                enabled = enabled,
+                userId = active?.profile?.userId,
+                cookieFingerprint = active?.cookie?.let(::sha256Hex),
+                svipActive = active?.knownSvip(),
+            )
+        }
+    }
+}
+
+internal suspend fun resolveDedicatedRefreshOutcome(
+    current: NeteaseSession?,
+    fetchProfile: suspend (NeteaseSession) -> NeteaseSessionProfile?,
+    currentCookie: suspend () -> String?,
+    onSave: suspend (String, NeteaseSessionProfile) -> Unit,
+    onExpire: suspend () -> Unit,
+): DedicatedRefreshOutcome {
+    if (current == null) return DedicatedRefreshOutcome.NOT_CONFIGURED
+    val profile = try {
+        fetchProfile(current)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        return DedicatedRefreshOutcome.NETWORK_UNAVAILABLE
+    }
+    if (currentCookie() != current.cookie) return DedicatedRefreshOutcome.NOT_CONFIGURED
+    return if (profile == null) {
+        onExpire()
+        DedicatedRefreshOutcome.EXPIRED
+    } else {
+        onSave(current.cookie, profile)
+        DedicatedRefreshOutcome.REFRESHED
+    }
+}
 
 internal class NeteasePlaybackSession(val account: NeteaseSession?, val dedicated: Boolean) {
     companion object {
@@ -66,12 +119,12 @@ class NeteasePlaybackAccountRepository @Inject constructor(
     val session = observed.map { it.session }.stateIn(scope, SharingStarted.Eagerly, null)
     val status = observed.map { it.status }.stateIn(scope, SharingStarted.Eagerly, DedicatedPlaybackAccountStatus.UNCONFIGURED)
     val svipActive = observed.map { it.session?.knownSvip() }.stateIn(scope, SharingStarted.Eagerly, null)
-    internal val policy = combine(settings.privatePlaybackAccountEnabled, observed) { enabled, stored ->
-        enabled to stored.session.takeIf { enabled }
+    internal val policy: Flow<DedicatedPlaybackPolicyKey> = combine(settings.privatePlaybackAccountEnabled, observed) { enabled, stored ->
+        DedicatedPlaybackPolicyKey.from(enabled, stored.session)
     }.distinctUntilChanged()
-    val isDedicatedPlaybackActive = policy.map { it.second != null }.stateIn(scope, SharingStarted.Eagerly, false)
-    val effectiveNeteaseSvipActive = combine(policy, primary.svipActive) { (_, active), main ->
-        if (active == null) main else active.knownSvip()
+    val isDedicatedPlaybackActive = policy.map { it.hasActiveDedicatedAccount }.stateIn(scope, SharingStarted.Eagerly, false)
+    val effectiveNeteaseSvipActive = combine(policy, primary.svipActive) { key, main ->
+        if (!key.hasActiveDedicatedAccount) main else key.svipActive
     }.stateIn(scope, SharingStarted.Eagerly, null)
 
     init { scope.launch { refreshSessionAndSvip() } }
@@ -126,16 +179,28 @@ class NeteasePlaybackAccountRepository @Inject constructor(
         Result.failure(IllegalArgumentException("网易云凭据无效或账号服务暂不可用"))
     }
 
-    suspend fun refreshSessionAndSvip(): Boolean = withContext(Dispatchers.IO) {
-        val current = state.first().session ?: return@withContext false
-        val profile = try { primary.playbackProfile(current.cookie, current.profile) }
-        catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { return@withContext true }
-        lock.withLock {
-            if (state.first().session?.cookie != current.cookie) return@withLock false
-            if (profile == null) expire() else save(current.cookie, profile)
-            profile != null
-        }
+    suspend fun refreshSessionAndSvipOutcome(): DedicatedRefreshOutcome = withContext(Dispatchers.IO) {
+        val current = state.first().session
+        resolveDedicatedRefreshOutcome(
+            current = current,
+            fetchProfile = { primary.playbackProfile(it.cookie, it.profile) },
+            currentCookie = { lock.withLock { state.first().session?.cookie } },
+            onSave = { cookie, profile ->
+                lock.withLock {
+                    if (state.first().session?.cookie == cookie) save(cookie, profile)
+                }
+            },
+            onExpire = {
+                lock.withLock {
+                    if (state.first().session?.cookie == current?.cookie) expire()
+                }
+            },
+        )
+    }
+
+    suspend fun refreshSessionAndSvip(): Boolean {
+        val outcome = refreshSessionAndSvipOutcome()
+        return outcome == DedicatedRefreshOutcome.REFRESHED || outcome == DedicatedRefreshOutcome.NETWORK_UNAVAILABLE
     }
 
     suspend fun markExpiredIfMatching(cookie: String) = withContext(Dispatchers.IO) {

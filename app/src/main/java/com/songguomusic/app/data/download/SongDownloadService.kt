@@ -12,7 +12,37 @@ import android.os.PowerManager
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.firstOrNull
+
+internal suspend fun collectDownloadServiceLifecycle(
+    hasWorkingTasks: Flow<Boolean>,
+    summary: Flow<DownloadActiveSummary>,
+    onUpdateNotification: (DownloadActiveSummary) -> Unit,
+    onStopService: () -> Unit,
+) = coroutineScope {
+    if (hasWorkingTasks is StateFlow<Boolean> && !hasWorkingTasks.value) {
+        onStopService()
+        return@coroutineScope
+    }
+    var stopRequested = false
+    val notificationJob = launch {
+        summary.collect { current ->
+            if (!stopRequested) onUpdateNotification(current)
+        }
+    }
+    try {
+        val working = hasWorkingTasks.firstOrNull { !it }
+        if (working == false) {
+            stopRequested = true
+            notificationJob.cancel()
+            onStopService()
+        }
+    } finally {
+        notificationJob.cancel()
+    }
+}
 
 @AndroidEntryPoint
 class SongDownloadService : Service() {
@@ -39,12 +69,19 @@ class SongDownloadService : Service() {
         if (!wakeLock.isHeld) wakeLock.acquire()
         observer?.cancel()
         observer = scope.launch {
-            downloads.activeSummary.collect { summary ->
-                if (downloads.tasks.value.none { it.status in setOf(DownloadTaskStatus.QUEUED, DownloadTaskStatus.RESOLVING,
-                        DownloadTaskStatus.DOWNLOADING, DownloadTaskStatus.TAGGING, DownloadTaskStatus.SAVING) }) {
-                    stopSelfResult(startId)
-                } else getSystemService(NotificationManager::class.java).notify(notificationId, notification(summary))
-            }
+            collectDownloadServiceLifecycle(
+                hasWorkingTasks = downloads.hasWorkingTasks,
+                summary = downloads.activeSummary,
+                onUpdateNotification = { summary ->
+                    getSystemService(NotificationManager::class.java).notify(notificationId, notification(summary))
+                },
+                onStopService = {
+                    if (stopSelfResult(startId)) {
+                        if (wakeLock.isHeld) wakeLock.release()
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    }
+                },
+            )
         }
         return START_NOT_STICKY
     }

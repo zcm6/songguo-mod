@@ -5,6 +5,8 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 
 internal class CoverJpeg(val bytes: ByteArray, val width: Int, val height: Int)
 internal data class AudioTags(
@@ -17,16 +19,37 @@ internal data class AudioTags(
 )
 
 internal object LosslessAudioTagger {
-    fun rewrite(source: File, target: File, extension: String, tags: AudioTags, cover: CoverJpeg?) {
+    private const val COPY_BUFFER_BYTES = 64 * 1024
+
+    fun rewrite(
+        source: File,
+        target: File,
+        extension: String,
+        tags: AudioTags,
+        cover: CoverJpeg?,
+        checkCancelled: () -> Unit = {},
+    ) {
+        checkCancelled()
         require(source.canonicalFile != target.canonicalFile && source.length() > 0)
         DataInputStream(source.inputStream().buffered()).use { input ->
             DataOutputStream(target.outputStream().buffered()).use { out ->
                 when (extension.lowercase()) {
-                    "flac" -> flac(input, out, tags, cover)
-                    "mp3" -> mp3(input, out, tags, cover)
+                    "flac" -> flac(input, out, tags, cover, checkCancelled)
+                    "mp3" -> mp3(input, out, tags, cover, checkCancelled)
                 }
-                input.copyTo(out)
+                copyCancellable(input, out, checkCancelled)
             }
+        }
+    }
+
+    private fun copyCancellable(input: InputStream, out: OutputStream, checkCancelled: () -> Unit) {
+        val buffer = ByteArray(COPY_BUFFER_BYTES)
+        while (true) {
+            checkCancelled()
+            val count = input.read(buffer)
+            checkCancelled()
+            if (count < 0) break
+            out.write(buffer, 0, count)
         }
     }
 
@@ -36,12 +59,20 @@ internal object LosslessAudioTagger {
         return buffer.toByteArray()
     }
 
-    private fun flac(input: DataInputStream, out: DataOutputStream, tags: AudioTags, cover: CoverJpeg?) {
+    private fun flac(
+        input: DataInputStream,
+        out: DataOutputStream,
+        tags: AudioTags,
+        cover: CoverJpeg?,
+        checkCancelled: () -> Unit,
+    ) {
+        checkCancelled()
         require(input.readInt() == 0x664c6143) { "FLAC 文件头无效" }
         out.writeBytes("fLaC")
         var first = true
-        val buffer = ByteArray(32 * 1024)
+        val buffer = ByteArray(COPY_BUFFER_BYTES)
         do {
+            checkCancelled()
             val header = input.readUnsignedByte()
             val type = header and 127
             val length = (input.readUnsignedByte() shl 16) or input.readUnsignedShort()
@@ -51,12 +82,16 @@ internal object LosslessAudioTagger {
             if (keep) out.blockHeader(type, length)
             var left = length
             while (left > 0) {
+                checkCancelled()
                 val count = minOf(left, buffer.size)
                 input.readFully(buffer, 0, count)
+                checkCancelled()
                 if (keep) out.write(buffer, 0, count)
                 left -= count
             }
         } while (header and 128 == 0)
+
+        checkCancelled()
 
         val comments = bytes {
             fun field(value: String) {
@@ -107,8 +142,15 @@ internal object LosslessAudioTagger {
         writeShort(length)
     }
 
-    private fun mp3(input: DataInputStream, out: DataOutputStream, tags: AudioTags, cover: CoverJpeg?) {
+    private fun mp3(
+        input: DataInputStream,
+        out: DataOutputStream,
+        tags: AudioTags,
+        cover: CoverJpeg?,
+        checkCancelled: () -> Unit,
+    ) {
         while (true) {
+            checkCancelled()
             input.mark(10)
             if (input.readUnsignedShort() != 0x4944 || input.readUnsignedByte() != 0x33) {
                 input.reset()
@@ -126,11 +168,13 @@ internal object LosslessAudioTagger {
             }
             if (version == 4 && flags and 16 != 0) remaining += 10
             while (remaining > 0) {
-                val skipped = input.skipBytes(remaining)
+                checkCancelled()
+                val skipped = input.skipBytes(minOf(remaining, COPY_BUFFER_BYTES))
                 if (skipped == 0) throw EOFException("ID3 标签不完整")
                 remaining -= skipped
             }
         }
+        checkCancelled()
         input.mark(2)
         val sync = input.readUnsignedShort()
         require(sync and 0xffe0 == 0xffe0 && sync and 6 != 0) { "缺少 MPEG 音频帧" }
