@@ -680,6 +680,7 @@ internal fun CatalogPlaylistDialog(song: Song, glassColor: Color, viewModel: Cat
     val platformPlaylists by viewModel.platformPlaylists.collectAsStateWithLifecycle()
     val loading by viewModel.playlistsLoading.collectAsStateWithLifecycle()
     val error by viewModel.playlistsError.collectAsStateWithLifecycle()
+    val playlistsOwner by viewModel.writablePlaylistsOwner.collectAsStateWithLifecycle()
     if (error != null) {
         LiquidGlassDialogFrame("收藏到歌单", song, glassColor, onDismiss, ambientGlass = true, playbackBarMaterial = true) {
             Text(error.orEmpty(), Modifier.padding(22.dp), color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium)
@@ -693,7 +694,12 @@ internal fun CatalogPlaylistDialog(song: Song, glassColor: Color, viewModel: Cat
             playlists = neteasePlaylists,
             loading = loading,
             onRefresh = { viewModel.loadWritablePlaylists(song.source, forceRefresh = true) },
-            onAddTo = { id -> neteasePlaylists.firstOrNull { it.id == id }?.let { target -> onDismiss(); viewModel.addToPlaylist(target, song) } },
+            onAddTo = { id ->
+                neteasePlaylists.firstOrNull { it.id == id }?.let { target ->
+                    onDismiss()
+                    viewModel.addToPlaylist(target, song, expectedOwner = playlistsOwner)
+                }
+            },
             onDismiss = onDismiss,
             song = song,
             glassColor = glassColor,
@@ -703,7 +709,10 @@ internal fun CatalogPlaylistDialog(song: Song, glassColor: Color, viewModel: Cat
             source = song.source,
             playlists = platformPlaylists,
             loading = loading,
-            onAddTo = { target -> onDismiss(); viewModel.addToPlaylist(target, song) },
+            onAddTo = { target ->
+                onDismiss()
+                viewModel.addToPlaylist(target, song, expectedOwner = playlistsOwner)
+            },
             onRefresh = { viewModel.loadWritablePlaylists(song.source, forceRefresh = true) },
             onDismiss = onDismiss,
             song = song,
@@ -715,6 +724,7 @@ internal fun CatalogPlaylistDialog(song: Song, glassColor: Color, viewModel: Cat
 @Composable
 internal fun CatalogBatchPlaylistDialog(
     songs: List<Song>,
+    expectedOwner: String?,
     glassColor: Color,
     viewModel: CatalogViewModel,
     onCompleted: () -> Unit,
@@ -726,6 +736,8 @@ internal fun CatalogBatchPlaylistDialog(
     val platformPlaylists by viewModel.platformPlaylists.collectAsStateWithLifecycle()
     val loading by viewModel.playlistsLoading.collectAsStateWithLifecycle()
     val error by viewModel.playlistsError.collectAsStateWithLifecycle()
+    val loadedPlaylistsOwner by viewModel.writablePlaylistsOwner.collectAsStateWithLifecycle()
+    val boundOwner = expectedOwner?.takeIf(String::isNotBlank) ?: loadedPlaylistsOwner
     if (error != null) {
         LiquidGlassDialogFrame("收藏到歌单", null, glassColor, onDismiss, ambientGlass = true, playbackBarMaterial = true) {
             Text(error.orEmpty(), Modifier.padding(22.dp), color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium)
@@ -742,7 +754,7 @@ internal fun CatalogBatchPlaylistDialog(
             onAddTo = { id ->
                 neteasePlaylists.firstOrNull { it.id == id }?.let { target ->
                     onDismiss()
-                    viewModel.addBatchToPlaylist(target, songs, onCompleted)
+                    viewModel.addBatchToPlaylist(target, songs, onCompleted, expectedOwner = boundOwner)
                 }
             },
             onDismiss = onDismiss,
@@ -756,7 +768,7 @@ internal fun CatalogBatchPlaylistDialog(
             loading = loading,
             onAddTo = { target ->
                 onDismiss()
-                viewModel.addBatchToPlaylist(target, songs, onCompleted)
+                viewModel.addBatchToPlaylist(target, songs, onCompleted, expectedOwner = boundOwner)
             },
             onRefresh = { viewModel.loadWritablePlaylists(source, forceRefresh = true) },
             onDismiss = onDismiss,

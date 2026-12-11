@@ -1,6 +1,5 @@
 package com.songguomusic.app.ui.screens.download
 
-import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
@@ -10,9 +9,9 @@ import com.songguomusic.app.data.download.DownloadActiveSummary
 import com.songguomusic.app.data.download.DownloadLocation
 import com.songguomusic.app.data.download.DownloadTask
 import com.songguomusic.app.data.download.DownloadTaskStatus
+import com.songguomusic.app.data.download.DownloadTransferProgress
 import com.songguomusic.app.data.download.SongDownloadRepository
-import com.songguomusic.app.data.model.MusicSource
-import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.download.toPlayableLocalSong
 import com.songguomusic.app.player.PlayerController
 import com.songguomusic.app.ui.components.AppNoticeCenter
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -33,6 +32,7 @@ class DownloadManagerViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
 ) : ViewModel() {
     val tasks: StateFlow<List<DownloadTask>> = downloadRepository.tasks
+    val transferProgress: StateFlow<Map<String, DownloadTransferProgress>> = downloadRepository.transferProgress
     val missingFileTaskIds: StateFlow<Set<String>> = downloadRepository.missingFileTaskIds
     val activeSummary: StateFlow<DownloadActiveSummary> = downloadRepository.activeSummary
     val location: StateFlow<DownloadLocation> = downloadRepository.location
@@ -127,7 +127,7 @@ class DownloadManagerViewModel @Inject constructor(
                         it.taskId !in missingIds
                 }
                 .sortedByDescending { it.updatedAtMs }
-            val playableQueue = completedTasks.mapNotNull(::toPlayableLocalSong)
+            val playableQueue = completedTasks.mapNotNull(DownloadTask::toPlayableLocalSong)
             val startIndex = playableQueue.indexOfFirst { it.remoteId == "download:${task.taskId}" }
             if (startIndex >= 0) {
                 playerController.playQueue(
@@ -137,7 +137,7 @@ class DownloadManagerViewModel @Inject constructor(
                 )
                 onStarted()
             } else {
-                val single = toPlayableLocalSong(task) ?: return@launch
+                val single = task.toPlayableLocalSong() ?: return@launch
                 playerController.playQueue(
                     songs = listOf(single),
                     startIndex = 0,
@@ -156,24 +156,4 @@ class DownloadManagerViewModel @Inject constructor(
             context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } == true
         }
     }.getOrDefault(false)
-
-    private fun toPlayableLocalSong(task: DownloadTask): Song? {
-        val savedUri = task.savedUri?.takeIf(String::isNotBlank) ?: return null
-        val uri = runCatching { Uri.parse(savedUri) }.getOrNull() ?: return null
-        val parsedId = runCatching { ContentUris.parseId(uri) }.getOrNull()
-            ?.takeIf { it > 0L }
-            ?: task.song.id.takeIf { it > 0L }
-            ?: (task.taskId.hashCode().toLong() and 0x7FFF_FFFFL)
-        return task.song.copy(
-            id = parsedId,
-            source = MusicSource.LOCAL,
-            remoteId = "download:${task.taskId}",
-            remoteStreamUrl = null,
-            localContentUri = savedUri,
-            path = task.savedDisplayPath.ifBlank { task.fileName },
-            isTrial = false,
-            externalPlaybackUri = null,
-            remoteHeaders = emptyMap(),
-        )
-    }
 }

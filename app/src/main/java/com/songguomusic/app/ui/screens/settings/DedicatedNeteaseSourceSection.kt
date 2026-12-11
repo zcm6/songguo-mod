@@ -82,6 +82,7 @@ import com.songguomusic.app.data.download.SongDownloadRepository
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.remote.DedicatedPlaybackAccountStatus
+import com.songguomusic.app.data.remote.DedicatedRefreshOutcome
 import com.songguomusic.app.data.remote.NeteasePlaybackAccountRepository
 import com.songguomusic.app.data.remote.NeteaseSession
 import com.songguomusic.app.data.remote.PrivatePlaybackAccounts
@@ -143,6 +144,13 @@ private enum class DedicatedQrAction {
     SHARE,
 }
 
+internal fun dedicatedRefreshNotice(outcome: DedicatedRefreshOutcome): Pair<String, Boolean> = when (outcome) {
+    DedicatedRefreshOutcome.REFRESHED -> "专属音源状态已刷新" to false
+    DedicatedRefreshOutcome.EXPIRED -> "专属音源登录已过期，请重新扫码或导入" to true
+    DedicatedRefreshOutcome.NETWORK_UNAVAILABLE -> "当前网络不可用，暂时无法验证，已保留上次状态" to true
+    DedicatedRefreshOutcome.NOT_CONFIGURED -> "尚未配置专属音源" to true
+}
+
 @HiltViewModel
 class DedicatedNeteaseSourceViewModel @Inject constructor(
     private val playbackAccountRepository: NeteasePlaybackAccountRepository,
@@ -156,7 +164,9 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
     val status: StateFlow<DedicatedPlaybackAccountStatus> = playbackAccountRepository.status
     val svipActive: StateFlow<Boolean?> = playbackAccountRepository.svipActive
     val isDedicatedActive: StateFlow<Boolean> = playbackAccountRepository.isDedicatedPlaybackActive
-    val hasLegacyPrivateFallback: Boolean = privateAccounts.configuredSources.isNotEmpty()
+    val hasLegacyPrivateFallback: StateFlow<Boolean> = privateAccounts.configuredSourcesFlow
+        .map { it.isNotEmpty() }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
 
     val downloadLocation: StateFlow<DownloadLocation> = downloadRepository.location
     val downloadSummary: StateFlow<DownloadActiveSummary> = downloadRepository.activeSummary
@@ -270,16 +280,13 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
         _refreshing.value = true
         viewModelScope.launch {
             try {
-                val ok = playbackAccountRepository.refreshSessionAndSvip()
-                if (ok) {
-                    AppNoticeCenter.post("专属音源状态已刷新")
-                } else {
-                    AppNoticeCenter.post("专属音源登录态已失效，请重新登录", failure = true)
-                }
+                val outcome = playbackAccountRepository.refreshSessionAndSvipOutcome()
+                val (message, failure) = dedicatedRefreshNotice(outcome)
+                AppNoticeCenter.post(message, failure = failure)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                AppNoticeCenter.post("刷新专属音源状态失败，请稍后重试", failure = true)
+                AppNoticeCenter.post("当前网络不可用，暂时无法验证，已保留上次状态", failure = true)
             } finally {
                 _refreshing.value = false
             }
@@ -351,19 +358,20 @@ internal fun rememberPlaybackSourceAndDownloadSections(
         val session by viewModel.session.collectAsStateWithLifecycle()
         val status by viewModel.status.collectAsStateWithLifecycle()
         val svipActive by viewModel.svipActive.collectAsStateWithLifecycle()
+        val hasLegacyPrivateFallback by viewModel.hasLegacyPrivateFallback.collectAsStateWithLifecycle()
         val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
         DedicatedNeteaseSourceCard(
             enabled = enabled,
             session = session,
             status = status,
             svipActive = svipActive,
-            hasLegacyFallback = viewModel.hasLegacyPrivateFallback,
+            hasLegacyFallback = hasLegacyPrivateFallback,
             refreshing = refreshing,
             palette = palette,
             buttonContainerColor = buttonContainerColor,
             buttonBorderColor = buttonBorderColor,
             onToggleEnabled = { next ->
-                if (next && status != DedicatedPlaybackAccountStatus.ACTIVE && !viewModel.hasLegacyPrivateFallback) {
+                if (next && status != DedicatedPlaybackAccountStatus.ACTIVE && !hasLegacyPrivateFallback) {
                     showLoginDialog = true
                 } else {
                     viewModel.setEnabled(next)

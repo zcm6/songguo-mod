@@ -66,7 +66,7 @@ fun CatalogArtistScreen(
     var searchActive by rememberSaveable(artist?.stableKey) { mutableStateOf(false) }
     var searchQuery by rememberSaveable(artist?.stableKey) { mutableStateOf("") }
     var addTarget by remember(artist?.stableKey) { mutableStateOf<Song?>(null) }
-    var batchAddTarget by remember(artist?.stableKey) { mutableStateOf<List<Song>?>(null) }
+    var batchAddTarget by remember(artist?.stableKey) { mutableStateOf<CatalogBatchCollectTarget?>(null) }
     var incompleteDownload by remember(artist?.stableKey) { mutableStateOf<CatalogLoadAllResult.Incomplete?>(null) }
     val selection = rememberPlaylistBatchSelection(songs.items, resetKey = artist?.stableKey)
     val visibleSongs = remember(songs.items, searchActive, searchQuery) {
@@ -130,11 +130,7 @@ fun CatalogArtistScreen(
                 overflowActions = buildList {
                     add(PlaylistOverflowAction("随机播放", enabled = canPlay, onClick = shuffle))
                     if (artist?.source == MusicSource.NETEASE && artistDownloadRequest != null) {
-                        val artistSongsComplete = songs.initialized &&
-                            songs.nextOffset == null &&
-                            songs.retryOffset == null &&
-                            songs.error == null &&
-                            !songs.loading
+                        val artistSongsComplete = songs.isPaginationComplete
                         when {
                             loadingAllForDownload -> add(
                                 PlaylistOverflowAction(
@@ -226,7 +222,10 @@ fun CatalogArtistScreen(
                         {
                             val picked = selection.selectedSongs(songs.items)
                             if (picked.isNotEmpty()) {
-                                batchAddTarget = picked
+                                batchAddTarget = CatalogBatchCollectTarget(
+                                    songs = picked,
+                                    expectedOwner = viewModel.snapshotAccountOwner(artist.source),
+                                )
                                 viewModel.loadWritablePlaylists(artist.source)
                             }
                         }
@@ -285,9 +284,10 @@ fun CatalogArtistScreen(
                 }
             }
         }
-        batchAddTarget?.let { targets ->
+        batchAddTarget?.let { target ->
             CatalogBatchPlaylistDialog(
-                songs = targets,
+                songs = target.songs,
+                expectedOwner = target.expectedOwner,
                 glassColor = palette.accent,
                 viewModel = viewModel,
                 onCompleted = selection::finish,

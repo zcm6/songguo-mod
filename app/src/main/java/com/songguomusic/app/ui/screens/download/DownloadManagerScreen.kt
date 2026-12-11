@@ -34,7 +34,6 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -72,6 +71,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.download.DownloadLocation
 import com.songguomusic.app.data.download.DownloadTask
 import com.songguomusic.app.data.download.DownloadTaskStatus
+import com.songguomusic.app.data.download.DownloadTransferProgress
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.playbackQualityShortLabel
 import com.songguomusic.app.ui.components.ArtworkImage
@@ -97,6 +97,9 @@ import com.songguomusic.app.ui.theme.PineGreen
 import com.songguomusic.app.ui.theme.SongText as Text
 import com.songguomusic.app.update.UpdateActionButton
 import java.util.Locale
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 private val ActiveStatuses = setOf(
     DownloadTaskStatus.QUEUED,
@@ -105,6 +108,46 @@ private val ActiveStatuses = setOf(
     DownloadTaskStatus.TAGGING,
     DownloadTaskStatus.SAVING,
 )
+
+private fun activeStatusSortPriority(status: DownloadTaskStatus): Int = when (status) {
+    DownloadTaskStatus.RESOLVING,
+    DownloadTaskStatus.DOWNLOADING,
+    DownloadTaskStatus.TAGGING,
+    DownloadTaskStatus.SAVING,
+    -> 0
+    DownloadTaskStatus.QUEUED -> 1
+    DownloadTaskStatus.PAUSED -> 2
+    DownloadTaskStatus.FAILED,
+    DownloadTaskStatus.CANCELLED,
+    -> 3
+    DownloadTaskStatus.COMPLETED -> 4
+}
+
+/**
+ * Stable grouping for active downloads: keeps concurrent in-flight tasks in deterministic
+ * enqueue order so users can tap pause/cancel without rows jumping on progress ticks.
+ */
+internal fun sortActiveDownloadTasks(tasks: List<DownloadTask>): List<DownloadTask> =
+    tasks.asSequence()
+        .filter { it.status != DownloadTaskStatus.COMPLETED }
+        .sortedWith(
+            compareBy<DownloadTask>(
+                { activeStatusSortPriority(it.status) },
+                { it.createdAtMs },
+                { it.taskId },
+            ),
+        )
+        .toList()
+
+internal fun sortCompletedDownloadTasks(tasks: List<DownloadTask>): List<DownloadTask> =
+    tasks.asSequence()
+        .filter { it.status == DownloadTaskStatus.COMPLETED }
+        .sortedWith(
+            compareByDescending<DownloadTask> { it.updatedAtMs }
+                .thenByDescending { it.createdAtMs }
+                .thenBy { it.taskId },
+        )
+        .toList()
 
 @Composable
 fun DownloadManagerScreen(
@@ -151,14 +194,8 @@ fun DownloadManagerScreen(
     val buttonContainerColor = palette.accent.copy(alpha = 0.14f)
     val buttonBorderColor = palette.accentMuted.copy(alpha = 0.48f)
 
-    val activeTasks = remember(tasks) {
-        tasks.filter { it.status != DownloadTaskStatus.COMPLETED }
-            .sortedByDescending { it.updatedAtMs }
-    }
-    val completedTasks = remember(tasks) {
-        tasks.filter { it.status == DownloadTaskStatus.COMPLETED }
-            .sortedByDescending { it.updatedAtMs }
-    }
+    val activeTasks = remember(tasks) { sortActiveDownloadTasks(tasks) }
+    val completedTasks = remember(tasks) { sortCompletedDownloadTasks(tasks) }
     val hasRunning = remember(activeTasks) { activeTasks.any { it.status in ActiveStatuses } }
     val hasPaused = remember(activeTasks) { activeTasks.any { it.status == DownloadTaskStatus.PAUSED } }
     val hasFailed = remember(activeTasks) { activeTasks.any { it.status == DownloadTaskStatus.FAILED } }
@@ -319,93 +356,87 @@ fun DownloadManagerScreen(
                         // 2. Active / In-progress tasks section
                         if (activeTasks.isNotEmpty()) {
                             item(key = "active-section-header") {
-                                Column(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                DownloadGlassCard(
+                                    shape = cardShape,
+                                    modifier = Modifier.testTag("downloads_active_card"),
                                 ) {
-                                    DownloadGlassCard(
-                                        shape = cardShape,
-                                        modifier = Modifier.testTag("downloads_active_card"),
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
                                     ) {
-                                        Column(
-                                            modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 18.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
                                         ) {
+                                            Text(
+                                                text = "进行中（${activeTasks.size}）",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.weight(1f).semantics { heading() },
+                                            )
+                                        }
+                                        if (hasRunning || hasPaused || hasFailed) {
+                                            Spacer(Modifier.height(10.dp))
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .padding(horizontal = 18.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             ) {
-                                                Text(
-                                                    text = "进行中（${activeTasks.size}）",
-                                                    style = MaterialTheme.typography.titleMedium,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    modifier = Modifier.weight(1f).semantics { heading() },
-                                                )
-                                            }
-                                            if (hasRunning || hasPaused || hasFailed) {
-                                                Spacer(Modifier.height(10.dp))
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .padding(horizontal = 18.dp),
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                ) {
-                                                    if (hasRunning) {
-                                                        UpdateActionButton(
-                                                            label = "全部暂停",
-                                                            onClick = viewModel::pauseAll,
-                                                            containerColor = buttonContainerColor,
-                                                            borderColor = buttonBorderColor,
-                                                            contentColor = MaterialTheme.colorScheme.onSurface,
-                                                            modifier = Modifier.weight(1f).testTag("downloads_pause_all"),
-                                                        )
-                                                    }
-                                                    if (hasPaused) {
-                                                        UpdateActionButton(
-                                                            label = "全部继续",
-                                                            onClick = viewModel::resumeAll,
-                                                            containerColor = buttonContainerColor,
-                                                            borderColor = buttonBorderColor,
-                                                            contentColor = MaterialTheme.colorScheme.onSurface,
-                                                            modifier = Modifier.weight(1f).testTag("downloads_resume_all"),
-                                                        )
-                                                    }
-                                                    if (hasFailed) {
-                                                        UpdateActionButton(
-                                                            label = "重试失败",
-                                                            onClick = viewModel::retryAllFailed,
-                                                            containerColor = PineGreen.copy(alpha = 0.16f),
-                                                            borderColor = PineGreen.copy(alpha = 0.42f),
-                                                            contentColor = MaterialTheme.colorScheme.onSurface,
-                                                            modifier = Modifier.weight(1f).testTag("downloads_retry_failed"),
-                                                        )
-                                                    }
+                                                if (hasRunning) {
+                                                    UpdateActionButton(
+                                                        label = "全部暂停",
+                                                        onClick = viewModel::pauseAll,
+                                                        containerColor = buttonContainerColor,
+                                                        borderColor = buttonBorderColor,
+                                                        contentColor = MaterialTheme.colorScheme.onSurface,
+                                                        modifier = Modifier.weight(1f).testTag("downloads_pause_all"),
+                                                    )
                                                 }
-                                            }
-                                            Spacer(Modifier.height(10.dp))
-                                            HorizontalDivider(
-                                                modifier = Modifier.padding(horizontal = 18.dp),
-                                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
-                                            )
-                                            activeTasks.forEachIndexed { index, task ->
-                                                ActiveDownloadRow(
-                                                    task = task,
-                                                    onPause = { viewModel.pauseTask(task.taskId) },
-                                                    onResume = { viewModel.resumeTask(task.taskId) },
-                                                    onCancel = { viewModel.cancelTask(task.taskId) },
-                                                    onRetry = { viewModel.retryTask(task.taskId) },
-                                                    onRemove = { viewModel.removeTask(task.taskId, deleteLocalFile = false) },
-                                                )
-                                                if (index < activeTasks.lastIndex) {
-                                                    HorizontalDivider(
-                                                        modifier = Modifier.padding(horizontal = 18.dp),
-                                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+                                                if (hasPaused) {
+                                                    UpdateActionButton(
+                                                        label = "全部继续",
+                                                        onClick = viewModel::resumeAll,
+                                                        containerColor = buttonContainerColor,
+                                                        borderColor = buttonBorderColor,
+                                                        contentColor = MaterialTheme.colorScheme.onSurface,
+                                                        modifier = Modifier.weight(1f).testTag("downloads_resume_all"),
+                                                    )
+                                                }
+                                                if (hasFailed) {
+                                                    UpdateActionButton(
+                                                        label = "重试失败",
+                                                        onClick = viewModel::retryAllFailed,
+                                                        containerColor = PineGreen.copy(alpha = 0.16f),
+                                                        borderColor = PineGreen.copy(alpha = 0.42f),
+                                                        contentColor = MaterialTheme.colorScheme.onSurface,
+                                                        modifier = Modifier.weight(1f).testTag("downloads_retry_failed"),
                                                     )
                                                 }
                                             }
                                         }
                                     }
+                                }
+                            }
+                            itemsIndexed(
+                                items = activeTasks,
+                                key = { _, task -> task.taskId },
+                                contentType = { _, _ -> "active_download" },
+                            ) { _, task ->
+                                DownloadGlassCard(
+                                    shape = cardShape,
+                                    modifier = Modifier.testTag("download_active_${task.taskId}"),
+                                ) {
+                                    ActiveDownloadRow(
+                                        task = task,
+                                        transferProgressFlow = viewModel.transferProgress,
+                                        onPause = { viewModel.pauseTask(task.taskId) },
+                                        onResume = { viewModel.resumeTask(task.taskId) },
+                                        onCancel = { viewModel.cancelTask(task.taskId) },
+                                        onRetry = { viewModel.retryTask(task.taskId) },
+                                        onRemove = { viewModel.removeTask(task.taskId, deleteLocalFile = false) },
+                                    )
                                 }
                             }
                         }
@@ -616,6 +647,7 @@ private fun DownloadGlassCard(
 @Composable
 private fun ActiveDownloadRow(
     task: DownloadTask,
+    transferProgressFlow: StateFlow<Map<String, DownloadTransferProgress>>,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onCancel: () -> Unit,
@@ -625,36 +657,11 @@ private fun ActiveDownloadRow(
     val qualityBadge = remember(task.resolvedQuality, task.requestedQuality) {
         playbackQualityShortLabel(MusicSource.NETEASE, task.resolvedQuality ?: task.requestedQuality)
     }
-    val fraction = if (task.totalBytes > 0L) {
-        (task.downloadedBytes.toFloat() / task.totalBytes.toFloat()).coerceIn(0f, 1f)
-    } else 0f
-    val statusText = when (task.status) {
-        DownloadTaskStatus.QUEUED -> "等待队列中…"
-        DownloadTaskStatus.RESOLVING -> "正在解析高品直链…"
-        DownloadTaskStatus.DOWNLOADING -> if (task.totalBytes > 0L) {
-            "下载中 ${(fraction * 100).toInt()}% · ${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)}"
-        } else {
-            "下载中 · ${formatBytes(task.downloadedBytes)}"
-        }
-        DownloadTaskStatus.TAGGING -> "正在写入无损标签与封面…"
-        DownloadTaskStatus.SAVING -> "正在保存到目标目录…"
-        DownloadTaskStatus.PAUSED -> if (task.totalBytes > 0L) {
-            "已暂停 · ${formatBytes(task.downloadedBytes)} / ${formatBytes(task.totalBytes)}"
-        } else "已暂停"
-        DownloadTaskStatus.FAILED -> task.errorMessage?.takeIf(String::isNotBlank) ?: "下载失败"
-        DownloadTaskStatus.CANCELLED -> task.errorMessage?.takeIf(String::isNotBlank) ?: "已取消"
-        DownloadTaskStatus.COMPLETED -> "已完成"
-    }
-    val statusColor = when (task.status) {
-        DownloadTaskStatus.FAILED -> Color(0xFFC94135)
-        DownloadTaskStatus.DOWNLOADING, DownloadTaskStatus.TAGGING, DownloadTaskStatus.SAVING -> PineGreen
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 18.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
+            .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -691,41 +698,9 @@ private fun ActiveDownloadRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (task.status in setOf(
-                    DownloadTaskStatus.DOWNLOADING,
-                    DownloadTaskStatus.TAGGING,
-                    DownloadTaskStatus.SAVING,
-                    DownloadTaskStatus.PAUSED,
-                )
-            ) {
-                val showIndeterminate = task.status == DownloadTaskStatus.TAGGING ||
-                    task.status == DownloadTaskStatus.SAVING ||
-                    (task.status == DownloadTaskStatus.DOWNLOADING && task.totalBytes <= 0L)
-                if (showIndeterminate) {
-                    LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
-                        color = PineGreen,
-                        trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f),
-                        strokeCap = StrokeCap.Round,
-                    )
-                } else {
-                    LinearProgressIndicator(
-                        progress = { fraction },
-                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
-                        color = if (task.status == DownloadTaskStatus.PAUSED) {
-                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-                        } else PineGreen,
-                        trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f),
-                        strokeCap = StrokeCap.Round,
-                    )
-                }
-            }
-            Text(
-                text = statusText,
-                style = MaterialTheme.typography.labelSmall,
-                color = statusColor,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
+            ActiveDownloadProgressAndStatus(
+                task = task,
+                transferProgressFlow = transferProgressFlow,
             )
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -913,4 +888,85 @@ private fun formatBytes(bytes: Long): String {
     val mb = kb / 1024.0
     if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
     return String.format(Locale.US, "%.2f GB", mb / 1024.0)
+}
+
+@Composable
+private fun ActiveDownloadProgressAndStatus(
+    task: DownloadTask,
+    transferProgressFlow: StateFlow<Map<String, DownloadTransferProgress>>,
+) {
+    val liveProgress by remember(task.taskId, transferProgressFlow) {
+        transferProgressFlow
+            .map { it[task.taskId] }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = transferProgressFlow.value[task.taskId])
+
+    val downloadedBytes = liveProgress?.downloadedBytes ?: task.downloadedBytes
+    val totalBytes = liveProgress?.totalBytes?.takeIf { it > 0L } ?: task.totalBytes
+    val speedBytesPerSec = liveProgress?.speedBytesPerSec ?: 0L
+    val fraction = if (totalBytes > 0L) {
+        (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+    val speedSuffix = if (task.status == DownloadTaskStatus.DOWNLOADING && speedBytesPerSec > 0L) {
+        " · ${formatBytes(speedBytesPerSec)}/s"
+    } else ""
+    val statusText = when (task.status) {
+        DownloadTaskStatus.QUEUED -> "等待队列中…"
+        DownloadTaskStatus.RESOLVING -> "正在解析高品直链…"
+        DownloadTaskStatus.DOWNLOADING -> if (totalBytes > 0L) {
+            "下载中 ${(fraction * 100).toInt()}% · ${formatBytes(downloadedBytes)} / ${formatBytes(totalBytes)}$speedSuffix"
+        } else {
+            "下载中 · ${formatBytes(downloadedBytes)}$speedSuffix"
+        }
+        DownloadTaskStatus.TAGGING -> "正在写入无损标签与封面…"
+        DownloadTaskStatus.SAVING -> "正在保存到目标目录…"
+        DownloadTaskStatus.PAUSED -> if (totalBytes > 0L) {
+            "已暂停 · ${formatBytes(downloadedBytes)} / ${formatBytes(totalBytes)}"
+        } else "已暂停"
+        DownloadTaskStatus.FAILED -> task.errorMessage?.takeIf(String::isNotBlank) ?: "下载失败"
+        DownloadTaskStatus.CANCELLED -> task.errorMessage?.takeIf(String::isNotBlank) ?: "已取消"
+        DownloadTaskStatus.COMPLETED -> "已完成"
+    }
+    val statusColor = when (task.status) {
+        DownloadTaskStatus.FAILED -> Color(0xFFC94135)
+        DownloadTaskStatus.DOWNLOADING, DownloadTaskStatus.TAGGING, DownloadTaskStatus.SAVING -> PineGreen
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    if (task.status in setOf(
+            DownloadTaskStatus.DOWNLOADING,
+            DownloadTaskStatus.TAGGING,
+            DownloadTaskStatus.SAVING,
+            DownloadTaskStatus.PAUSED,
+        )
+    ) {
+        val showIndeterminate = task.status == DownloadTaskStatus.TAGGING ||
+            task.status == DownloadTaskStatus.SAVING ||
+            (task.status == DownloadTaskStatus.DOWNLOADING && totalBytes <= 0L)
+        if (showIndeterminate) {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                color = PineGreen,
+                trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f),
+                strokeCap = StrokeCap.Round,
+            )
+        } else {
+            LinearProgressIndicator(
+                progress = { fraction },
+                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                color = if (task.status == DownloadTaskStatus.PAUSED) {
+                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                } else PineGreen,
+                trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f),
+                strokeCap = StrokeCap.Round,
+            )
+        }
+    }
+    Text(
+        text = statusText,
+        style = MaterialTheme.typography.labelSmall,
+        color = statusColor,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+    )
 }

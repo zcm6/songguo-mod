@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.songguomusic.app.data.model.LyricDocument
+import com.songguomusic.app.data.download.SongDownloadRepository
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.prefs.SettingsRepository
@@ -111,6 +112,7 @@ class ImmersiveViewModel @Inject constructor(
     private val lyricsRepository: LyricsRepository,
     private val local: PlaylistRepository,
     private val music: MusicRepository,
+    private val downloadRepository: SongDownloadRepository,
     private val netease: NeteaseAccountRepository,
     private val neteasePlayback: NeteasePlaybackAccountRepository,
     private val platforms: PlatformAccountRepository,
@@ -529,7 +531,20 @@ class ImmersiveViewModel @Inject constructor(
                     item.localId != null -> {
                         val ids = local.observeSongIds(item.localId).first()
                         if (ids.isEmpty()) emptyList() else {
-                            val byId = music.loadSongs().associateBy { it.id }
+                            val downloaded = downloadRepository.completedPlayableSongs.value
+                            val mediaStoreSongs = try {
+                                music.loadSongs()
+                            } catch (e: SecurityException) {
+                                if (downloaded.isNotEmpty() && ids.any { id -> downloaded.any { it.id == id } }) {
+                                    emptyList()
+                                } else {
+                                    throw e
+                                }
+                            }
+                            val byId = com.songguomusic.app.ui.screens.playlist.mergeLocalPlaylistSongsById(
+                                mediaStoreSongs = mediaStoreSongs,
+                                completedDownloadedSongs = downloaded,
+                            )
                             ids.mapNotNull(byId::get)
                         }
                     }

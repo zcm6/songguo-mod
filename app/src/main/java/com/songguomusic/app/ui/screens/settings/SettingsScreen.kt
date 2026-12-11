@@ -162,9 +162,11 @@ class SettingsViewModel @Inject constructor(
 
     val privatePlaybackEnabled = settingsRepository.privatePlaybackAccountEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
-    val privatePlaybackSources = privateAccounts.configuredSources
+    val privatePlaybackSources: StateFlow<Set<MusicSource>> = privateAccounts.configuredSourcesFlow
     fun setPrivatePlaybackEnabled(enabled: Boolean) {
-        viewModelScope.launch { settingsRepository.setPrivatePlaybackAccountEnabled(enabled && privatePlaybackSources.isNotEmpty()) }
+        viewModelScope.launch {
+            settingsRepository.setPrivatePlaybackAccountEnabled(enabled && privatePlaybackSources.value.isNotEmpty())
+        }
     }
     val playbackInterruptionSettings = settingsRepository.playbackInterruptionSettings
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), PlaybackInterruptionSettings())

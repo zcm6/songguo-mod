@@ -101,7 +101,7 @@ fun CatalogAlbumScreen(
         remember(playbackGlassColor) { deriveAmbientCollectionPalette(playbackGlassColor) },
     )
     var addTarget by remember(album?.stableKey) { mutableStateOf<Song?>(null) }
-    var batchAddTarget by remember(album?.stableKey) { mutableStateOf<List<Song>?>(null) }
+    var batchAddTarget by remember(album?.stableKey) { mutableStateOf<CatalogBatchCollectTarget?>(null) }
     var incompleteDownload by remember(album?.stableKey) { mutableStateOf<CatalogLoadAllResult.Incomplete?>(null) }
     val selection = rememberPlaylistBatchSelection(songs.items, resetKey = album?.stableKey)
     val visibleSongs = remember(songs.items) { playlistVisibleSongs(songs.items, "") }
@@ -173,11 +173,7 @@ fun CatalogAlbumScreen(
                 overflowActions = buildList {
                     add(PlaylistOverflowAction("随机播放", enabled = canPlay, onClick = shuffle))
                     if (album?.source == MusicSource.NETEASE && albumDownloadRequest != null) {
-                        val albumSongsComplete = songs.initialized &&
-                            songs.nextOffset == null &&
-                            songs.retryOffset == null &&
-                            songs.error == null &&
-                            !songs.loading
+                        val albumSongsComplete = songs.isPaginationComplete
                         when {
                             loadingAllForDownload -> add(
                                 PlaylistOverflowAction(
@@ -196,7 +192,7 @@ fun CatalogAlbumScreen(
                             else -> add(
                                 PlaylistOverflowAction(
                                     label = "下载专辑",
-                                    enabled = !playbackBusy && !batchBusy && (songs.items.isNotEmpty() || songs.nextOffset != null || songs.retryOffset != null),
+                                    enabled = !playbackBusy && !batchBusy && (songs.items.isNotEmpty() || songs.nextOffset != null || songs.retryOffset != null || songs.stalledReason != null),
                                     onClick = {
                                         viewModel.loadAllSongsForDownload { result ->
                                             when (result) {
@@ -271,7 +267,10 @@ fun CatalogAlbumScreen(
                         {
                             val picked = selection.selectedSongs(songs.items)
                             if (picked.isNotEmpty()) {
-                                batchAddTarget = picked
+                                batchAddTarget = CatalogBatchCollectTarget(
+                                    songs = picked,
+                                    expectedOwner = viewModel.snapshotAccountOwner(album.source),
+                                )
                                 viewModel.loadWritablePlaylists(album.source)
                             }
                         }
@@ -316,9 +315,10 @@ fun CatalogAlbumScreen(
                 }
             }
         }
-        batchAddTarget?.let { targets ->
+        batchAddTarget?.let { target ->
             CatalogBatchPlaylistDialog(
-                songs = targets,
+                songs = target.songs,
+                expectedOwner = target.expectedOwner,
                 glassColor = palette.accent,
                 viewModel = viewModel,
                 onCompleted = selection::finish,
