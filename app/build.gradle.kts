@@ -109,15 +109,15 @@ android {
 
     defaultConfig {
 
-        applicationId = "com.songguomusic.app"
+        applicationId = "com.songguomusic.app.mod"
 
         minSdk = 26
 
         targetSdk = 34
 
-        versionCode = 32
+        versionCode = 34
 
-        versionName = "1.0.28"
+        versionName = "1.0.28-mod2"
 
         buildConfigField("boolean", "SONG_RENDER_OBSERVATION",
             providers.gradleProperty("song.renderTracing")

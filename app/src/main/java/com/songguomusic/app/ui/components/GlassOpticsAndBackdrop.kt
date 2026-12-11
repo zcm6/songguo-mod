@@ -335,8 +335,8 @@ internal data class MiniPlayerChromeGeometry(
     val contentEndDp: Float = 6f,
 ) {
     val hasSecondaryControls: Boolean get() = secondaryControlPresence > 0f
-    val secondaryControlSlotDp: Float get() = 34f * secondaryControlPresence
-    val secondaryControlGapDp: Float get() = 8f * secondaryControlPresence
+    val secondaryControlSlotDp: Float get() = 48f * secondaryControlPresence
+    val secondaryControlGapDp: Float get() = 0f
 }
 
 internal fun miniPlayerChromeGeometry(
@@ -362,7 +362,7 @@ internal fun miniPlayerChromeGeometry(
         // The full-width Mini shares the collapsed navigation's leading glyph
         // edge and the account's trailing edge. Keep the compact Mini's room.
         contentStartDp = PlaybackChromeContentAlignment.leadingDp * (1f - p) + 10f * p,
-        contentEndDp = PlaybackChromeContentAlignment.miniEndPaddingDp * (1f - p) + 6f * p,
+        contentEndDp = PlaybackChromeContentAlignment.miniEndPaddingDp * (1f - p) + 2f * p,
     )
 }
 

@@ -58,6 +58,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -133,7 +135,9 @@ data class NeteaseSessionProfile(
 data class NeteaseSession(
     val profile: NeteaseSessionProfile,
     internal val cookie: String,
-)
+) {
+    override fun toString(): String = "NeteaseSession(userId=${profile.userId})"
+}
 
 @Serializable
 data class RemotePlaylist(
@@ -339,7 +343,12 @@ class NeteaseAccountRepository @Inject constructor(
         return QrLoginTicket(key, "https://music.163.com/login?codekey=$key")
     }
 
-    suspend fun checkQrLogin(ticket: QrLoginTicket): QrLoginResult {
+    suspend fun checkQrLogin(ticket: QrLoginTicket): QrLoginResult = checkQrLogin(ticket, ::saveSession)
+
+    internal suspend fun checkQrLogin(
+        ticket: QrLoginTicket,
+        persist: suspend (String, NeteaseSessionProfile) -> Unit,
+    ): QrLoginResult {
         val response = cryptoClient.check(ticket.key)
         val body = response.body
         return when (body.code) {
@@ -359,7 +368,7 @@ class NeteaseAccountRepository @Inject constructor(
                 val baseProfile = fetchProfile(cookie) ?: fallback
                 val profile = refreshProfileSvip(cookie, baseProfile)
                 if (profile.userId <= 0) return QrLoginResult.Failed("登录成功，账号资料仍在同步，请重新打开登录页")
-                saveSession(cookie, profile)
+                persist(cookie, profile)
                 QrLoginResult.Success(profile)
             }
             else -> QrLoginResult.Failed(body.message.ifBlank { "登录失败（${body.code}）" })
@@ -1629,6 +1638,17 @@ class NeteaseAccountRepository @Inject constructor(
 
 
 
+    internal suspend fun playbackProfile(cookie: String, previous: NeteaseSessionProfile? = null): NeteaseSessionProfile? {
+        val result = api.account(cookie)
+        if (result.code == 301 || result.code == 401) return null
+        check(result.code == 200) { "网易云账号资料暂时不可用" }
+        val profile = result.profile?.takeIf { it.userId > 0 } ?: return null
+        return refreshProfileSvip(cookie, profile.toSessionProfile(result.account, previous))
+    }
+
+    internal suspend fun eapiUrl(ids: String, level: String, encodeType: String, immerse: String?, cookie: String?): NeteasePlaybackResponse =
+        cryptoClient.playback(ids, level, encodeType, immerse, cookie)
+
     private suspend fun fetchProfile(
         cookie: String,
         previous: NeteaseSessionProfile? = null,
@@ -1970,7 +1990,18 @@ private class NeteaseCryptoClient(
         json.decodeFromString(body)
     }
 
-    private fun eapiPost(
+    suspend fun playback(ids: String, level: String, encodeType: String, immerse: String?, cookie: String?): NeteasePlaybackResponse =
+        withContext(Dispatchers.IO) {
+            val payload = buildJsonObject {
+                put("ids", JsonPrimitive(ids))
+                put("level", JsonPrimitive(level))
+                put("encodeType", JsonPrimitive(encodeType))
+                immerse?.let { put("immerseType", JsonPrimitive(it)) }
+            }
+            json.decodeFromString(eapiPost("/api/song/enhance/player/url/v1", payload, cookie, androidClient = true).first)
+        }
+
+    private suspend fun eapiPost(
         path: String,
         payload: JsonObject,
         sessionCookie: String? = null,
@@ -2026,10 +2057,21 @@ private class NeteaseCryptoClient(
             .header("Cookie", cookie)
             .post(FormBody.Builder().add("params", params).build())
             .build()
-        client.newCall(request).execute().use { response ->
-            val body = response.body?.string().orEmpty()
-            if (!response.isSuccessful || body.isBlank()) error("网易云账号接口异常（${response.code}）")
-            return body to response.headers.values("Set-Cookie")
+        return suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            val outcome = runCatching {
+                continuation.context.ensureActive()
+                call.execute().use { response ->
+                    continuation.context.ensureActive()
+                    val body = response.body.string()
+                    if (!response.isSuccessful || body.isBlank()) error("网易云账号接口异常（${response.code}）")
+                    body to response.headers.values("Set-Cookie")
+                }
+            }
+            if (continuation.isActive) {
+                continuation.resumeWith(outcome)
+            }
         }
     }
 
@@ -2112,8 +2154,7 @@ private class NeteaseCryptoClient(
 }
 
 /** Cookie 只以 AES/GCM 密文落盘；密钥由 Android Keystore 持有且不可导出。 */
-internal class NeteaseSessionCrypto {
-    private val alias = "songguo_netease_session_v1"
+internal class NeteaseSessionCrypto(private val alias: String = "songguo_netease_session_v1") {
     private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
     fun encrypt(value: String): String {

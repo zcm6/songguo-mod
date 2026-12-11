@@ -78,6 +78,7 @@ import com.songguomusic.app.data.remote.withNeteaseAvailabilityFrom
 import com.songguomusic.app.player.PlayerController
 import com.songguomusic.app.player.collectionPlaybackStartIndex
 import com.songguomusic.app.ui.components.AccountPlaylistSongRow
+import com.songguomusic.app.ui.components.LocalSongDownloadRequest
 import com.songguomusic.app.ui.components.PageCardMetrics
 import com.songguomusic.app.ui.components.paintOnlyRetiringScene
 import com.songguomusic.app.ui.components.NeteaseAddToPlaylistDialog
@@ -744,6 +745,7 @@ fun DailyRecommendationScreen(
                 )
     
                 if (!displayShelf) Box(Modifier.fillMaxWidth().playlistWallHeaderCollapseSpace(LocalPlaylistHeaderCollapse.current))
+                val dailyDownloadRequest = LocalSongDownloadRequest.current
                 if (batchAvailable && loggedIn && !displayShelf) PlaylistBatchBar(
                     selection = selection,
                     visibleSongs = visibleSongs,
@@ -763,6 +765,15 @@ fun DailyRecommendationScreen(
                             viewModel.loadWritableBatchPlaylists(it)
                         }
                     },
+                    onDownload = if (viewModel.source == MusicSource.NETEASE && dailyDownloadRequest != null) {
+                        {
+                            val picked = selection.selectedSongs(songs)
+                            if (picked.isNotEmpty()) {
+                                dailyDownloadRequest(picked)
+                                selection.finish()
+                            }
+                        }
+                    } else null,
                 )
     
                 when {
@@ -1027,6 +1038,13 @@ private fun RecommendationSongList(
                         isFavorite = isFavorite,
                         busy = resolvingKey == song.stableKey || batchBusy,
                         selectionMode = selection?.active == true,
+                        onLongPress = if (selection != null) {
+                            {
+                                if (!batchBusy && resolvingKey == null) {
+                                    selection.startWith(index, song)
+                                }
+                            }
+                        } else null,
                         canStartPlayback = canStartPlayback,
                         canRemoveFromCurrent = false,
                         onPlay = { onPlay(index) },

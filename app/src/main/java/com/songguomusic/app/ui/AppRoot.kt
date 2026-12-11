@@ -152,7 +152,9 @@ import com.songguomusic.app.ui.screens.catalog.CatalogArtistScreen
 import com.songguomusic.app.ui.screens.catalog.CatalogAlbumScreen
 import com.songguomusic.app.ui.screens.settings.AppStatementViewModel
 import com.songguomusic.app.ui.screens.settings.FirstLaunchStatementDialog
+import com.songguomusic.app.ui.screens.settings.SettingsCategory
 import com.songguomusic.app.ui.screens.settings.SettingsScreen
+import com.songguomusic.app.ui.screens.download.DownloadManagerScreen
 import com.songguomusic.app.update.AppUpdateHost
 import com.songguomusic.app.update.UpdateViewModel
 import com.songguomusic.app.ui.motion.LocalSongMotion
@@ -178,6 +180,7 @@ object Routes {
     const val DAILY_PATTERN = "daily/{source}"
     const val DAILY_COLLECTION_PATTERN = "daily/{source}/{collection}"
     const val LISTENING_HISTORY = "listening_history"
+    const val DOWNLOADS = "downloads"
     const val PLAYLIST_PATTERN = "playlist/{playlistId}"
     const val NETEASE_PLAYLIST_PATTERN = "netease_playlist/{playlistId}"
     const val PLATFORM_PLAYLIST_PATTERN = "platform_playlist/{source}/{playlistId}"
@@ -193,25 +196,25 @@ private val DailyRecommendationPageRoutes = setOf(Routes.DAILY_PATTERN, Routes.D
 
 private val SourceCardPageRoutes = setOf(
     Routes.LIBRARY, Routes.SETTINGS, Routes.DAILY_PATTERN, Routes.DAILY_COLLECTION_PATTERN, Routes.LISTENING_HISTORY,
-    Routes.PLAYLIST_PATTERN, Routes.NETEASE_PLAYLIST_PATTERN, Routes.PLATFORM_PLAYLIST_PATTERN,
+    Routes.DOWNLOADS, Routes.PLAYLIST_PATTERN, Routes.NETEASE_PLAYLIST_PATTERN, Routes.PLATFORM_PLAYLIST_PATTERN,
 )
 private val SourceExpandedPageRoutes = SourceCardPageRoutes + setOf(
     CatalogRoutes.SONG_PATTERN, CatalogRoutes.ARTIST_PATTERN, CatalogRoutes.ALBUM_PATTERN, Routes.IMMERSIVE,
 )
 private val SharedCoverBackgroundRoutes = setOf(
-    Routes.LIBRARY, Routes.SETTINGS, Routes.SEARCH, Routes.LISTENING_HISTORY,
+    Routes.LIBRARY, Routes.SETTINGS, Routes.SEARCH, Routes.LISTENING_HISTORY, Routes.DOWNLOADS,
     Routes.PLAYLIST_PATTERN, Routes.NETEASE_PLAYLIST_PATTERN, Routes.PLATFORM_PLAYLIST_PATTERN,
     CatalogRoutes.SONG_PATTERN, CatalogRoutes.ARTIST_PATTERN, CatalogRoutes.ALBUM_PATTERN,
 )
 private val CustomBackgroundPageRoutes = setOf(
     Routes.ROOT, Routes.SETTINGS, Routes.DAILY_PATTERN, Routes.DAILY_COLLECTION_PATTERN,
-    Routes.LISTENING_HISTORY,
+    Routes.LISTENING_HISTORY, Routes.DOWNLOADS,
     CatalogRoutes.SONG_PATTERN, CatalogRoutes.ARTIST_PATTERN, CatalogRoutes.ALBUM_PATTERN,
     Routes.PLAYLIST_PATTERN, Routes.NETEASE_PLAYLIST_PATTERN, Routes.PLATFORM_PLAYLIST_PATTERN,
 )
 
 internal fun usesCoverAmbientRoute(route: String?): Boolean = route in setOf(
-    Routes.ROOT, Routes.LIBRARY, Routes.SETTINGS, Routes.SEARCH, Routes.PLAYER, Routes.IMMERSIVE, Routes.DAILY_PATTERN, Routes.DAILY_COLLECTION_PATTERN, Routes.LISTENING_HISTORY,
+    Routes.ROOT, Routes.LIBRARY, Routes.SETTINGS, Routes.SEARCH, Routes.PLAYER, Routes.IMMERSIVE, Routes.DAILY_PATTERN, Routes.DAILY_COLLECTION_PATTERN, Routes.LISTENING_HISTORY, Routes.DOWNLOADS,
     Routes.PLAYLIST_PATTERN, Routes.NETEASE_PLAYLIST_PATTERN, Routes.PLATFORM_PLAYLIST_PATTERN,
     CatalogRoutes.ARTIST_PATTERN, CatalogRoutes.ALBUM_PATTERN, CatalogRoutes.SONG_PATTERN,
 )
@@ -255,7 +258,13 @@ internal fun shouldRenderHomeBarDuringImmersive(immersiveVisible: Boolean, fromP
 
 @Composable
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
-fun AppRoot(measureHomeStartup: Boolean = true, motionSettingsReady: Boolean = true) {
+fun AppRoot(
+    measureHomeStartup: Boolean = true,
+    motionSettingsReady: Boolean = true,
+    debugRoute: String? = null,
+    debugRouteToken: Int = 0,
+    debugSkipOnboarding: Boolean = false,
+) {
     // The saved material configuration remains the rendering source after removal of its editor UI.
     val glassViewModel: com.songguomusic.app.ui.glass.GlassTuningViewModel = hiltViewModel()
     val glassState by glassViewModel.state.collectAsStateWithLifecycle()
@@ -268,8 +277,16 @@ fun AppRoot(measureHomeStartup: Boolean = true, motionSettingsReady: Boolean = t
         com.songguomusic.app.ui.components.GlassMaterialTheme {
             Box(Modifier.fillMaxSize().semantics { testTagsAsResourceId = true }) {
                 com.songguomusic.app.ui.screens.home.RetainedDailyCdSceneHost {
-                    AppRootContent(measureHomeStartup, motionSettingsReady, surfaceSource, settingsPopupVisible,
-                        onSettingsVisibilityChanged = { settingsPopupVisible = it })
+                    AppRootContent(
+                        measureHomeStartup,
+                        motionSettingsReady,
+                        surfaceSource,
+                        settingsPopupVisible,
+                        onSettingsVisibilityChanged = { settingsPopupVisible = it },
+                        debugRoute = debugRoute,
+                        debugRouteToken = debugRouteToken,
+                        debugSkipOnboarding = debugSkipOnboarding,
+                    )
                 }
             }
         }
@@ -325,8 +342,15 @@ private fun UpdateTopLevelPagerSystemBars(
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boolean, surfaceSource: SurfaceSource,
     settingsPopupVisible: Boolean,
-    onSettingsVisibilityChanged: (Boolean) -> Unit) {
+    onSettingsVisibilityChanged: (Boolean) -> Unit,
+    debugRoute: String? = null,
+    debugRouteToken: Int = 0,
+    debugSkipOnboarding: Boolean = false) {
     val motion = LocalSongMotion.current
+    val downloadFlowViewModel: SongDownloadFlowViewModel = hiltViewModel()
+    var debugSettingsCategory by remember { mutableStateOf<SettingsCategory?>(null) }
+    var debugSettingsCategoryToken by remember { mutableStateOf(0) }
+    var debugOpenDedicatedLoginToken by remember { mutableStateOf(0) }
     val navController = rememberNavController()
     val queueBackDispatcherOwner = checkNotNull(androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current)
     val queueNavigationEventDispatcherOwner = checkNotNull(
@@ -1513,7 +1537,66 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         canShowDialog = !statementDialogVisible && currentRoute == Routes.ROOT && !accountOwnsInput,
                         glassColor = miniBarColor,
                     )
-                    if (statementDialogVisible) {
+                    if (com.songguomusic.app.BuildConfig.DEBUG) {
+                        LaunchedEffect(debugSkipOnboarding) {
+                            if (debugSkipOnboarding) {
+                                statementViewModel.acknowledge()
+                                onboardingGuideViewModel.skipAll()
+                            }
+                        }
+                        LaunchedEffect(debugRouteToken, debugRoute) {
+                            if (debugRouteToken <= 0 || debugRoute.isNullOrBlank()) return@LaunchedEffect
+                            statementViewModel.acknowledge()
+                            onboardingGuideViewModel.skipAll()
+                            when (debugRoute.lowercase()) {
+                                "downloads" -> navController.navigate(Routes.DOWNLOADS) { launchSingleTop = true }
+                                "settings" -> {
+                                    navController.popBackStack(Routes.ROOT, inclusive = false)
+                                    topLevelPagerState.requestScrollToPage(SongChromeDestination.Settings.ordinal)
+                                }
+                                "settings_playback" -> {
+                                    navController.popBackStack(Routes.ROOT, inclusive = false)
+                                    topLevelPagerState.requestScrollToPage(SongChromeDestination.Settings.ordinal)
+                                    debugSettingsCategory = SettingsCategory.PLAYBACK
+                                    debugSettingsCategoryToken++
+                                }
+                                "settings_dedicated" -> {
+                                    navController.popBackStack(Routes.ROOT, inclusive = false)
+                                    topLevelPagerState.requestScrollToPage(SongChromeDestination.Settings.ordinal)
+                                    debugSettingsCategory = SettingsCategory.DEDICATED_SOURCE_DOWNLOAD
+                                    debugSettingsCategoryToken++
+                                }
+                                "settings_dedicated_login" -> {
+                                    navController.popBackStack(Routes.ROOT, inclusive = false)
+                                    topLevelPagerState.requestScrollToPage(SongChromeDestination.Settings.ordinal)
+                                    debugSettingsCategory = SettingsCategory.DEDICATED_SOURCE_DOWNLOAD
+                                    debugSettingsCategoryToken++
+                                    kotlinx.coroutines.delay(350L)
+                                    debugOpenDedicatedLoginToken++
+                                }
+                                "download_sheet_demo" -> {
+                                    downloadFlowViewModel.requestDownload(
+                                        listOf(
+                                            Song(
+                                                id = 186016L,
+                                                title = "晴天",
+                                                artist = "周杰伦",
+                                                album = "叶惠美",
+                                                albumId = 18905L,
+                                                durationMs = 269000L,
+                                                path = null,
+                                                dateAddedSec = 0L,
+                                                track = 3,
+                                                source = MusicSource.NETEASE,
+                                                remoteId = "186016",
+                                            ),
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (statementDialogVisible && !(com.songguomusic.app.BuildConfig.DEBUG && debugSkipOnboarding)) {
                         FirstLaunchStatementDialog(
                             glassColor = miniBarColor,
                             onAcknowledge = statementViewModel::acknowledge,
@@ -1529,6 +1612,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                     )
                 }
             }
+            CompositionLocalProvider(LocalSongDownloadRequest provides downloadFlowViewModel::requestDownload) {
             Box(Modifier.fillMaxSize()) {
             CatalogNavigationHost(
                 commentsVisibilityRequest = selectedCommentsRequest,
@@ -2168,11 +2252,20 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                     topLevelPage = true,
                                     pageActive = isTopLevelRoute && !accountOwnsInput && !playerOwnsInput &&
                                         topLevelPagerState.currentPage == SongChromeDestination.Settings.ordinal,
-                                    pageRetained = isTopLevelRoute &&
+                                    pageRetained = (isTopLevelRoute || currentRoute == Routes.DOWNLOADS || currentRoute == Routes.PLAYER) &&
                                         topLevelPagerState.settledPage == SongChromeDestination.Settings.ordinal,
                                     contentBottomPadding = topLevelContentBottomPadding,
                                     onScrollAtTopChanged = { rootScrollAtTop[3] = it },
                                     topLevelOverviewIdle = rootSettingsOverviewIdle,
+                                    onOpenDownloads = {
+                                        if (isCurrentOwner(bodyOwner)) {
+                                            finishRetiringRootCard()
+                                            navController.navigate(Routes.DOWNLOADS) { launchSingleTop = true }
+                                        }
+                                    },
+                                    debugOpenCategory = if (com.songguomusic.app.BuildConfig.DEBUG) debugSettingsCategory else null,
+                                    debugOpenCategoryToken = if (com.songguomusic.app.BuildConfig.DEBUG) debugSettingsCategoryToken else 0,
+                                    debugOpenDedicatedLoginToken = if (com.songguomusic.app.BuildConfig.DEBUG) debugOpenDedicatedLoginToken else 0,
                                     onDismiss = { showTopLevelPage(SongChromeDestination.Home.ordinal) },
                                 )
 
@@ -2664,6 +2757,20 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                         surfaceSource.returnAnchor(opener.sourceKey) ?: opener.entryAnchor
                     })) {
                         MusicTimeArchiveScreen(
+                            onBack = { navigateBack(entry.id) },
+                            onOpenPlayer = { navigateTo(Routes.PLAYER, entry.id) },
+                            playbackGlassColor = miniBarColor,
+                        )
+                    }
+                }
+                composable(Routes.DOWNLOADS,
+                    enterTransition = { slideInHorizontally(sourceSurfaceSpec(motion, true)) { it / 4 } },
+                    popExitTransition = { roundedPagePopExit(motion) },
+                ) { entry ->
+                    NavigationDestinationSurface(ambientContent = true, modifier = Modifier.paintOnlyRetiringScene {
+                        allEntries.none { it.id == entry.id } && !nativeBackGesture.dragging
+                    }) {
+                        DownloadManagerScreen(
                             onBack = { navigateBack(entry.id) },
                             onOpenPlayer = { navigateTo(Routes.PLAYER, entry.id) },
                             playbackGlassColor = miniBarColor,
@@ -3369,8 +3476,16 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             } else if (currentRoute == Routes.IMMERSIVE) {
                 playerOwner?.let(immersiveStageBackdrops::get)
             } else null
-            CompositionLocalProvider(LocalGlassBackgroundBackdrop provides
-                (noticeBackdrop ?: buttonCardBackdrop ?: rootBodyBackdrop)) {
+            val overlayBackdrop = noticeBackdrop ?: buttonCardBackdrop ?: rootBodyBackdrop
+            CompositionLocalProvider(
+                LocalGlassBackgroundBackdrop provides overlayBackdrop,
+                LocalCoverBackdrop provides overlayBackdrop,
+                LocalPopupCoverBackdrop provides overlayBackdrop,
+            ) {
+                SongDownloadFlowModals(
+                    glassColor = miniBarColor,
+                    viewModel = downloadFlowViewModel,
+                )
                 TopActionNoticeHost(
                     modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 8.dp).zIndex(16f),
                     onPresentationChanged = { actionNoticePresent = it },
@@ -3382,6 +3497,7 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
             } // Catalog navigation also owns the global playback overlay.
 
             }
+            } // LocalSongDownloadRequest provider.
         }
     }
 }

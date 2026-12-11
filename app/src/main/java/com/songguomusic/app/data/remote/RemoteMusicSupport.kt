@@ -21,10 +21,15 @@ import javax.inject.Singleton
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
@@ -205,6 +210,7 @@ internal class PlaybackAuthorizationScope(
     privateEnabled: Boolean,
     privateAccount: String?,
     privateCookie: String?,
+    dedicated: Boolean = false,
 ) {
     private val proof: ByteArray = MessageDigest.getInstance("SHA-256").run {
         update(playbackScopeNonce)
@@ -219,6 +225,7 @@ internal class PlaybackAuthorizationScope(
         field("playback-auth-scope-v1")
         field(primaryAccount); field(primaryCookie); field(primarySvip?.toString())
         field(privateEnabled.toString()); field(privateAccount); field(privateCookie)
+        field(dedicated.toString())
         digest()
     }
 
@@ -252,8 +259,9 @@ internal class PlaybackRequestIdentity(
 internal fun pinnedNeteaseTransportCookie(cookie: String?): String = cookie.orEmpty()
 
 internal const val PRIVATE_PLAYBACK_MARKER = "private_playback_account"
-internal val Song.usesPrivatePlaybackAccount: Boolean get() = platformData[PRIVATE_PLAYBACK_MARKER] == "1"
-internal fun Song.withoutAccountPlaybackResolution(): Song = copy(remoteStreamUrl = null, isTrial = false,
+internal val Song.usesDedicatedPlaybackAccount: Boolean get() = platformData[PRIVATE_PLAYBACK_MARKER] == "dedicated"
+internal val Song.usesPrivatePlaybackAccount: Boolean get() = usesDedicatedPlaybackAccount || platformData[PRIVATE_PLAYBACK_MARKER] == "1"
+internal fun Song.withoutAccountPlaybackResolution(): Song = copy(remoteStreamUrl = null, remoteHeaders = emptyMap(), isTrial = false,
     platformData = platformData.filterKeys { !it.startsWith("playback_") && !it.startsWith("netease_quality_catalog_") &&
         it != "netease_play_quality_level" && it != PRIVATE_PLAYBACK_MARKER })
 
@@ -278,10 +286,20 @@ internal fun parsePrivatePlaybackAccounts(text: String): Map<MusicSource, Privat
 
 @Singleton
 class PrivatePlaybackAccounts @Inject constructor(@ApplicationContext private val context: Context) {
+    private val loadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val credentials by lazy {
         try { context.assets.open("private-playback-accounts.json").bufferedReader().use { parsePrivatePlaybackAccounts(it.readText()) } }
         catch (_: Exception) { emptyMap() }
     }
+    private val _configuredSourcesFlow = MutableStateFlow<Set<MusicSource>>(emptySet())
+    val configuredSourcesFlow: StateFlow<Set<MusicSource>> = _configuredSourcesFlow.asStateFlow()
+
+    init {
+        loadScope.launch {
+            _configuredSourcesFlow.value = credentials.keys
+        }
+    }
+
     val configuredSources: Set<MusicSource> get() = credentials.keys
     internal fun credential(source: MusicSource): PrivatePlaybackCredential? = credentials[source]
 }

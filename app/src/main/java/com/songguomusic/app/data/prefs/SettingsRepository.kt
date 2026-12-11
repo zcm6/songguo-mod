@@ -21,6 +21,7 @@ import com.songguomusic.app.ui.glass.GlassConfigJson
 import com.songguomusic.app.ui.glass.GlassTuningDocument
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
@@ -58,14 +59,22 @@ data class BackgroundImageSelection(
 @Singleton
 class SettingsRepository internal constructor(
     private val store: DataStore<Preferences>,
-    private val defaultPrivatePlaybackEnabled: () -> Boolean = { false },
+    private val defaultPrivatePlaybackEnabledFlow: Flow<Boolean> = flowOf(false),
 ) {
+    internal constructor(
+        store: DataStore<Preferences>,
+        defaultPrivatePlaybackEnabled: () -> Boolean,
+    ) : this(store, flowOf(Unit).map { defaultPrivatePlaybackEnabled() })
+
     @Inject constructor(@ApplicationContext context: Context, accounts: PrivatePlaybackAccounts) :
-        this(context.dataStore, { accounts.configuredSources.isNotEmpty() })
+        this(context.dataStore, accounts.configuredSourcesFlow.map { it.isNotEmpty() }.distinctUntilChanged())
 
     constructor(context: Context) : this(context, PrivatePlaybackAccounts(context))
 
     private object Keys {
+        val DOWNLOAD_TREE = stringPreferencesKey("download_tree_uri")
+        val DOWNLOAD_LABEL = stringPreferencesKey("download_tree_label")
+        val DOWNLOAD_QUALITY = stringPreferencesKey("download_quality")
         val PRIVATE_PLAYBACK_ACCOUNT = booleanPreferencesKey("private_playback_account_enabled")
         val RESUME_AFTER_INTERRUPTION = booleanPreferencesKey("resume_after_interruption")
         val ALLOW_CONCURRENT_PLAYBACK = booleanPreferencesKey("allow_concurrent_playback")
@@ -149,10 +158,37 @@ class SettingsRepository internal constructor(
         store.edit { it[Keys.NEIGHBOR_PREFETCH_COUNT] = value.coerceIn(0, MAX_NEIGHBOR_PREFETCH_COUNT) }
     }
 
-    /** An untouched install uses its configured feature; explicit user choices stay intact. */
-    val privatePlaybackAccountEnabled: Flow<Boolean> = store.data.map {
-        it[Keys.PRIVATE_PLAYBACK_ACCOUNT] ?: defaultPrivatePlaybackEnabled()
+    val downloadTree = store.data.map { prefs ->
+        prefs[Keys.DOWNLOAD_TREE]?.let { it to prefs[Keys.DOWNLOAD_LABEL].orEmpty() }
+    }.distinctUntilChanged()
+
+    val defaultDownloadQuality = store.data.map {
+        normalizePlaybackQuality(MusicSource.NETEASE, PlaybackQuality.fromStored(it[Keys.DOWNLOAD_QUALITY]) ?: PlaybackQuality.LOSSLESS)
+    }.distinctUntilChanged()
+
+    suspend fun setDownloadTree(uri: String?, label: String = "") {
+        store.edit {
+            if (uri == null) {
+                it.remove(Keys.DOWNLOAD_TREE)
+                it.remove(Keys.DOWNLOAD_LABEL)
+            } else {
+                it[Keys.DOWNLOAD_TREE] = uri
+                it[Keys.DOWNLOAD_LABEL] = label
+            }
+        }
     }
+
+    suspend fun setDefaultDownloadQuality(quality: PlaybackQuality) {
+        store.edit { it[Keys.DOWNLOAD_QUALITY] = normalizePlaybackQuality(MusicSource.NETEASE, quality).name }
+    }
+
+    /** An untouched install uses its configured feature; explicit user choices stay intact. */
+    val privatePlaybackAccountEnabled: Flow<Boolean> = combine(
+        store.data,
+        defaultPrivatePlaybackEnabledFlow,
+    ) { preferences, defaultEnabled ->
+        preferences[Keys.PRIVATE_PLAYBACK_ACCOUNT] ?: defaultEnabled
+    }.distinctUntilChanged()
 
     /** Speed reads never rewrite missing, unknown or incorrectly typed values. */
     val animationSpeed: Flow<AnimationSpeed> = store.data.map { preferences ->

@@ -700,7 +700,7 @@ internal fun MiniPlayer(
                         enabled = song != null,
                         idleTint = iconInk.copy(alpha = if (song != null) .8f else .28f),
                         onToggleFavorite = onToggleFavorite,
-                        modifier = Modifier.size(34.dp),
+                        modifier = Modifier.size(48.dp),
                         iconModifier = Modifier.size(23.dp),
                         canToggle = { liveChromeGeometry.value.hasSecondaryControls },
                     )
@@ -717,7 +717,7 @@ internal fun MiniPlayer(
                     onClick = onTogglePlay,
                     elasticTap = true,
                     enabled = song != null,
-                    modifier = Modifier.size(36.dp),
+                    modifier = Modifier.size(48.dp),
                 ) {
                     SoftLiquidIcon(
                         glyph = if (isPlaying) SoftLiquidGlyph.PAUSE else SoftLiquidGlyph.PLAY,
@@ -730,7 +730,7 @@ internal fun MiniPlayer(
                 IconButton(onClick = {
                     if (liveChromeGeometry.value.hasSecondaryControls)
                         onOpenQueue()
-                }, enabled = song != null, modifier = Modifier.size(34.dp)) {
+                }, enabled = song != null, modifier = Modifier.size(48.dp)) {
                     QueueListIcon(
                         contentDescription = "播放列表",
                         tint = iconInk.copy(alpha = 0.92f),

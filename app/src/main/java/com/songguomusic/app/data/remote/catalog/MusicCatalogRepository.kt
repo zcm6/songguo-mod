@@ -263,6 +263,16 @@ private fun CatalogPage<Song>.sameSource(source: MusicSource) = copy(
     items = items.filter { it.source == source }.distinctBy(Song::stableKey),
 )
 
-private fun <T> CatalogPage<T>.forwardOnly(offset: Int): CatalogPage<T> = copy(
-    nextOffset = nextOffset?.takeIf { it > offset && items.isNotEmpty() },
-)
+private fun <T> CatalogPage<T>.forwardOnly(offset: Int): CatalogPage<T> {
+    val candidate = nextOffset
+    val claimsMore = candidate != null && (total == null || candidate < total)
+    val detectedStall = stalledReason ?: when {
+        claimsMore && candidate <= offset -> "分页游标停滞，未能确认已加载全部歌曲"
+        claimsMore && items.isEmpty() -> "分页未返回新增歌曲，未能确认已加载全部歌曲"
+        else -> null
+    }
+    return copy(
+        nextOffset = candidate?.takeIf { it > offset && items.isNotEmpty() },
+        stalledReason = detectedStall,
+    )
+}

@@ -3,6 +3,7 @@ package com.songguomusic.app.ui.components
 import java.util.concurrent.atomic.AtomicLong
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,6 +18,9 @@ import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.ui.platform.testTag
+import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.ui.components.GlassDropdownMenuItem as DropdownMenuItem
 import androidx.compose.material3.Icon
 import com.songguomusic.app.ui.components.GlassIconButton as IconButton
@@ -30,6 +34,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -53,20 +59,35 @@ fun AccountPlaylistSongRow(
     onToggleFavorite: () -> Unit,
     onAddToPlaylist: () -> Unit,
     onRemoveFromCurrent: () -> Unit,
+    onDownload: (() -> Unit)? = null,
     selectionMode: Boolean = false,
+    onLongPress: (() -> Unit)? = null,
     canStartPlayback: () -> Boolean = { true },
 ) {
     val unavailable = song.platformData["unplayable_reason"] != null
     val playerOriginToken = remember(song.stableKey, song.albumArtUri) { Any() }
     val launchPlayer = rememberSongPlayerLaunch(song, onPlay, playerOriginToken)
+    val haptic = LocalHapticFeedback.current
+    val rowTapModifier = when {
+        selectionMode -> Modifier
+        onLongPress != null -> Modifier.combinedClickable(
+            enabled = !busy && canStartPlayback(),
+            onClick = { if (canStartPlayback()) launchPlayer() },
+            onLongClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onLongPress()
+            },
+        )
+        else -> Modifier.clickable(enabled = !busy && canStartPlayback(), onClick = {
+            if (canStartPlayback()) launchPlayer()
+        })
+    }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(musicListRowHeight())
-            .then(if (selectionMode) Modifier else Modifier.clickable(enabled = !busy && canStartPlayback(), onClick = {
-                if (canStartPlayback()) launchPlayer()
-            }))
+            .then(rowTapModifier)
             .padding(
                 start = MusicListRowMetrics.ArtworkStartPadding,
                 end = if (selectionMode) MusicListRowMetrics.ArtworkStartPadding else 4.dp,
@@ -178,6 +199,21 @@ fun AccountPlaylistSongRow(
                         onAddToPlaylist()
                     },
                 )
+                val globalDownload = LocalSongDownloadRequest.current
+                val resolvedDownload = onDownload ?: if (song.source == MusicSource.NETEASE && globalDownload != null) {
+                    { globalDownload(listOf(song)) }
+                } else null
+                if (resolvedDownload != null) {
+                    DropdownMenuItem(
+                        text = { Text("下载歌曲") },
+                        leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                        modifier = Modifier.testTag("song_row_download"),
+                        onClick = {
+                            menuOpen = false
+                            resolvedDownload()
+                        },
+                    )
+                }
                 CatalogSongMenuItems(song = song, onDismiss = { menuOpen = false })
                 if (canRemoveFromCurrent) {
                     DropdownMenuItem(

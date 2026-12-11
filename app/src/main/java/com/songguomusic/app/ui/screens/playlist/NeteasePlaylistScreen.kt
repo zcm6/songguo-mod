@@ -29,6 +29,7 @@ import com.songguomusic.app.player.PlayerController
 import com.songguomusic.app.ui.components.AppNoticeCenter
 import com.songguomusic.app.player.collectionPlaybackStartIndex
 import com.songguomusic.app.ui.components.LiquidGlassConfirmDialog
+import com.songguomusic.app.ui.components.LocalSongDownloadRequest
 import com.songguomusic.app.ui.components.NeteaseAddToPlaylistDialog
 import com.songguomusic.app.ui.screens.home.animateListeningCardPalette
 import com.songguomusic.app.ui.screens.home.deriveAmbientCollectionPalette
@@ -530,6 +531,7 @@ fun NeteasePlaylistScreen(
         viewModel.playAll(shuffle = true, onStarted = onOpenCollectionPlayer)
     }
     val playerOrigins = LocalSongPlayerOrigins.current
+    val downloadRequest = LocalSongDownloadRequest.current
 
     val hasSongs = songs.isNotEmpty()
     LaunchedEffect(viewModel, accountId, hasSongs) {
@@ -588,6 +590,15 @@ fun NeteasePlaylistScreen(
                     ),
                 ),
             )
+            if (downloadRequest != null) {
+                add(
+                    PlaylistOverflowAction(
+                        label = "下载歌单",
+                        enabled = songs.isNotEmpty() && !anyResolving && !batchBusy,
+                        onClick = { downloadRequest(songs) },
+                    ),
+                )
+            }
             add(
                 PlaylistOverflowAction(
                     label = "刷新歌单",
@@ -628,6 +639,15 @@ fun NeteasePlaylistScreen(
                 else viewModel.removeBatch(it, selection::finish)
             }
         },
+        onBatchDownload = downloadRequest?.let { request ->
+            {
+                val picked = selection.selectedSongs(songs)
+                if (picked.isNotEmpty()) {
+                    request(picked)
+                    selection.finish()
+                }
+            }
+        },
         isSongFavorite = remember(playlist?.favorite, likedSongIdsState) {
             val favoritePlaylist = playlist?.favorite == true
             { song: Song -> favoritePlaylist || song.id in likedSongIdsState.value }
@@ -644,6 +664,7 @@ fun NeteasePlaylistScreen(
             viewModel.loadWritablePlaylists()
         },
         onRemoveSongFromCurrent = { song -> viewModel.remove(song, accountId) },
+        onDownloadSong = downloadRequest?.let { request -> { song -> request(listOf(song)) } },
     )
 
     batchUnfavoriteTarget?.let { target ->

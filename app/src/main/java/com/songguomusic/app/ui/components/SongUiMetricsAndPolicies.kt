@@ -133,8 +133,8 @@ internal object PlaybackChromeContentAlignment {
     val leadingDp = (54f - 25f) / 2f + 25f * 10f / 113f
     val trailingDp = (60f - 25f) / 2f + 25f * (24f - 19.6f) / 24f
 
-    // QUEUE bitmap: 112px wide, painted right edge x=105; slot34 / glyph23.
-    val miniEndPaddingDp = trailingDp - (34f - 23f) / 2f - 23f * 7f / 112f
+    // QUEUE bitmap: 112px wide, painted right edge x=105; slot48 / glyph23.
+    val miniEndPaddingDp = trailingDp - (48f - 23f) / 2f - 23f * 7f / 112f
     // Material Delete: viewport24, path right x=19; slot40 / glyph20.
     val queueEndPaddingDp = trailingDp - (40f - 20f) / 2f - 20f * 5f / 24f
     // Material KeyboardArrowDown: viewport24, path right x=18; glyph30.

@@ -65,6 +65,8 @@ import com.songguomusic.app.data.repository.MusicRepository
 import com.songguomusic.app.ui.components.warmPlayerAndSharedArtwork
 import com.songguomusic.app.data.remote.RemoteMusicRepository
 import com.songguomusic.app.data.remote.usesPrivatePlaybackAccount
+import com.songguomusic.app.data.remote.usesDedicatedPlaybackAccount
+import com.songguomusic.app.data.remote.NeteasePlaybackAccountRepository
 import com.songguomusic.app.data.remote.withoutAccountPlaybackResolution
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
@@ -92,7 +94,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.drop
+
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -164,6 +166,7 @@ class PlayerController @Inject constructor(
     private val settingsRepository: SettingsRepository,
     private val listeningRecords: ListeningRecordRepository,
     private val neteaseAccounts: NeteaseAccountRepository,
+    private val dedicatedAccounts: NeteasePlaybackAccountRepository,
     private val platformAccounts: PlatformAccountRepository,
     private val musicRepository: MusicRepository,
     private val remoteMusicRepository: RemoteMusicRepository,
@@ -398,8 +401,16 @@ class PlayerController @Inject constructor(
     init {
         observeListeningAccounts()
         scope.launch {
-            settingsRepository.privatePlaybackAccountEnabled.distinctUntilChanged().drop(1).collectLatest {
-                refreshPrivatePlaybackPolicy(it)
+            var previousEnabled: Boolean? = null
+            dedicatedAccounts.policy.collect { policyKey ->
+                previousEnabled?.let { previous ->
+                    refreshPrivatePlaybackPolicy(
+                        policyKey.enabled,
+                        policyKey.hasActiveDedicatedAccount,
+                        toggleChanged = previous != policyKey.enabled,
+                    )
+                }
+                previousEnabled = policyKey.enabled
             }
         }
         scope.launch {
@@ -658,9 +669,22 @@ class PlayerController @Inject constructor(
         repeat(queueSongs.size) { queueItemUids += nextQueueItemUid() }
     }
 
-    private fun refreshPrivatePlaybackPolicy(enabled: Boolean) {
+    private fun refreshPrivatePlaybackPolicy(enabled: Boolean, dedicated: Boolean, toggleChanged: Boolean) {
+        val affected = if (toggleChanged) setOf(MusicSource.NETEASE, MusicSource.KUGOU) else setOf(MusicSource.NETEASE)
+        if (queueSongs.none { it.source in affected }) return
         val index = currentQueueIndex()
         val current = queueSongs.getOrNull(index)
+        if (current?.source !in affected) {
+            val keys = queueSongs.filter { it.source in affected }.mapTo(mutableSetOf()) { it.stableKey }
+            pendingQueuePrefetch.filterValues { it.first in keys }.keys.toList().forEach { it.cancel() }
+            queueSongs.indices.filter { queueSongs[it].source in affected }.forEach { i ->
+                queueSongs[i] = queueSongs[i].withoutAccountPlaybackResolution()
+            }
+            neighborAudioRevision.value++
+            _queue.value = queueSongs.toList()
+            if (index >= 0) prefetchOnlineQueueAround(index)
+            return
+        }
         val active = playerInstance
         val position = if (active != null && active.mediaItemCount > 0) active.currentPosition else _positionMs.value
         val autoplay = active?.playWhenReady == true || _onlineTransitionPending.value
@@ -671,12 +695,13 @@ class PlayerController @Inject constructor(
         _onlineTransitionPending.value = false
         onlineRefreshAttemptKey = null
         queueSongs.indices.forEach { i ->
-            if (queueSongs[i].source in setOf(MusicSource.NETEASE, MusicSource.KUGOU)) {
+            if (queueSongs[i].source in affected) {
                 queueSongs[i] = queueSongs[i].withoutAccountPlaybackResolution()
             }
         }
-        val mustResolve = current != null && current.source in setOf(MusicSource.NETEASE, MusicSource.KUGOU) &&
-            ((!enabled && current.usesPrivatePlaybackAccount) || pending ||
+        val mustResolve = current != null && current.source in affected &&
+            ((current.source == MusicSource.NETEASE && (dedicated || current.usesDedicatedPlaybackAccount)) ||
+                 (!enabled && current.usesPrivatePlaybackAccount) || pending ||
                  (enabled && (current.isTrial || playbackFailureNotices.failure != null)))
         // Keep the current item's ownership marker while its stream continues unchanged.
         if (!mustResolve && current != null && index in queueSongs.indices) queueSongs[index] = current
@@ -2576,7 +2601,7 @@ class PlayerController @Inject constructor(
         return try {
             val account = when (song.source) {
                 MusicSource.NETEASE -> {
-                    val session = neteaseAccounts.session.first()
+                    val session = dedicatedAccounts.activeSession() ?: neteaseAccounts.session.first()
                     accountFingerprint(session?.profile?.userId?.toString().orEmpty(), session?.cookie.orEmpty(),
                         session?.profile?.vipType?.toString().orEmpty(), session?.profile?.svipActive.toString())
                 }
@@ -2912,7 +2937,7 @@ class PlayerController @Inject constructor(
 }
 
 private fun Song.canPrefetchNeighborAudio(): Boolean =
-    !isLocal && source != MusicSource.SPOTIFY && !isTrial && !usesPrivatePlaybackAccount &&
+    !isLocal && source != MusicSource.SPOTIFY && !isTrial && (!usesPrivatePlaybackAccount || usesDedicatedPlaybackAccount) &&
         externalPlaybackUri.isNullOrBlank() && durationMs > 0L
 
 private fun Song.neighborAudioIdentity(): String = "$stableKey\u0000${platformData["album_audio_id"].orEmpty()}"

@@ -1,0 +1,62 @@
+package com.songguomusic.app.data.download
+
+import java.awt.image.BufferedImage
+import java.io.File
+import javax.imageio.ImageIO
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class LosslessAudioTaggerTest {
+    @get:Rule val folder = TemporaryFolder()
+    private val tags = AudioTags("海屿你", "马也_Crabbit", "专辑", "合辑歌手", "3")
+
+    private fun ffmpeg(vararg args: String): String {
+        val exe = System.getenv("FFMPEG") ?: File("E:/Tools/ffmpeg/ffmpeg.exe").takeIf { it.isFile }?.path ?: "ffmpeg"
+        val process = ProcessBuilder(listOf(exe, "-nostdin", "-hide_banner") + args)
+            .directory(folder.root).redirectErrorStream(true).start()
+        val result = process.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        assertEquals(result, 0, process.waitFor())
+        return result
+    }
+
+    private fun verify(ext: String, codec: String) {
+        val jpeg = folder.newFile("cover.jpg")
+        ImageIO.write(BufferedImage(72, 48, BufferedImage.TYPE_INT_RGB), "jpg", jpeg)
+        val cover = EchoCoverProcessor.validateBaseline(jpeg.readBytes())
+        val source = File(folder.root, "old.$ext")
+        val final = File(folder.root, "final.$ext")
+        ffmpeg("-v", "error", "-f", "lavfi", "-i", "sine=frequency=997:duration=0.35",
+            "-i", jpeg.name, "-map", "0:a", "-map", "1:v", "-c:a", codec, "-c:v", "copy",
+            "-disposition:v", "attached_pic", "-metadata", "title=old", source.name)
+        LosslessAudioTagger.rewrite(source, final, ext, tags, cover)
+        fun hash(file: File, copy: Boolean): String {
+            val args = listOf("-v", "error", "-i", file.name, "-map", "0:a:0") +
+                (if (copy) listOf("-c:a", "copy") else emptyList()) + listOf("-f", "md5", "-")
+            return ffmpeg(*args.toTypedArray()).trim().also { assertTrue(it.matches(Regex("MD5=[0-9a-f]{32}"))) }
+        }
+        assertEquals("PCM", hash(source, false), hash(final, false))
+        assertEquals("Audio packets", hash(source, true), hash(final, true))
+        val info = ffmpeg("-i", final.name, "-map", "0:a:0", "-f", "null", "-").substringBefore("Stream mapping:")
+        assertEquals(info, 1, Regex("Video: mjpeg").findAll(info).count())
+        for (expected in listOf("Cover (front)", "Album cover", "海屿你", "马也_Crabbit", "专辑", "合辑歌手")) {
+            assertTrue(info, info.contains(expected))
+        }
+        for ((key, value) in mapOf("title" to tags.title, "artist" to tags.artist, "album" to tags.album,
+                "album_artist" to tags.albumArtist)) {
+            assertTrue(info, Regex("(?im)^\\s*" + key + "\\s*:\\s*" + Regex.escape(value) + "\\s*$").containsMatchIn(info))
+        }
+        if (ext == "mp3") assertArrayEquals(byteArrayOf(73,68,51,3,0), final.inputStream().use { it.readNBytes(5) })
+    }
+
+    @Test fun replacesExistingFlacPictureAndPreservesFrames() = verify("flac", "flac")
+    @Test fun replacesExistingId3AndPreservesFrames() = verify("mp3", "libmp3lame")
+
+    @Test fun unknownContainerIsCopiedByteForByte() {
+        val input = folder.newFile().apply { writeBytes(ByteArray(10000) { it.toByte() }) }
+        val output = folder.newFile()
+        LosslessAudioTagger.rewrite(input, output, "m4a", tags, null)
+        assertArrayEquals(input.readBytes(), output.readBytes())
+    }
+}

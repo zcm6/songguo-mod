@@ -74,6 +74,7 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
                 return@launch
             }
             when (result) {
+                UpdateCheckResult.CoexistenceBuild -> finishCheck(COEXISTENCE_UPDATE_NOTICE)
                 UpdateCheckResult.Throttled -> finishCheck("本次未发起 GitHub 检查，请重试", failed = true)
                 UpdateCheckResult.NotPublished -> finishCheck("GitHub 暂无更新清单，可使用备用下载",
                     failed = true, backupReason = UpdateFallbackPolicy.checkResult(result))

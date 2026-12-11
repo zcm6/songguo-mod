@@ -72,6 +72,8 @@ data class Song(
     val pluginId: String? = null,
     /** Short-lived transport credentials are resolved again after session restoration. */
     @Transient val remoteHeaders: Map<String, String> = emptyMap(),
+    /** Persistent URI for a local file outside the MediaStore ID namespace. */
+    val localContentUri: String? = null,
 ) {
     @Transient
     private var cachedAlbumArtUri: Uri? = null
@@ -81,6 +83,7 @@ data class Song(
 
     val contentUri: Uri
         get() = remoteStreamUrl?.let(Uri::parse)
+            ?: localContentUri?.let(Uri::parse)
             ?: ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
 
     val albumArtUri: Uri

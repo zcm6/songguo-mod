@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.songguomusic.app.data.model.LyricDocument
+import com.songguomusic.app.data.download.SongDownloadRepository
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.prefs.SettingsRepository
@@ -17,6 +18,7 @@ import com.songguomusic.app.data.prefs.browsingPluginId
 import com.songguomusic.app.data.plugins.PluginAppRepository
 import com.songguomusic.app.data.plugins.PluginAppSource
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
+import com.songguomusic.app.data.remote.NeteasePlaybackAccountRepository
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.neteaseAuthStore
@@ -110,7 +112,9 @@ class ImmersiveViewModel @Inject constructor(
     private val lyricsRepository: LyricsRepository,
     private val local: PlaylistRepository,
     private val music: MusicRepository,
+    private val downloadRepository: SongDownloadRepository,
     private val netease: NeteaseAccountRepository,
+    private val neteasePlayback: NeteasePlaybackAccountRepository,
     private val platforms: PlatformAccountRepository,
     private val plugins: PluginAppRepository,
     mineLayout: MineLayoutRepository,
@@ -138,6 +142,7 @@ class ImmersiveViewModel @Inject constructor(
     val position = player.positionMs
     val queue = player.queue
     val playbackError = player.playbackError
+    val neteaseSvipActive: StateFlow<Boolean?> = neteasePlayback.effectiveNeteaseSvipActive
     val features = player.spectrumProcessor.energyFeatures
     // Read-only adapters: the Emily presentation never creates or controls a player.
     internal val emilyPlayer get() = player.player
@@ -173,8 +178,38 @@ class ImmersiveViewModel @Inject constructor(
             rightsTag = "${session?.vipKnown}:${session?.vipType}:${session?.writeReady}")
     }
     // Optional analysis identity only. Store/session failures cannot alter the original player/catalog.
+    private val effectiveNeteaseAnalysisScope = combine(
+        neteaseAnalysisScope,
+        neteasePlayback.isDedicatedPlaybackActive,
+        neteasePlayback.session,
+        neteasePlayback.effectiveNeteaseSvipActive,
+    ) { primaryScope, dedicatedActive, dedicatedSession, effectiveSvip ->
+        if (!dedicatedActive || dedicatedSession == null) {
+            primaryScope
+        } else {
+            val profile = dedicatedSession.profile
+            val deadline = if (effectiveSvip == true) profile.svipExpireTime.takeIf { it > 0 } ?: 0L else Long.MAX_VALUE
+            val stamp = analysisScopeDigest(
+                "dedicated",
+                profile.userId.toString(),
+                profile.vipType.toString(),
+                profile.svipKnown.toString(),
+                effectiveSvip?.toString(),
+                profile.svipExpireTime.toString(),
+            )
+            analysisSourceScope(
+                source = "NETEASE",
+                credentialStamp = stamp,
+                accountId = profile.userId.takeIf { it > 0 }?.toString(),
+                loggedIn = dedicatedSession.cookie.isNotBlank(),
+                rightsKnown = profile.svipKnown && profile.vipType >= 0,
+                rightsTag = "dedicated:${profile.vipType}:${profile.svipKnown}:${effectiveSvip}:${profile.svipExpireTime}",
+                rightsDeadlineMs = deadline,
+            )
+        }
+    }.distinctUntilChanged()
     private val analysisAuthorityTracker = EmilyAnalysisAuthorityTracker()
-    internal val emilyAnalysisAuthority = combine(neteaseAnalysisScope,
+    internal val emilyAnalysisAuthority = combine(effectiveNeteaseAnalysisScope,
         platformAnalysisScope(MusicSource.KUGOU), platformAnalysisScope(MusicSource.QQ),
         platformAnalysisScope(MusicSource.QISHUI)) { n, k, q, s ->
         analysisAuthorityTracker.update(listOf(n, k, q, s))
@@ -496,7 +531,20 @@ class ImmersiveViewModel @Inject constructor(
                     item.localId != null -> {
                         val ids = local.observeSongIds(item.localId).first()
                         if (ids.isEmpty()) emptyList() else {
-                            val byId = music.loadSongs().associateBy { it.id }
+                            val downloaded = downloadRepository.completedPlayableSongs.value
+                            val mediaStoreSongs = try {
+                                music.loadSongs()
+                            } catch (e: SecurityException) {
+                                if (downloaded.isNotEmpty() && ids.any { id -> downloaded.any { it.id == id } }) {
+                                    emptyList()
+                                } else {
+                                    throw e
+                                }
+                            }
+                            val byId = com.songguomusic.app.ui.screens.playlist.mergeLocalPlaylistSongsById(
+                                mediaStoreSongs = mediaStoreSongs,
+                                completedDownloadedSongs = downloaded,
+                            )
                             ids.mapNotNull(byId::get)
                         }
                     }

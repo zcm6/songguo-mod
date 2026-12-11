@@ -15,10 +15,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -27,6 +29,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -92,6 +96,7 @@ import com.songguomusic.app.ui.components.PageHeaderMetrics
 import com.songguomusic.app.ui.components.MusicListRowMetrics
 import com.songguomusic.app.ui.components.musicListRowHeight
 import com.songguomusic.app.ui.components.ArtworkImage
+import com.songguomusic.app.ui.components.LiquidGlassConfirmDialog
 import com.songguomusic.app.ui.components.LiquidGlassDialogFrame
 import com.songguomusic.app.ui.components.LiquidGlassDropdownMenu
 import com.songguomusic.app.ui.components.LocalCoverBackdrop
@@ -100,8 +105,12 @@ import com.songguomusic.app.ui.components.LocalGlassDarkInk
 import com.songguomusic.app.ui.components.NeteaseAddToPlaylistDialog
 import com.songguomusic.app.ui.components.PlatformAddToPlaylistDialog
 import com.songguomusic.app.ui.components.CatalogCollectionSourceMark
+import com.songguomusic.app.ui.components.SoftLiquidActiveTint
 import com.songguomusic.app.ui.components.SoftLiquidGlyph
 import com.songguomusic.app.ui.components.SoftLiquidIcon
+import com.songguomusic.app.ui.components.glassCommittedAction
+import com.songguomusic.app.ui.motion.SourceSurfaceKind
+import com.songguomusic.app.update.UpdateActionButton
 import com.songguomusic.app.ui.components.chrome.ProvideSongChromePlaybackMaterial
 import com.songguomusic.app.ui.components.chrome.SongChromeNavigationLens
 import com.songguomusic.app.ui.components.songMetadataMarquee
@@ -110,11 +119,14 @@ import com.songguomusic.app.ui.motion.referenceCardSmoothPhase
 import com.songguomusic.app.ui.motion.rememberSurfaceVisual
 import com.songguomusic.app.ui.motion.surfaceControlSource
 import com.songguomusic.app.ui.screens.home.ListeningCardPalette
+import com.songguomusic.app.ui.screens.playlist.PlaylistBatchSelection
 import com.songguomusic.app.ui.screens.playlist.PlaylistGlassLazyColumn
 import com.songguomusic.app.ui.screens.playlist.LocalGlassListActive
 import com.songguomusic.app.ui.screens.playlist.glassListViewport
 import com.songguomusic.app.ui.screens.playlist.PlaylistGlassListCard
+import com.songguomusic.app.ui.screens.playlist.PlaylistSelectableSongRow
 import com.songguomusic.app.ui.screens.playlist.PlaylistSongDivider
+import com.songguomusic.app.ui.screens.playlist.playlistVisibleSongs
 import kotlinx.coroutines.launch
 
 @Composable
@@ -292,14 +304,18 @@ internal fun CatalogSongSection(
     isPageActive: Boolean = true,
     showToolbar: Boolean = true,
     showPagingHint: Boolean = true,
+    selection: PlaylistBatchSelection? = null,
+    selectionEnabled: Boolean = true,
+    visibleSongsOverride: List<Pair<Int, Song>>? = null,
 ) {
     val busy by viewModel.busyKeys.collectAsStateWithLifecycle()
+    val batchBusy by viewModel.batchBusy.collectAsStateWithLifecycle()
     val neteaseLiked by viewModel.neteaseLikedIds.collectAsStateWithLifecycle()
     val platformLiked by viewModel.platformLikedKeys.collectAsStateWithLifecycle()
     val scroll = rememberLazyListState()
     val query = searchQuery.takeIf { searchActive }.orEmpty()
     val searching = query.isNotBlank()
-    val visible = remember(state.items, query) { filterCatalogSongs(state.items, query) }
+    val visible = visibleSongsOverride ?: remember(state.items, query) { playlistVisibleSongs(state.items, query) }
     val arrival = Modifier.contentArrival(viewModel, hasContent = state.items.isNotEmpty(), loading = state.loading && !state.refreshing)
     val autoLoad by remember(scroll, state.loading, state.error, state.nextOffset, searching, isPageActive) {
         derivedStateOf {
@@ -321,20 +337,31 @@ internal fun CatalogSongSection(
                 state.items.isEmpty() -> CatalogStatus(state.error ?: emptyMessage,
                     onRetry = onLoadMore.takeIf { state.error != null })
                 else -> PlaylistGlassLazyColumn(Modifier.fillMaxSize().then(arrival), state = scroll, contentPadding = PaddingValues(bottom = 132.dp)) {
-                    itemsIndexed(visible, key = { _, song -> song.stableKey }, contentType = { _, _ -> "catalog_song" }) { index, song ->
-                        AccountPlaylistSongRow(
-                            song = song,
-                            isFavorite = if (song.source == MusicSource.NETEASE) song.id in neteaseLiked else song.stableKey in platformLiked,
-                            busy = song.stableKey in busy,
-                            canStartPlayback = { !viewModel.playbackBusy.value },
-                            canRemoveFromCurrent = false,
-                            onPlay = { viewModel.play(song, onOpenPlayer) },
-                            onPlayNext = { viewModel.playNext(song) },
-                            onToggleFavorite = { viewModel.toggleFavorite(song) },
-                            onAddToPlaylist = { onAddToPlaylist(song) },
-                            onRemoveFromCurrent = {},
-                        )
-                        if (index < visible.lastIndex) PlaylistSongDivider(palette, 80.dp)
+                    itemsIndexed(visible, key = { _, (_, song) -> song.stableKey }, contentType = { _, _ -> "catalog_song" }) { visibleIndex, (originalIndex, song) ->
+                        val row: @Composable () -> Unit = {
+                            AccountPlaylistSongRow(
+                                song = song,
+                                isFavorite = if (song.source == MusicSource.NETEASE) song.id in neteaseLiked else song.stableKey in platformLiked,
+                                busy = song.stableKey in busy || batchBusy,
+                                selectionMode = selection?.active == true,
+                                onLongPress = if (selection != null && selectionEnabled) {
+                                    { selection.startWith(originalIndex, song) }
+                                } else null,
+                                canStartPlayback = { !viewModel.playbackBusy.value && !viewModel.batchBusy.value },
+                                canRemoveFromCurrent = false,
+                                onPlay = { viewModel.play(song, onOpenPlayer) },
+                                onPlayNext = { viewModel.playNext(song) },
+                                onToggleFavorite = { viewModel.toggleFavorite(song) },
+                                onAddToPlaylist = { onAddToPlaylist(song) },
+                                onRemoveFromCurrent = {},
+                            )
+                        }
+                        if (selection != null) {
+                            PlaylistSelectableSongRow(selection, originalIndex, song, enabled = selectionEnabled, content = row)
+                        } else {
+                            row()
+                        }
+                        if (visibleIndex < visible.lastIndex) PlaylistSongDivider(palette, 80.dp)
                     }
                     item("catalog-song-footer") {
                         CatalogSectionFooter(state.loading, state.error, state.nextOffset != null, onLoadMore)
@@ -653,6 +680,7 @@ internal fun CatalogPlaylistDialog(song: Song, glassColor: Color, viewModel: Cat
     val platformPlaylists by viewModel.platformPlaylists.collectAsStateWithLifecycle()
     val loading by viewModel.playlistsLoading.collectAsStateWithLifecycle()
     val error by viewModel.playlistsError.collectAsStateWithLifecycle()
+    val playlistsOwner by viewModel.writablePlaylistsOwner.collectAsStateWithLifecycle()
     if (error != null) {
         LiquidGlassDialogFrame("收藏到歌单", song, glassColor, onDismiss, ambientGlass = true, playbackBarMaterial = true) {
             Text(error.orEmpty(), Modifier.padding(22.dp), color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium)
@@ -666,7 +694,12 @@ internal fun CatalogPlaylistDialog(song: Song, glassColor: Color, viewModel: Cat
             playlists = neteasePlaylists,
             loading = loading,
             onRefresh = { viewModel.loadWritablePlaylists(song.source, forceRefresh = true) },
-            onAddTo = { id -> neteasePlaylists.firstOrNull { it.id == id }?.let { target -> onDismiss(); viewModel.addToPlaylist(target, song) } },
+            onAddTo = { id ->
+                neteasePlaylists.firstOrNull { it.id == id }?.let { target ->
+                    onDismiss()
+                    viewModel.addToPlaylist(target, song, expectedOwner = playlistsOwner)
+                }
+            },
             onDismiss = onDismiss,
             song = song,
             glassColor = glassColor,
@@ -676,11 +709,152 @@ internal fun CatalogPlaylistDialog(song: Song, glassColor: Color, viewModel: Cat
             source = song.source,
             playlists = platformPlaylists,
             loading = loading,
-            onAddTo = { target -> onDismiss(); viewModel.addToPlaylist(target, song) },
+            onAddTo = { target ->
+                onDismiss()
+                viewModel.addToPlaylist(target, song, expectedOwner = playlistsOwner)
+            },
             onRefresh = { viewModel.loadWritablePlaylists(song.source, forceRefresh = true) },
             onDismiss = onDismiss,
             song = song,
             glassColor = glassColor,
         )
+    }
+}
+
+@Composable
+internal fun CatalogBatchPlaylistDialog(
+    songs: List<Song>,
+    expectedOwner: String?,
+    glassColor: Color,
+    viewModel: CatalogViewModel,
+    onCompleted: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val first = songs.firstOrNull() ?: return
+    val source = first.source
+    val neteasePlaylists by viewModel.neteasePlaylists.collectAsStateWithLifecycle()
+    val platformPlaylists by viewModel.platformPlaylists.collectAsStateWithLifecycle()
+    val loading by viewModel.playlistsLoading.collectAsStateWithLifecycle()
+    val error by viewModel.playlistsError.collectAsStateWithLifecycle()
+    val loadedPlaylistsOwner by viewModel.writablePlaylistsOwner.collectAsStateWithLifecycle()
+    val boundOwner = expectedOwner?.takeIf(String::isNotBlank) ?: loadedPlaylistsOwner
+    if (error != null) {
+        LiquidGlassDialogFrame("收藏到歌单", null, glassColor, onDismiss, ambientGlass = true, playbackBarMaterial = true) {
+            Text(error.orEmpty(), Modifier.padding(22.dp), color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium)
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = glassDismissAction(onDismiss)) { Text("关闭") }
+                TextButton(onClick = { viewModel.loadWritablePlaylists(source, forceRefresh = true) }) { Text("重试") }
+            }
+        }
+    } else if (source == MusicSource.NETEASE) {
+        NeteaseAddToPlaylistDialog(
+            playlists = neteasePlaylists,
+            loading = loading,
+            onRefresh = { viewModel.loadWritablePlaylists(source, forceRefresh = true) },
+            onAddTo = { id ->
+                neteasePlaylists.firstOrNull { it.id == id }?.let { target ->
+                    onDismiss()
+                    viewModel.addBatchToPlaylist(target, songs, onCompleted, expectedOwner = boundOwner)
+                }
+            },
+            onDismiss = onDismiss,
+            song = null,
+            glassColor = glassColor,
+        )
+    } else {
+        PlatformAddToPlaylistDialog(
+            source = source,
+            playlists = platformPlaylists,
+            loading = loading,
+            onAddTo = { target ->
+                onDismiss()
+                viewModel.addBatchToPlaylist(target, songs, onCompleted, expectedOwner = boundOwner)
+            },
+            onRefresh = { viewModel.loadWritablePlaylists(source, forceRefresh = true) },
+            onDismiss = onDismiss,
+            song = null,
+            glassColor = glassColor,
+        )
+    }
+}
+
+@Composable
+internal fun CatalogIncompleteDownloadDialog(
+    incomplete: CatalogLoadAllResult.Incomplete,
+    glassColor: Color,
+    onRetry: () -> Unit,
+    onDownloadLoaded: (List<Song>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val loadedCount = incomplete.loadedSongs.size
+    if (loadedCount == 0) {
+        LiquidGlassConfirmDialog(
+            title = "歌曲列表尚未全部加载",
+            message = "${incomplete.reason}\n\n当前尚未加载到可下载歌曲，请检查网络后重试。",
+            confirmLabel = "重试加载",
+            dismissLabel = "取消",
+            glassColor = glassColor,
+            compact = false,
+            confirmButtonModifier = Modifier.testTag("catalog_incomplete_download_retry"),
+            dismissButtonModifier = Modifier.testTag("catalog_incomplete_download_cancel"),
+            onConfirm = onRetry,
+            onDismiss = onDismiss,
+        )
+        return
+    }
+    LiquidGlassDialogFrame(
+        title = "歌曲列表尚未全部加载",
+        song = null,
+        glassColor = glassColor,
+        onDismiss = onDismiss,
+        showHeader = true,
+        headerTitleMaxLines = 2,
+        motionKind = SourceSurfaceKind.PANEL,
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Text(
+                text = "${incomplete.reason}\n\n当前已加载 $loadedCount 首歌曲。你可以重试继续加载剩余曲目，或仅下载已加载部分。",
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 20.dp),
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 14.dp, bottom = 14.dp)
+                .height(IntrinsicSize.Min),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            UpdateActionButton(
+                label = "重试加载",
+                onClick = glassCommittedAction(onRetry),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .testTag("catalog_incomplete_download_retry"),
+                containerColor = Color.Transparent,
+                borderColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.20f),
+                contentColor = MaterialTheme.colorScheme.onSurface,
+            )
+            UpdateActionButton(
+                label = "下载已加载 ($loadedCount 首)",
+                onClick = glassCommittedAction { onDownloadLoaded(incomplete.loadedSongs) },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .testTag("catalog_incomplete_download_confirm"),
+                containerColor = SoftLiquidActiveTint.copy(alpha = 0.20f),
+                borderColor = SoftLiquidActiveTint.copy(alpha = 0.52f),
+                contentColor = MaterialTheme.colorScheme.onSurface,
+            )
+        }
     }
 }

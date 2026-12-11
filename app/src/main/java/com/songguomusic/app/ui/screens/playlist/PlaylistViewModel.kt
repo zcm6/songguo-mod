@@ -4,6 +4,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.songguomusic.app.data.db.PlaylistEntity
+import com.songguomusic.app.data.download.SongDownloadRepository
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.repository.FAVORITES_PLAYLIST_ID
 import com.songguomusic.app.data.repository.MusicRepository
@@ -25,12 +26,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import javax.inject.Inject
 
+internal fun mergeLocalPlaylistSongsById(
+    mediaStoreSongs: List<Song>,
+    completedDownloadedSongs: List<Song>,
+): Map<Long, Song> = buildMap(mediaStoreSongs.size + completedDownloadedSongs.size) {
+    // Completed downloaded tracks (including deterministic negative SAF IDs) come first;
+    // confirmed positive MediaStore IDs always take priority and never collide with SAF IDs.
+    completedDownloadedSongs.forEach { song -> put(song.id, song) }
+    mediaStoreSongs.forEach { song -> put(song.id, song) }
+}
+
 @HiltViewModel
 class PlaylistViewModel @Inject constructor(
     private val libraryHistory: com.songguomusic.app.data.prefs.LibraryHistoryRepository,
     savedStateHandle: SavedStateHandle,
     private val musicRepository: MusicRepository,
     private val playlistRepository: PlaylistRepository,
+    private val downloadRepository: SongDownloadRepository,
     private val playerController: PlayerController,
 ) : ViewModel() {
 
@@ -52,8 +64,12 @@ class PlaylistViewModel @Inject constructor(
     val playlists: StateFlow<List<PlaylistEntity>> = playlistRepository.playlists
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    private val songsById = allSongs.map { songs -> songs.associateBy(Song::id) }
-        .flowOn(Dispatchers.Default)
+    private val songsById = combine(
+        allSongs,
+        downloadRepository.completedPlayableSongs,
+    ) { mediaStoreSongs, downloadedSongs ->
+        mergeLocalPlaylistSongsById(mediaStoreSongs, downloadedSongs)
+    }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     /** 歌单内歌曲（保持歌单添加顺序）；ID变化不重新索引整个MediaStore。 */
@@ -68,6 +84,7 @@ class PlaylistViewModel @Inject constructor(
 
     internal fun refresh() {
         if (batchBusy.value || deletingPlaylist.value) return
+        viewModelScope.launch { downloadRepository.refreshCompletedFileAvailability() }
         loadSongs(forceRefresh = true)
     }
 
