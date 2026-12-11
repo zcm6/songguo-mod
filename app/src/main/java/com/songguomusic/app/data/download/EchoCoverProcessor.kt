@@ -63,6 +63,7 @@ internal class EchoCoverProcessor internal constructor(
                     )
                     val buffer = ByteArray(COVER_READ_CHUNK_BYTES)
                     var total = 0
+                    var exceededLimit = false
                     body.byteStream().use { stream ->
                         while (true) {
                             continuation.context.ensureActive()
@@ -70,10 +71,14 @@ internal class EchoCoverProcessor internal constructor(
                             continuation.context.ensureActive()
                             if (count < 0) break
                             total += count
-                            if (total > maxBytes) return@use null
+                            if (total > maxBytes) {
+                                exceededLimit = true
+                                break
+                            }
                             out.write(buffer, 0, count)
                         }
                     }
+                    if (exceededLimit) return@use null
                     out.toByteArray()
                 }
             }

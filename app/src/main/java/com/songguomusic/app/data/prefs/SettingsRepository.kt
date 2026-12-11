@@ -21,6 +21,7 @@ import com.songguomusic.app.ui.glass.GlassConfigJson
 import com.songguomusic.app.ui.glass.GlassTuningDocument
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
@@ -58,10 +59,15 @@ data class BackgroundImageSelection(
 @Singleton
 class SettingsRepository internal constructor(
     private val store: DataStore<Preferences>,
-    private val defaultPrivatePlaybackEnabled: () -> Boolean = { false },
+    private val defaultPrivatePlaybackEnabledFlow: Flow<Boolean> = flowOf(false),
 ) {
+    internal constructor(
+        store: DataStore<Preferences>,
+        defaultPrivatePlaybackEnabled: () -> Boolean,
+    ) : this(store, flowOf(Unit).map { defaultPrivatePlaybackEnabled() })
+
     @Inject constructor(@ApplicationContext context: Context, accounts: PrivatePlaybackAccounts) :
-        this(context.dataStore, { accounts.configuredSources.isNotEmpty() })
+        this(context.dataStore, accounts.configuredSourcesFlow.map { it.isNotEmpty() }.distinctUntilChanged())
 
     constructor(context: Context) : this(context, PrivatePlaybackAccounts(context))
 
@@ -177,9 +183,12 @@ class SettingsRepository internal constructor(
     }
 
     /** An untouched install uses its configured feature; explicit user choices stay intact. */
-    val privatePlaybackAccountEnabled: Flow<Boolean> = store.data.map {
-        it[Keys.PRIVATE_PLAYBACK_ACCOUNT] ?: defaultPrivatePlaybackEnabled()
-    }
+    val privatePlaybackAccountEnabled: Flow<Boolean> = combine(
+        store.data,
+        defaultPrivatePlaybackEnabledFlow,
+    ) { preferences, defaultEnabled ->
+        preferences[Keys.PRIVATE_PLAYBACK_ACCOUNT] ?: defaultEnabled
+    }.distinctUntilChanged()
 
     /** Speed reads never rewrite missing, unknown or incorrectly typed values. */
     val animationSpeed: Flow<AnimationSpeed> = store.data.map { preferences ->

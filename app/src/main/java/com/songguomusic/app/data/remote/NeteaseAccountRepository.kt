@@ -58,6 +58,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1999,7 +2001,7 @@ private class NeteaseCryptoClient(
             json.decodeFromString(eapiPost("/api/song/enhance/player/url/v1", payload, cookie, androidClient = true).first)
         }
 
-    private fun eapiPost(
+    private suspend fun eapiPost(
         path: String,
         payload: JsonObject,
         sessionCookie: String? = null,
@@ -2055,10 +2057,21 @@ private class NeteaseCryptoClient(
             .header("Cookie", cookie)
             .post(FormBody.Builder().add("params", params).build())
             .build()
-        client.newCall(request).execute().use { response ->
-            val body = response.body?.string().orEmpty()
-            if (!response.isSuccessful || body.isBlank()) error("网易云账号接口异常（${response.code}）")
-            return body to response.headers.values("Set-Cookie")
+        return suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            val outcome = runCatching {
+                continuation.context.ensureActive()
+                call.execute().use { response ->
+                    continuation.context.ensureActive()
+                    val body = response.body.string()
+                    if (!response.isSuccessful || body.isBlank()) error("网易云账号接口异常（${response.code}）")
+                    body to response.headers.values("Set-Cookie")
+                }
+            }
+            if (continuation.isActive) {
+                continuation.resumeWith(outcome)
+            }
         }
     }
 

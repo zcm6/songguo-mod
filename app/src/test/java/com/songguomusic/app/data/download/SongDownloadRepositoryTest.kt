@@ -337,6 +337,118 @@ class SongDownloadRepositoryTest {
         assertTrue(journal.read().isEmpty())
     }
 
+    @Test fun overwriteRecoveryRestoresPendingMediaStoreRowAndPreservesBackupOnExternalCollision() {
+        val dir = temp.newFolder()
+        val journal = OverwriteRecoveryJournal({ File(dir, "overwrite-pending.json") }, Json)
+        val entry = OverwriteJournalEntry(
+            id = "op-ms-1",
+            targetName = "歌名 - 歌手.flac",
+            originalName = "歌名 - 歌手.flac",
+            backupName = "song-backup-ms.flac",
+            stageName = "song-stage-ms.flac",
+            stageUri = "content://media/external/audio/media/901",
+            backupUri = "content://media/external/audio/media/900",
+            publishedUri = "content://media/external/audio/media/901",
+            isTree = false,
+            location = OverwriteJournalLocation(isTree = false, relativePath = "Music/松果SONG"),
+        )
+        journal.upsert(entry)
+
+        // Case 1: crashed after rename to targetName, BEFORE IS_PENDING=0 -> discard pending stage & restore original.
+        val pendingFiles = linkedMapOf(
+            "content://media/external/audio/media/900" to "song-backup-ms.flac",
+            "content://media/external/audio/media/901" to "歌名 - 歌手.flac",
+        )
+        recoverPendingOverwriteEntries(journal, object : OverwriteRecoveryOps {
+            override fun entries(location: DownloadLocation): Map<String, String> =
+                pendingFiles.entries.associate { it.value to it.key }
+            override fun displayName(uri: String): String? = pendingFiles[uri]
+            override fun isPublishedTarget(uri: String, isTree: Boolean): Boolean = false
+            override fun rename(uri: String, newName: String, isTree: Boolean): String {
+                pendingFiles[uri] = newName
+                return uri
+            }
+            override fun delete(uri: String) { pendingFiles.remove(uri) }
+        })
+        assertEquals("歌名 - 歌手.flac", pendingFiles["content://media/external/audio/media/900"])
+        assertFalse(pendingFiles.containsKey("content://media/external/audio/media/901"))
+        assertTrue(journal.read().isEmpty())
+
+        // Case 2: external app created an unrelated file at targetName -> MUST keep backup & journal untouched!
+        journal.upsert(entry)
+        val externalFiles = linkedMapOf(
+            "content://media/external/audio/media/900" to "song-backup-ms.flac",
+            "content://media/external/audio/media/999" to "歌名 - 歌手.flac",
+        )
+        recoverPendingOverwriteEntries(journal, object : OverwriteRecoveryOps {
+            override fun entries(location: DownloadLocation): Map<String, String> =
+                externalFiles.entries.associate { it.value to it.key }
+            override fun displayName(uri: String): String? = externalFiles[uri]
+            override fun isPublishedTarget(uri: String, isTree: Boolean): Boolean = true
+            override fun rename(uri: String, newName: String, isTree: Boolean): String {
+                externalFiles[uri] = newName
+                return uri
+            }
+            override fun delete(uri: String) { externalFiles.remove(uri) }
+        })
+        assertEquals("song-backup-ms.flac", externalFiles["content://media/external/audio/media/900"])
+        assertEquals(1, journal.read().size)
+    }
+
+    @Test fun unreadableOverwriteJournalBlocksDestructiveUpsertAndPreservesFile() {
+        val dir = temp.newFolder()
+        val journalFile = File(dir, "overwrite-corrupt.json").apply { writeText("{corrupt json") }
+        val journal = OverwriteRecoveryJournal({ journalFile }, Json)
+        assertTrue(journal.readResult() is OverwriteJournalReadResult.Failed)
+        val newEntry = OverwriteJournalEntry(
+            id = "op-2",
+            targetName = "a.flac",
+            originalName = "a.flac",
+            backupName = "song-backup-2.flac",
+            stageName = "song-stage-2.flac",
+            stageUri = "content://tree/stage-2",
+            backupUri = "content://tree/backup-2",
+            isTree = true,
+            location = OverwriteJournalLocation(isTree = true, treeUri = treeA, label = "Folder A"),
+        )
+        try {
+            journal.upsert(newEntry)
+            fail("Expected IOException when journal is unreadable")
+        } catch (_: IOException) {
+            assertEquals("{corrupt json", journalFile.readText())
+        }
+    }
+
+    @Test fun oversizedUnknownLengthCoverNeverInvokesDecoder() = runBlocking {
+        val decoderCalls = AtomicInteger()
+        val chunk = ByteArray(64 * 1024) { 1 }
+        val oversizedClient = audioClient {
+            val totalChunks = (12 * 1024 * 1024 / chunk.size) + 2
+            val src = object : Source {
+                var emitted = 0
+                override fun read(sink: Buffer, byteCount: Long): Long {
+                    if (emitted >= totalChunks) return -1L
+                    sink.write(chunk)
+                    emitted++
+                    return chunk.size.toLong()
+                }
+                override fun timeout() = Timeout.NONE
+                override fun close() = Unit
+            }.buffer()
+            object : ResponseBody() {
+                override fun contentLength() = -1L
+                override fun contentType() = null
+                override fun source() = src
+            }
+        }
+        val processor = EchoCoverProcessor(artworkCalls = oversizedClient) {
+            decoderCalls.incrementAndGet()
+            null
+        }
+        assertNull(processor.fetch("https://example.invalid/huge-cover.jpg"))
+        assertEquals(0, decoderCalls.get())
+    }
+
     @Test fun pauseDuringSlowCoverFetchAbortsCallAndUnblocksQueueControls() = runBlocking {
         val coverReading = CompletableDeferred<Unit>()
         val coverClient = audioClient { call ->

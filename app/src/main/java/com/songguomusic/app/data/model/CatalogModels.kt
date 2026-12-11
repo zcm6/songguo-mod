@@ -37,6 +37,7 @@ data class CatalogPage<T>(
     val items: List<T>,
     val nextOffset: Int? = null,
     val total: Int? = null,
+    val stalledReason: String? = null,
 ) {
     val hasMore: Boolean get() = nextOffset != null
 }

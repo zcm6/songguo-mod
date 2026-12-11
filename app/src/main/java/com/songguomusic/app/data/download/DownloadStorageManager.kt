@@ -88,9 +88,16 @@ internal data class OverwriteJournalEntry(
     val stageName: String,
     val stageUri: String,
     val backupUri: String? = null,
+    val publishedUri: String? = null,
     val isTree: Boolean,
     val location: OverwriteJournalLocation,
 )
+
+internal sealed interface OverwriteJournalReadResult {
+    data object Missing : OverwriteJournalReadResult
+    data class Loaded(val entries: List<OverwriteJournalEntry>) : OverwriteJournalReadResult
+    data class Failed(val cause: Throwable) : OverwriteJournalReadResult
+}
 
 internal class OverwriteRecoveryJournal(
     private val file: () -> File,
@@ -99,19 +106,42 @@ internal class OverwriteRecoveryJournal(
     private val lock = Any()
     private val serializer = ListSerializer(OverwriteJournalEntry.serializer())
 
-    fun read(): List<OverwriteJournalEntry> = synchronized(lock) {
+    fun readResult(): OverwriteJournalReadResult = synchronized(lock) {
         val target = file()
-        if (!target.isFile) return@synchronized emptyList()
-        runCatching { json.decodeFromString(serializer, target.readText()) }.getOrDefault(emptyList())
+        if (!target.exists()) return@synchronized OverwriteJournalReadResult.Missing
+        try {
+            if (!target.isFile) {
+                OverwriteJournalReadResult.Failed(IOException("Overwrite journal is not a file"))
+            } else {
+                OverwriteJournalReadResult.Loaded(json.decodeFromString(serializer, target.readText()))
+            }
+        } catch (cause: Throwable) {
+            OverwriteJournalReadResult.Failed(cause)
+        }
+    }
+
+    fun read(): List<OverwriteJournalEntry> = when (val result = readResult()) {
+        OverwriteJournalReadResult.Missing -> emptyList()
+        is OverwriteJournalReadResult.Loaded -> result.entries
+        is OverwriteJournalReadResult.Failed -> emptyList()
     }
 
     fun upsert(entry: OverwriteJournalEntry) = synchronized(lock) {
-        val updated = read().filterNot { it.id == entry.id } + entry
+        val existing = when (val result = readResult()) {
+            OverwriteJournalReadResult.Missing -> emptyList()
+            is OverwriteJournalReadResult.Loaded -> result.entries
+            is OverwriteJournalReadResult.Failed ->
+                throw IOException("覆盖恢复日志无法读取，已中止覆盖写入以保护原文件", result.cause)
+        }
+        val updated = existing.filterNot { it.id == entry.id } + entry
         writeLocked(updated)
     }
 
     fun remove(id: String) = synchronized(lock) {
-        val current = read()
+        val current = when (val result = readResult()) {
+            is OverwriteJournalReadResult.Loaded -> result.entries
+            else -> return@synchronized
+        }
         val remaining = current.filterNot { it.id == id }
         if (remaining.size != current.size) writeLocked(remaining)
     }
@@ -144,6 +174,7 @@ internal class OverwriteRecoveryJournal(
 internal interface OverwriteRecoveryOps {
     fun entries(location: DownloadLocation): Map<String, String>
     fun displayName(uri: String): String?
+    fun isPublishedTarget(uri: String, isTree: Boolean): Boolean = true
     fun rename(uri: String, newName: String, isTree: Boolean): String
     fun delete(uri: String)
 }
@@ -152,7 +183,12 @@ internal fun recoverPendingOverwriteEntries(
     journal: OverwriteRecoveryJournal,
     ops: OverwriteRecoveryOps,
 ) {
-    val pending = journal.read()
+    val pending = when (val result = journal.readResult()) {
+        is OverwriteJournalReadResult.Loaded -> result.entries
+        OverwriteJournalReadResult.Missing,
+        is OverwriteJournalReadResult.Failed,
+        -> return
+    }
     if (pending.isEmpty()) return
     for (entry in pending) {
         try {
@@ -169,18 +205,33 @@ internal fun recoverPendingOverwriteEntries(
                 candidate != targetEntry?.value &&
                     runCatching { ops.displayName(candidate) }.getOrNull()?.equals(entry.backupName, ignoreCase = true) == true
             }
+            val knownOwnTargets = setOfNotNull(entry.stageUri, entry.publishedUri)
 
             if (targetEntry != null) {
-                if (resolvedBackupUri != null && resolvedBackupUri != targetEntry.value) {
-                    ops.delete(resolvedBackupUri)
-                }
-                if (entry.stageUri != targetEntry.value) {
-                    val stageName = runCatching { ops.displayName(entry.stageUri) }.getOrNull()
-                    if (stageName != null && stageName.equals(entry.stageName, ignoreCase = true)) {
-                        runCatching { ops.delete(entry.stageUri) }
+                val isOwnTarget = targetEntry.value in knownOwnTargets
+                val confirmedPublished = isOwnTarget && ops.isPublishedTarget(targetEntry.value, entry.isTree)
+                if (confirmedPublished) {
+                    if (resolvedBackupUri != null && resolvedBackupUri != targetEntry.value) {
+                        ops.delete(resolvedBackupUri)
                     }
+                    if (entry.stageUri != targetEntry.value) {
+                        val stageName = runCatching { ops.displayName(entry.stageUri) }.getOrNull()
+                        if (stageName != null && stageName.equals(entry.stageName, ignoreCase = true)) {
+                            runCatching { ops.delete(entry.stageUri) }
+                        }
+                    }
+                    journal.remove(entry.id)
+                } else if (isOwnTarget && resolvedBackupUri != null) {
+                    // Crashed between MediaStore rename and IS_PENDING=0: discard pending stage and restore original backup.
+                    ops.delete(targetEntry.value)
+                    ops.rename(resolvedBackupUri, entry.originalName, entry.isTree)
+                    journal.remove(entry.id)
+                } else if (resolvedBackupUri == null) {
+                    // Target already exists and no backup remains to restore.
+                    journal.remove(entry.id)
                 }
-                journal.remove(entry.id)
+                // Otherwise an external/unverified target occupies the name while our backup still exists:
+                // keep BOTH backup and journal entry untouched so original data is never destroyed.
             } else if (resolvedBackupUri != null) {
                 if (entry.stageUri != resolvedBackupUri) {
                     runCatching { ops.delete(entry.stageUri) }
@@ -227,6 +278,19 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
 
                 override fun displayName(uri: String): String? =
                     this@DownloadStorageManager.name(Uri.parse(uri))
+
+                override fun isPublishedTarget(uri: String, isTree: Boolean): Boolean {
+                    if (isTree || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
+                    return resolver.query(
+                        Uri.parse(uri),
+                        arrayOf(MediaStore.MediaColumns.IS_PENDING),
+                        null,
+                        null,
+                        null,
+                    )?.use { cursor ->
+                        cursor.moveToFirst() && cursor.getInt(0) == 0
+                    } ?: false
+                }
 
                 override fun rename(uri: String, newName: String, isTree: Boolean): String =
                     this@DownloadStorageManager.rename(Uri.parse(uri), newName, isTree).toString()
@@ -441,6 +505,10 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
                         rename(uri, fileName, tree).also { renamed ->
                             stage = renamed
                             check(name(renamed) == fileName) { "目标目录已存在同名文件" }
+                            journalEntry?.copy(publishedUri = renamed.toString())?.let { updated ->
+                                journalEntry = updated
+                                runCatching { overwriteJournal.upsert(updated) }
+                            }
                             if (!tree) check(resolver.update(renamed, ContentValues().apply { put("is_pending", 0) }, null, null) == 1)
                         }
                     } catch (failure: Exception) {

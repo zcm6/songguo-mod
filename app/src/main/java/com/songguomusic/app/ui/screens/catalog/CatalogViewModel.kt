@@ -113,7 +113,7 @@ internal fun <T> mergeCatalogSectionPage(
     val resolvedTotal = page.total?.takeIf { it >= 0 } ?: previous.total
     val pageNext = page.nextOffset
     val serverClaimsMore = pageNext != null && (resolvedTotal == null || pageNext < resolvedTotal)
-    val stalledReason = when {
+    val stalledReason = page.stalledReason ?: when {
         serverClaimsMore && pageNext <= requestedOffset -> "分页游标停滞，未能确认已加载全部歌曲"
         serverClaimsMore && additions.isEmpty() -> "分页未返回新增歌曲，未能确认已加载全部歌曲"
         else -> null
