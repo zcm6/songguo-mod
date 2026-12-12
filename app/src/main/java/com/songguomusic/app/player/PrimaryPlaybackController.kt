@@ -5,7 +5,12 @@ import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 
 /** Travels with the MediaItem, including when a pre-armed deck becomes primary. */
-internal data class PrimaryMedia(val stableKey: String, val owner: PlaybackAuthority)
+internal data class PrimaryMedia(val stableKey: String, val owner: PlaybackAuthority, val queueItemUid: Long)
+
+/** An interruption borrows the session's live permit, never a snapshot of its result. */
+internal class PlaybackStart(val interruptionCheck: (() -> Boolean)? = null) {
+    fun isAuthorized(): Boolean = interruptionCheck?.invoke() != false
+}
 
 /** Main-thread owner of the primary timeline and the focus retained during URL resolution. */
 internal class PrimaryPlaybackController(
@@ -19,15 +24,46 @@ internal class PrimaryPlaybackController(
     var request = 0L
         private set
     private var failedRequest: Long? = null
+    var pendingStart: PlaybackStart? = null
+        private set
 
-    fun advance(): Long {
+    fun advance(start: PlaybackStart? = null): Long {
         failedRequest = null
+        pendingStart = start
         return ++request
     }
 
-    fun identity(song: Song) = PrimaryMedia(song.stableKey, authorities.owner(song))
+    /** Refresh runs within the current queue request and has its own URL generation. */
+    fun beginRefresh(start: PlaybackStart?) {
+        pendingStart = start
+    }
 
-    fun matches(selected: Song?): Boolean = selected != null && installed() == identity(selected)
+    fun finishStart(generation: Long) {
+        if (generation == request) pendingStart = null
+    }
+
+    fun replacementStart(livePlayback: Boolean): PlaybackStart? {
+        val pending = pendingStart
+        if (pending != null) return pending.takeIf { it.isAuthorized() }
+        return if (livePlayback) PlaybackStart() else null
+    }
+
+    fun startPending(generation: Long, start: (PlaybackStart) -> Boolean): Boolean {
+        val pending = pendingStart ?: return false
+        return generation == request && pending.isAuthorized() && start(pending)
+    }
+
+    fun clearQueue(): Long {
+        val generation = advance()
+        detach()
+        focus.abandonFocus()
+        return generation
+    }
+
+    fun identity(song: Song, queueItemUid: Long) = PrimaryMedia(song.stableKey, authorities.owner(song), queueItemUid)
+
+    fun matches(selected: Song?, queueItemUid: Long?): Boolean =
+        selected != null && queueItemUid != null && installed() == identity(selected, queueItemUid)
 
     fun detach() {
         val active = player() ?: return
@@ -49,8 +85,8 @@ internal class PrimaryPlaybackController(
         return retrying
     }
 
-    fun resume(selected: Song?, rebuild: () -> Unit, resumeInstalled: () -> Unit) {
-        if (matches(selected)) {
+    fun resume(selected: Song?, queueItemUid: Long?, rebuild: () -> Unit, resumeInstalled: () -> Unit) {
+        if (matches(selected, queueItemUid)) {
             resumeInstalled()
         } else {
             if ((player()?.mediaItemCount ?: 0) > 0) detach()
@@ -60,6 +96,7 @@ internal class PrimaryPlaybackController(
 
     fun resolutionFailed(generation: Long) {
         if (generation != request) return
+        pendingStart = null
         failedRequest = generation
         releaseFailedFocusIfIdle()
     }

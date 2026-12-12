@@ -772,7 +772,7 @@ class RemoteMusicRepository @Inject constructor(
             endpoint = if (encrypted != null) "xeapi_or_eapi" else "plain_fallback",
             authPresent = cookie != null,
         )
-        if (cookie != null && (response.code == 301 || response.code == 401)) {
+        if (cookie != null && response.sessionExpired) {
             dedicatedAccounts.markExpiredIfMatching(cookie)
         }
         return response
@@ -882,6 +882,8 @@ internal suspend fun resolveFullNeteaseDownload(
     }
     return checkNotNull(best) { "该歌曲暂无可下载的完整音频（试听片段已拦截）" }
 }
+
+internal val NeteasePlaybackResponse.sessionExpired: Boolean get() = code == 301 || code == 401
 
 internal fun NeteasePlaybackData.isFullDownloadFor(songId: Long): Boolean =
     songId > 0 && id == songId && code == 200 && freeTrialInfo == null && !url.isNullOrBlank()

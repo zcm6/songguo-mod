@@ -38,6 +38,10 @@ data class CatalogPage<T>(
     val nextOffset: Int? = null,
     val total: Int? = null,
     val stalledReason: String? = null,
+    /** Server rows consumed before filtering and deduplication, when available. */
+    val rawItemCount: Int? = null,
+    /** A short page alone does not prove that pagination has ended. */
+    val paginationExplicitlyEnded: Boolean = false,
 ) {
     val hasMore: Boolean get() = nextOffset != null
 }

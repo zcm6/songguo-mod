@@ -4,6 +4,8 @@ import android.media.AudioManager
 import androidx.media3.common.Player
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.remote.NeteasePlaybackResponse
+import com.songguomusic.app.data.remote.sessionExpired
 import java.lang.reflect.Proxy
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -33,6 +35,8 @@ class PrimaryPlaybackControllerTest {
         var clears = 0
         var requests = 0
         var abandons = 0
+        var positionMs = 10_000L
+        var bufferedMs = 50_000L
         val played = mutableListOf<String>()
         lateinit var focusEvent: (Int) -> Unit
         val player = Proxy.newProxyInstance(Player::class.java.classLoader, arrayOf(Player::class.java)) { _, method, _ ->
@@ -41,8 +45,8 @@ class PrimaryPlaybackControllerTest {
                 "getPlaybackState" -> if (media == null) Player.STATE_IDLE else Player.STATE_READY
                 "getPlaybackSuppressionReason" -> Player.PLAYBACK_SUPPRESSION_REASON_NONE
                 "getPlayerError" -> null
-                "getBufferedPosition" -> if (media == null) 0L else 50_000L
-                "getCurrentPosition" -> 10_000L
+                "getBufferedPosition" -> if (media == null) 0L else bufferedMs
+                "getCurrentPosition" -> positionMs
                 "prepare" -> Unit
                 "getPlayWhenReady", "isPlaying" -> playing
                 "pause", "stop" -> playing = false
@@ -71,11 +75,142 @@ class PrimaryPlaybackControllerTest {
             return true
         }
 
-        fun play(song: Song) {
+        fun play(song: Song, uid: Long = 1L) {
             controller.advance()
-            media = controller.identity(song)
+            media = controller.identity(song, uid)
             assertTrue(start())
         }
+    }
+
+    private fun Deck.beginInterruptedRefresh(): InterruptionResumeSession {
+        play(netease)
+        focusEvent(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        val session = InterruptionResumeSession()
+        val permit = session.begin(netease.stableKey, 0L, external = true)
+        focusEvent(AudioManager.AUDIOFOCUS_GAIN)
+        controller.beginRefresh(PlaybackStart {
+            session.canResume(permit, media?.stableKey, 2_000L, pausedByUser = false) { true }
+        })
+        assertTrue(requireNotNull(controller.pendingStart).isAuthorized())
+        return session
+    }
+
+    @Test fun unplugBeforeDedicatedExpiryCannotAutoplaySuccessfulMainAccountFallback() = runBlocking {
+        for (code in listOf(301, 401)) {
+            val deck = Deck()
+            val session = deck.beginInterruptedRefresh()
+            val expired = CompletableDeferred<NeteasePlaybackResponse>()
+            val original = deck.media
+            val fallback = launch(start = CoroutineStart.UNDISPATCHED) {
+                if (!expired.await().sessionExpired) return@launch
+                val start = deck.controller.replacementStart(deck.player.playWhenReady)
+                deck.controller.invalidate(setOf(MusicSource.NETEASE), null)
+                val request = deck.controller.advance(start)
+                deck.media = deck.controller.identity(netease.copy(remoteStreamUrl = "https://example.invalid/main"), 1L)
+                assertFalse(deck.controller.startPending(request) { deck.start() })
+            }
+            session.cancel()
+            deck.focus.cancelPendingResume()
+            expired.complete(NeteasePlaybackResponse(code = code))
+            fallback.join()
+            assertTrue(requireNotNull(deck.media).owner != original?.owner)
+            assertFalse(deck.playing || deck.focus.hasFocus)
+            assertEquals(1, deck.requests)
+            assertEquals(listOf(netease.stableKey), deck.played)
+        }
+    }
+
+    @Test fun qualitySwitchAfterUnplugOrUnplugDuringSwitchCannotAcquireFocusOrPlay() {
+        for (cancelBeforeSwitch in listOf(true, false)) {
+            val deck = Deck()
+            val session = deck.beginInterruptedRefresh()
+            fun unplug() {
+                session.cancel()
+                deck.focus.cancelPendingResume()
+            }
+            if (cancelBeforeSwitch) unplug()
+            val pending = deck.controller.pendingStart
+            val intent = deck.focus.qualitySwitchIntent(pending)
+            deck.controller.advance(pending)
+            if (!cancelBeforeSwitch) unplug()
+            val replacement = netease.copy(remoteStreamUrl = "https://example.invalid/new")
+            assertTrue(intent.replaceOrRestore(
+                deck.player, replacement, netease, install = { deck.media = deck.controller.identity(it, 1L) },
+                blocked = { false }, start = deck::start,
+            ))
+            assertFalse(deck.playing || deck.focus.hasFocus)
+            assertEquals(1, deck.requests)
+            assertEquals(listOf(netease.stableKey), deck.played)
+        }
+    }
+
+    @Test fun accountReplacementRetainsTheOriginalPermitUntilInstallation() {
+        for (cancelDuringLookup in listOf(true, false)) {
+            val deck = Deck()
+            val session = deck.beginInterruptedRefresh()
+            val pending = deck.controller.replacementStart(deck.player.playWhenReady)
+            deck.controller.invalidate(setOf(MusicSource.NETEASE), null)
+            val request = deck.controller.advance(pending)
+            if (cancelDuringLookup) {
+                session.cancel()
+                deck.focus.cancelPendingResume()
+            }
+            deck.media = deck.controller.identity(netease, 1L)
+            assertEquals(!cancelDuringLookup, deck.controller.startPending(request) { deck.start() })
+            assertEquals(!cancelDuringLookup, deck.playing)
+            assertEquals(1, deck.requests)
+        }
+    }
+
+    @Test fun deletingLastRowDuringAccountLookupReleasesOnceAndLateCompletionCannotAffectNewPlay() = runBlocking {
+        val deck = Deck()
+        deck.play(netease)
+        val pending = deck.controller.replacementStart(deck.player.playWhenReady)
+        deck.controller.invalidate(setOf(MusicSource.NETEASE), null)
+        val request = deck.controller.advance(pending)
+        assertTrue(deck.focus.hasFocus)
+        val result = CompletableDeferred<Unit>()
+        val lookup = launch(start = CoroutineStart.UNDISPATCHED) {
+            result.await()
+            assertFalse(deck.controller.startPending(request) { deck.start() })
+            deck.controller.resolutionFailed(request)
+        }
+        deck.controller.clearQueue()
+        assertNull(deck.controller.pendingStart)
+        assertNull(deck.media)
+        assertEquals(1, deck.abandons)
+        assertFalse(deck.focus.hasFocus)
+        deck.play(qq, 2L)
+        result.complete(Unit)
+        lookup.join()
+        assertTrue(deck.playing && deck.focus.hasFocus)
+        assertEquals(2, deck.requests)
+        assertEquals(1, deck.abandons)
+        assertEquals(listOf(netease.stableKey, qq.stableKey), deck.played)
+    }
+
+    @Test fun failedSecondOccurrenceCannotResumeFirstOccurrencesBufferedNinetySeconds() {
+        val deck = Deck()
+        val queue = listOf(netease, netease)
+        deck.play(queue[0], 11L)
+        deck.positionMs = 90_000L
+        deck.bufferedMs = 150_000L
+        deck.player.pause()
+        deck.focus.abandonFocus()
+        deck.controller.resolutionFailed(deck.controller.advance(PlaybackStart()))
+        assertTrue(deck.player.bufferedPosition > deck.player.currentPosition + 1_000L)
+        assertTrue(deck.controller.matches(queue[0], 11L))
+        assertFalse(deck.controller.matches(queue[1], 12L))
+        deck.controller.resume(queue[1], 12L, rebuild = {
+            assertNull(deck.media)
+            val plan = requireNotNull(planPlaybackTimelineRecovery(queue, netease.stableKey, 0L, 1))
+            assertEquals(1, plan.index)
+            deck.positionMs = plan.positionMs
+            deck.play(plan.song, 12L)
+        }, resumeInstalled = { error("Resumed the first occurrence") })
+        assertEquals(1, deck.clears)
+        assertEquals(0L, deck.player.currentPosition)
+        assertTrue(deck.controller.matches(queue[1], 12L))
     }
 
     @Test fun pausedBufferedQqThenFailedNeteaseSelectionAndLogoutCannotResumeQq() {
@@ -94,7 +229,7 @@ class PrimaryPlaybackControllerTest {
         assertEquals(1, deck.clears)
         assertNull(deck.media)
         val lookups = mutableListOf<String>()
-        deck.controller.resume(selected, rebuild = {
+        deck.controller.resume(selected, 2L, rebuild = {
             val recovery = requireNotNull(planPlaybackTimelineRecovery(queue, selected.stableKey, 0, 1))
             lookups += recovery.song.stableKey
             deck.play(recovery.song)
@@ -109,7 +244,7 @@ class PrimaryPlaybackControllerTest {
         deck.player.pause()
         val old = deck.media
         var rebuilds = 0
-        fun resume(song: Song) = deck.controller.resume(song, { rebuilds++ }, { deck.start() })
+        fun resume(song: Song) = deck.controller.resume(song, 1L, { rebuilds++ }, { deck.start() })
         resume(netease)
         deck.controller.invalidate(setOf(MusicSource.QQ), null)
         deck.media = old
@@ -117,7 +252,7 @@ class PrimaryPlaybackControllerTest {
         assertEquals(2, rebuilds)
         assertEquals(2, deck.clears)
         assertFalse(deck.playing)
-        deck.media = deck.controller.identity(qq)
+        deck.media = deck.controller.identity(qq, 1L)
         resume(qq)
         assertTrue(deck.playing)
     }
@@ -190,12 +325,12 @@ class PrimaryPlaybackControllerTest {
     @Test fun qualityCommitDuringTransientLossCannotAcquireFocus() {
         val deck = Deck()
         deck.play(netease)
-        val intent = deck.focus.qualitySwitchIntent(pendingStart = false)
+        val intent = deck.focus.qualitySwitchIntent(pendingStart = null)
         deck.focusEvent(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
         val replacement = netease.copy(remoteStreamUrl = "https://example.invalid/new")
         assertTrue(intent.replaceOrRestore(
             deck.player, replacement, netease,
-            install = { deck.media = deck.controller.identity(it) },
+            install = { deck.media = deck.controller.identity(it, 1L) },
             blocked = { false }, start = deck::start,
         ))
         assertFalse(deck.playing)
@@ -208,7 +343,7 @@ class PrimaryPlaybackControllerTest {
         deck.play(netease)
         val installed = mutableListOf<Song>()
         val replacement = netease.copy(remoteStreamUrl = "https://example.invalid/new")
-        val intent = deck.focus.qualitySwitchIntent(pendingStart = true)
+        val intent = deck.focus.qualitySwitchIntent(pendingStart = PlaybackStart())
         deck.focusEvent(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
         deck.focusEvent(AudioManager.AUDIOFOCUS_GAIN)
         assertFalse(intent.replaceOrRestore(
@@ -216,7 +351,7 @@ class PrimaryPlaybackControllerTest {
             install = { song ->
                 installed += song
                 if (song === replacement) error("Failed to install replacement")
-                deck.media = deck.controller.identity(song)
+                deck.media = deck.controller.identity(song, 1L)
             },
             blocked = { true }, start = deck::start,
         ))
@@ -231,10 +366,10 @@ class PrimaryPlaybackControllerTest {
     @Test fun qualitySwitchHonorsLivePauseAndAnUninterruptedPendingStart() {
         val deck = Deck()
         deck.play(netease)
-        val intent = deck.focus.qualitySwitchIntent(pendingStart = false)
+        val intent = deck.focus.qualitySwitchIntent(pendingStart = null)
         deck.player.pause()
         assertFalse(intent.apply(deck.player, blocked = false, start = deck::start))
-        val pending = deck.focus.qualitySwitchIntent(pendingStart = true)
+        val pending = deck.focus.qualitySwitchIntent(pendingStart = PlaybackStart())
         assertTrue(pending.apply(deck.player, blocked = false, start = deck::start))
         assertTrue(deck.playing)
         assertEquals(1, deck.requests)

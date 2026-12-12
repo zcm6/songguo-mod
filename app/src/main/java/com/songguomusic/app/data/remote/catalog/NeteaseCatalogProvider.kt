@@ -344,12 +344,17 @@ internal fun parseNeteaseArtistSongs(root: JsonObject, offset: Int, limit: Int, 
     val total = root.number("total")?.takeIf { it >= 0 }
     val end = offset.coerceAtLeast(0).toLong() + rows.size
     val declaredMore = root.boolean("more")
-    if (songs.isEmpty() && (declaredMore == true || (total != null && end < total))) {
-        // Keep the requested offset retryable via stalledReason without inventing a forward cursor.
-        return CatalogPage(songs, total = total, stalledReason = "分页未返回新增歌曲，未能确认已加载全部歌曲")
-    }
-    val more = declaredMore ?: (total?.let { end < it } ?: (rows.size >= limit))
-    return CatalogPage(songs, end.takeIf { more && rows.isNotEmpty() && it <= Int.MAX_VALUE }?.toInt(), total)
+    val ended = declaredMore == false || (total != null && end >= total)
+    val stalled = songs.isEmpty() && (declaredMore == true || (total != null && end < total))
+    val more = !ended && (declaredMore == true || total != null || rows.size >= limit)
+    return CatalogPage(
+        items = songs,
+        nextOffset = end.takeIf { more && rows.isNotEmpty() && it <= Int.MAX_VALUE }?.toInt(),
+        total = total,
+        stalledReason = if (stalled) "分页未返回新增歌曲，未能确认已加载全部歌曲" else null,
+        rawItemCount = rows.size,
+        paginationExplicitlyEnded = ended,
+    )
 }
 
 private fun parseNeteaseCatalogSongs(rows: JsonArray, json: Json): List<Song> {

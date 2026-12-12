@@ -211,7 +211,7 @@ internal class SharedAudioFocusManager(
 
     /** Only an unfulfilled start may survive the cancellation of a pending URL lookup.
      * An already playing deck supplies its live intent at commit and rollback instead. */
-    fun qualitySwitchIntent(pendingStart: Boolean): QualitySwitchIntent =
+    fun qualitySwitchIntent(pendingStart: PlaybackStart?): QualitySwitchIntent =
         QualitySwitchIntent(this, lossGeneration, pendingStart)
 
     fun updateAllowConcurrentPlayback(allow: Boolean, isActivelyPlaying: Boolean) {
@@ -228,7 +228,7 @@ internal class SharedAudioFocusManager(
 internal class QualitySwitchIntent(
     private val focus: SharedAudioFocusManager,
     private val generation: Long,
-    private val pendingStart: Boolean,
+    private val pendingStart: PlaybackStart?,
 ) {
     /** Both paths prepare the resource first and sample the live focus/intent afterwards. */
     fun replaceOrRestore(
@@ -256,7 +256,7 @@ internal class QualitySwitchIntent(
     }
 
     fun apply(player: Player, blocked: Boolean, start: () -> Boolean): Boolean {
-        if (blocked || focus.isTransientlyPaused ||
+        if (blocked || pendingStart?.isAuthorized() == false || focus.isTransientlyPaused ||
             player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE
         ) {
             player.pause()
@@ -264,7 +264,7 @@ internal class QualitySwitchIntent(
         }
         // A later recovery or explicit Play owns the live intent. Never re-request on its behalf.
         if (generation != focus.lossGeneration) return player.playWhenReady
-        if (!player.playWhenReady && !pendingStart) return false
+        if (!player.playWhenReady && pendingStart == null) return false
         return start()
     }
 }

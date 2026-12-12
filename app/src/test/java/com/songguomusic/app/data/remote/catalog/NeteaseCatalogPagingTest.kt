@@ -22,12 +22,48 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NeteaseCatalogPagingTest {
+    private fun parseShortPage(fields: String = "", ids: List<Int> = (31..40).toList()): CatalogPage<Song> {
+        val rows = ids.joinToString(",") { id ->
+            """{"id":$id,"name":"曲目$id","ar":[],"al":{"id":1,"name":"专辑"},"dt":80000}"""
+        }
+        val root = Json.parseToJsonElement("""{"code":200,"songs":[$rows]$fields}""").jsonObject
+        return parseNeteaseArtistSongs(root, offset = 30, limit = 30, json = Json)
+    }
+
+    @Test fun shortPageWithoutPaginationMetadataKeepsRawCountThroughRepository() = runBlocking {
+        val artist = CatalogArtist(MusicSource.NETEASE, "123", "歌手")
+        val cache = CatalogMetadataCache()
+        val key = CatalogMetadataChange(artist.source, CatalogMetadataKind.ARTIST_SONGS, artist.id, offset = 30, limit = 30)
+        cache.read(key, 180_000L, force = false) { CatalogMetadataPayload(songs = parseShortPage()) }
+        val page = MusicCatalogRepository(emptyList(), cache).getArtistSongs(artist, offset = 30)
+        assertEquals(10, page.items.size)
+        assertEquals(10, page.rawItemCount)
+        assertNull(page.total)
+        assertNull(page.nextOffset)
+        assertNull(page.stalledReason)
+        assertFalse(page.paginationExplicitlyEnded)
+    }
+
+    @Test fun explicitEndUsesServerRowsBeforeDeduplication() {
+        val ids = List(10) { 31 }
+        val last = parseShortPage(""","total":40""", ids)
+        assertEquals(1, last.items.size)
+        assertEquals(10, last.rawItemCount)
+        assertTrue(last.paginationExplicitlyEnded)
+        assertTrue(parseShortPage(""","more":false""").paginationExplicitlyEnded)
+        assertFalse(parseShortPage(""","total":-1""").paginationExplicitlyEnded)
+        val more = parseShortPage(""","total":90""", ids)
+        assertFalse(more.paginationExplicitlyEnded)
+        assertEquals(40, more.nextOffset)
+    }
+
     @Test fun emptyPagePreservesEitherServerSignalEvenWhenMoreIsFalse() {
         fun parse(fields: String) = parseNeteaseArtistSongs(
             Json.parseToJsonElement("""{"code":200,"songs":[],$fields}""").jsonObject, 30, 30, Json,
         )
         for (fields in listOf(""""more":true""", """"total":90""", """"more":false,"total":90""")) {
             val page = parse(fields)
+            assertEquals(0, page.rawItemCount)
             assertFalse(page.stalledReason.isNullOrBlank())
             assertNull(page.nextOffset)
         }

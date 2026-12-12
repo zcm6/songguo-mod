@@ -395,11 +395,11 @@ internal class PlaybackInterruptionHandler(
     }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-        // A same-track quality/URL replacement retains the watch. QQ first clears its
-        // timeline synchronously inside resume() before installing the refreshed track.
+        // A same-track replacement may detach synchronously (QQ) or later on account expiry.
+        // Keep watching for unplug until the replacement can validate the original permit.
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED &&
             (mediaItem != null && mediaItem.mediaId == session.current?.mediaId ||
-                mediaItem == null && recoveringInternally && isRecoveryInFlight())
+                mediaItem == null && recoveryAttemptActive && isRecoveryInFlight())
         ) return
         cancelResume()
     }
