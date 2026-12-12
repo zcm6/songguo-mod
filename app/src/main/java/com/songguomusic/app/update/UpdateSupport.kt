@@ -36,7 +36,6 @@ import kotlinx.serialization.json.Json
 
 enum class UpdateFallbackReason {
     CHECK_UNAVAILABLE,
-    NOT_PUBLISHED,
     DOWNLOAD_UNAVAILABLE,
 }
 
@@ -49,8 +48,7 @@ internal object UpdateFallbackPolicy {
     fun checkFailure(error: Exception): UpdateFallbackReason? =
         if (error is UpdateNetworkException) UpdateFallbackReason.CHECK_UNAVAILABLE else null
 
-    fun checkResult(result: UpdateCheckResult): UpdateFallbackReason? =
-        if (result == UpdateCheckResult.NotPublished) UpdateFallbackReason.NOT_PUBLISHED else null
+    fun checkResult(result: UpdateCheckResult): UpdateFallbackReason? = null
 
     fun downloadFailure(error: Exception): UpdateFallbackReason? =
         if (error is UpdateNetworkException) UpdateFallbackReason.DOWNLOAD_UNAVAILABLE else null

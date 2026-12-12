@@ -75,8 +75,7 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
             }
             when (result) {
                 UpdateCheckResult.Throttled -> finishCheck("本次未发起 GitHub 检查，请重试", failed = true)
-                UpdateCheckResult.NotPublished -> finishCheck("GitHub 暂无更新清单，可使用备用下载",
-                    failed = true, backupReason = UpdateFallbackPolicy.checkResult(result))
+                UpdateCheckResult.NotPublished,
                 UpdateCheckResult.UpToDate -> finishCheck("当前已是最新版本")
                 is UpdateCheckResult.Available -> mutableState.update {
                     val show = it.dialogVisible || (revealAutomaticUpdate && result.installBlockReason == null)

@@ -208,11 +208,11 @@ class UpdatePolicyAndBackupTest {
     }
 
     @Test
-    fun onlyTransportAndMissingManifestOfferFallback() {
+    fun onlyTransportFailuresOfferFallback() {
         val network = UpdateNetworkException("offline")
         assertEquals(UpdateFallbackReason.CHECK_UNAVAILABLE, UpdateFallbackPolicy.checkFailure(network))
         assertEquals(UpdateFallbackReason.DOWNLOAD_UNAVAILABLE, UpdateFallbackPolicy.downloadFailure(network))
-        assertEquals(UpdateFallbackReason.NOT_PUBLISHED, UpdateFallbackPolicy.checkResult(UpdateCheckResult.NotPublished))
+        assertNull(UpdateFallbackPolicy.checkResult(UpdateCheckResult.NotPublished))
         assertNull(UpdateFallbackPolicy.checkResult(UpdateCheckResult.Throttled))
         assertNull(UpdateFallbackPolicy.checkResult(UpdateCheckResult.UpToDate))
         assertNull(UpdateFallbackPolicy.checkResult(UpdateCheckResult.Available(manifest(), null)))
