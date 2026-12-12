@@ -74,7 +74,6 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
                 return@launch
             }
             when (result) {
-                UpdateCheckResult.CoexistenceBuild -> finishCheck(COEXISTENCE_UPDATE_NOTICE)
                 UpdateCheckResult.Throttled -> finishCheck("本次未发起 GitHub 检查，请重试", failed = true)
                 UpdateCheckResult.NotPublished -> finishCheck("GitHub 暂无更新清单，可使用备用下载",
                     failed = true, backupReason = UpdateFallbackPolicy.checkResult(result))
@@ -145,7 +144,7 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
 
     fun installationPermissionNeeded() { mutableState.update { it.copy(error = "请允许安装应用；返回后再次点击“安装更新”。") } }
 
-    fun installationSettingsUnavailable() { mutableState.update { it.copy(error = "请在系统设置中允许松果SONG安装应用，然后重试。") } }
+    fun installationSettingsUnavailable() { mutableState.update { it.copy(error = "请在系统设置中允许松果SONG 专属版安装应用，然后重试。") } }
 
     override fun onCleared() { repository.cancelDownload(); super.onCleared() }
 

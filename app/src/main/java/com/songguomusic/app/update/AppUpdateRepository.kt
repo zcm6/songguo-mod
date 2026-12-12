@@ -27,7 +27,6 @@ import okhttp3.Call
 import okhttp3.Request
 
 sealed interface UpdateCheckResult {
-    data object CoexistenceBuild : UpdateCheckResult
     data object Throttled : UpdateCheckResult
     data object NotPublished : UpdateCheckResult
     data object UpToDate : UpdateCheckResult
@@ -47,7 +46,6 @@ class AppUpdateRepository @Inject constructor(
     @Volatile private var downloadCall: Call? = null
 
     suspend fun check(manual: Boolean): UpdateCheckResult = checkMutex.withLock {
-        if (BuildConfig.APPLICATION_ID.endsWith(".mod")) return@withLock UpdateCheckResult.CoexistenceBuild
         val now = System.currentTimeMillis()
         if (!manual && !UpdatePolicy.shouldCheckAutomatically(now, settings.lastUpdateCheckMs.first())) {
             return@withLock UpdateCheckResult.Throttled
@@ -71,7 +69,7 @@ class AppUpdateRepository @Inject constructor(
                 } else {
                     val reason = when {
                         release.minSdk > Build.VERSION.SDK_INT -> "此版本需要 Android API ${release.minSdk} 或更高版本"
-                        installedSigners() != setOf(RELEASE_CERTIFICATE_SHA256) ->
+                        installedSigners().map { it.lowercase() }.toSet() != setOf(RELEASE_CERTIFICATE_SHA256) ->
                             "当前安装的是测试签名版，不能直接覆盖正式版。请勿卸载，以免丢失数据。"
                         else -> null
                     }
@@ -120,6 +118,12 @@ class AppUpdateRepository @Inject constructor(
             currentCoroutineContext().ensureActive()
             verifyFile(temporary, release)
             check(temporary.renameTo(destination)) { "无法保存安装包，请检查剩余空间" }
+            runCatching { folder.listFiles() }.getOrNull()?.forEach { cached ->
+                val name = cached.name
+                if (name != destination.name && name.startsWith("SONG-") && name.endsWith(".apk")) {
+                    runCatching { if (cached.isFile) cached.delete() }
+                }
+            }
             destination
         } finally {
             call.cancel()
