@@ -36,7 +36,6 @@ import kotlinx.serialization.json.Json
 
 enum class UpdateFallbackReason {
     CHECK_UNAVAILABLE,
-    NOT_PUBLISHED,
     DOWNLOAD_UNAVAILABLE,
 }
 
@@ -49,35 +48,37 @@ internal object UpdateFallbackPolicy {
     fun checkFailure(error: Exception): UpdateFallbackReason? =
         if (error is UpdateNetworkException) UpdateFallbackReason.CHECK_UNAVAILABLE else null
 
-    fun checkResult(result: UpdateCheckResult): UpdateFallbackReason? =
-        if (result == UpdateCheckResult.NotPublished) UpdateFallbackReason.NOT_PUBLISHED else null
-
     fun downloadFailure(error: Exception): UpdateFallbackReason? =
         if (error is UpdateNetworkException) UpdateFallbackReason.DOWNLOAD_UNAVAILABLE else null
 }
 
 /** A verified, public folder share. This is a browser fallback, never an APK download URL. */
-internal const val UPDATE_BACKUP_SHARE_URL = "https://wwbea.lanzouq.com/b01giao5fg"
+internal const val UPDATE_BACKUP_SHARE_URL = "https://wwbaj.lanzouw.com/b01jtmjx0f"
 // This is a public folder extraction code, not a cloud-account password or API credential.
-internal const val UPDATE_BACKUP_EXTRACTION_CODE = "songguo"
+internal const val UPDATE_BACKUP_EXTRACTION_CODE = "ljhzcm999"
 internal const val UPDATE_BACKUP_SHARE_TEXT = "$UPDATE_BACKUP_SHARE_URL\n提取码：$UPDATE_BACKUP_EXTRACTION_CODE"
-internal const val UPDATE_QUARK_SHARE_URL = "https://pan.quark.cn/s/e03f1f108636"
 
 internal object UpdateBackupPolicy {
-    fun isOfficialShareUrl(value: String): Boolean = runCatching {
-        val url = URI(value)
-        url.scheme == "https" && url.host == "wwbea.lanzouq.com" && url.port == -1 &&
-            url.userInfo == null && url.query == null && url.fragment == null &&
-            url.rawPath == "/b01giao5fg"
-    }.getOrDefault(false)
+    fun isOfficialShareUrl(value: String): Boolean =
+        value == "https://wwbaj.lanzouw.com/b01jtmjx0f"
 
-    fun open(openExternal: (String) -> Unit, copyLink: (String) -> Unit): BackupActionResult {
+    fun open(openExternal: (String) -> Unit, copyLink: (String) -> Unit): BackupActionResult =
+        openWithExtractionCode(openExternal, copyLink, copyExtractionCode = null).result
+
+    fun openWithExtractionCode(
+        openExternal: (String) -> Unit,
+        copyLink: (String) -> Unit,
+        copyExtractionCode: ((String) -> Unit)? = null,
+    ): BackupOpenOutcome {
         check(isOfficialShareUrl(UPDATE_BACKUP_SHARE_URL))
+        val codeCopied = copyExtractionCode != null &&
+            runCatching { copyExtractionCode(UPDATE_BACKUP_EXTRACTION_CODE) }.isSuccess
         return try {
             openExternal(UPDATE_BACKUP_SHARE_URL)
-            BackupActionResult.OPENED
+            BackupOpenOutcome(BackupActionResult.OPENED, extractionCodeCopied = codeCopied)
         } catch (_: Exception) {
-            copy(copyLink)
+            val result = copy(copyLink)
+            BackupOpenOutcome(result, extractionCodeCopied = result == BackupActionResult.COPIED)
         }
     }
 
@@ -90,38 +91,20 @@ internal object UpdateBackupPolicy {
             BackupActionResult.UNAVAILABLE
         }
     }
-
-    fun isOfficialQuarkShareUrl(value: String): Boolean = runCatching {
-        val url = URI(value)
-        url.scheme == "https" && url.host == "pan.quark.cn" && url.port == -1 &&
-            url.userInfo == null && url.query == null && url.fragment == null &&
-            url.rawPath == "/s/e03f1f108636"
-    }.getOrDefault(false)
-
-    fun openQuark(openExternal: (String) -> Unit, copyLink: (String) -> Unit): BackupActionResult {
-        check(isOfficialQuarkShareUrl(UPDATE_QUARK_SHARE_URL))
-        return try {
-            openExternal(UPDATE_QUARK_SHARE_URL)
-            BackupActionResult.OPENED
-        } catch (_: Exception) {
-            try {
-                copyLink(UPDATE_QUARK_SHARE_URL)
-                BackupActionResult.COPIED
-            } catch (_: Exception) {
-                BackupActionResult.UNAVAILABLE
-            }
-        }
-    }
 }
 
 internal enum class BackupActionResult { OPENED, COPIED, UNAVAILABLE }
 
-internal const val RELEASES_URL = "https://github.com/SongTuT666/Songguo-SONG/releases"
+internal data class BackupOpenOutcome(
+    val result: BackupActionResult,
+    val extractionCodeCopied: Boolean = false,
+)
+
+internal const val RELEASES_URL = "https://github.com/zcm6/songguo-mod/releases"
 internal const val UPDATE_MANIFEST_URL = "$RELEASES_URL/latest/download/update-songguomusic.json"
-internal const val RELEASE_CERTIFICATE_SHA256 = "48f87231fb0da0dbf6775aaa072421bced9967c91c93c41188d7cbe82b9305f8"
+internal const val RELEASE_CERTIFICATE_SHA256 = "f7a8c42013ba1842c62be99b605bc409aaaecd1d57c79608e8ef7822d49dcb29"
 internal const val MAX_APK_BYTES = 200L * 1024 * 1024
 internal const val AUTO_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
-internal const val COEXISTENCE_UPDATE_NOTICE = "当前为专属共存版，不自动覆盖原版官方更新"
 
 @Serializable
 data class UpdateManifest(
@@ -148,15 +131,20 @@ internal object UpdatePolicy {
         require(manifest.schemaVersion == 1) { "暂不支持此更新格式" }
         require(manifest.packageName == BuildConfig.APPLICATION_ID) { "安装包不属于当前松果SONG应用" }
         require(manifest.versionCode > 0 && manifest.minSdk >= 26) { "更新版本信息无效" }
-        require(manifest.versionName.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+"))) { "更新版本号无效" }
+        val version = manifest.versionName
+        require(version.length <= 32 &&
+            version.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z]+(?:\\.[0-9A-Za-z]+)*)?"))) {
+            "更新版本号无效"
+        }
         require(manifest.sizeBytes in 1..MAX_APK_BYTES) { "安装包大小无效" }
         require(manifest.sha256.matches(Regex("[a-fA-F0-9]{64}"))) { "缺少安装包校验信息" }
         require(manifest.signingCertificateSha256.equals(RELEASE_CERTIFICATE_SHA256, true)) { "更新签名信息不匹配" }
         val url = URI(manifest.apkUrl)
-        require(url.scheme == "https" && url.host == "github.com" && url.port == -1 &&
+        val directory = "/zcm6/songguo-mod/releases/download/v$version"
+        require(url.scheme == "https" && url.host == "github.com" && url.rawAuthority == "github.com" && url.port == -1 &&
             url.userInfo == null && url.query == null && url.fragment == null &&
-            url.rawPath == "/SongTuT666/Songguo-SONG/releases/download/v${manifest.versionName}/SONG-v${manifest.versionName}.apk") {
-            "更新下载地址不属于官方发布仓库"
+            (url.rawPath == "$directory/SONG-v$version.apk" || url.rawPath == "$directory/songguo-mod-v$version.apk")) {
+            "更新下载地址不属于专属版发布仓库"
         }
         require(manifest.releaseNotes.length <= 12_000) { "更新说明过大" }
         return manifest

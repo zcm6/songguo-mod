@@ -16,6 +16,7 @@ import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -27,11 +28,17 @@ import okhttp3.Call
 import okhttp3.Request
 
 sealed interface UpdateCheckResult {
-    data object CoexistenceBuild : UpdateCheckResult
     data object Throttled : UpdateCheckResult
     data object NotPublished : UpdateCheckResult
     data object UpToDate : UpdateCheckResult
     data class Available(val release: UpdateManifest, val installBlockReason: String?) : UpdateCheckResult
+}
+
+internal interface UpdateGateway {
+    suspend fun check(manual: Boolean): UpdateCheckResult
+    suspend fun download(release: UpdateManifest, onProgress: (Int) -> Unit): File
+    fun cancelDownload()
+    suspend fun installIntent(file: File, release: UpdateManifest): Intent
 }
 
 @Singleton
@@ -39,15 +46,16 @@ class AppUpdateRepository @Inject constructor(
     @ApplicationContext private val context: Context,
     private val settings: SettingsRepository,
     private val httpClients: SongHttpClients,
-) {
+) : UpdateGateway {
     // Only uncredentialed connection resources are shared; account policies stay separate.
     // Creating this lazy role never starts an update request during startup.
     private val client by lazy { httpClients.updates }
     private val checkMutex = Mutex()
+    // A retry must not reuse the .part file until the cancelled call finishes cleanup.
+    private val downloadMutex = Mutex()
     @Volatile private var downloadCall: Call? = null
 
-    suspend fun check(manual: Boolean): UpdateCheckResult = checkMutex.withLock {
-        if (BuildConfig.APPLICATION_ID.endsWith(".mod")) return@withLock UpdateCheckResult.CoexistenceBuild
+    override suspend fun check(manual: Boolean): UpdateCheckResult = checkMutex.withLock {
         val now = System.currentTimeMillis()
         if (!manual && !UpdatePolicy.shouldCheckAutomatically(now, settings.lastUpdateCheckMs.first())) {
             return@withLock UpdateCheckResult.Throttled
@@ -71,7 +79,7 @@ class AppUpdateRepository @Inject constructor(
                 } else {
                     val reason = when {
                         release.minSdk > Build.VERSION.SDK_INT -> "此版本需要 Android API ${release.minSdk} 或更高版本"
-                        installedSigners() != setOf(RELEASE_CERTIFICATE_SHA256) ->
+                        installedSigners().map { it.lowercase() }.toSet() != setOf(RELEASE_CERTIFICATE_SHA256) ->
                             "当前安装的是测试签名版，不能直接覆盖正式版。请勿卸载，以免丢失数据。"
                         else -> null
                     }
@@ -81,17 +89,30 @@ class AppUpdateRepository @Inject constructor(
         }
     }
 
-    suspend fun download(release: UpdateManifest, onProgress: (Int) -> Unit): File = withContext(Dispatchers.IO) {
+    override suspend fun download(release: UpdateManifest, onProgress: (Int) -> Unit): File =
+        withContext(Dispatchers.IO) {
+            downloadMutex.withLock { downloadLocked(release, onProgress) }
+        }
+
+    private suspend fun downloadLocked(release: UpdateManifest, onProgress: (Int) -> Unit): File {
         val folder = File(context.filesDir, "updates").apply { mkdirs() }
         val destination = File(folder, "SONG-${release.versionCode}.apk")
         if (destination.exists()) {
-            if (runCatching { verifyFile(destination, release) }.isSuccess) return@withContext destination
-            destination.delete() // Only this updater's invalid cached payload.
+            try {
+                verifyFile(destination, release)
+                return destination
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                destination.delete() // Only this updater's invalid cached payload.
+            }
         }
         val temporary = File(folder, "SONG-${release.versionCode}.apk.part")
         val call = client.newCall(request(release.apkUrl)).apply { timeout().timeout(8, TimeUnit.MINUTES) }
         downloadCall = call
         try {
+            currentCoroutineContext().ensureActive()
             call.executeUpdateRequest().use { response ->
                 if (!response.isSuccessful) throw UpdateNetworkException("安装包下载失败，请重试")
                 require(response.request.url.isHttps) { "安装包连接不安全" }
@@ -119,8 +140,17 @@ class AppUpdateRepository @Inject constructor(
             }
             currentCoroutineContext().ensureActive()
             verifyFile(temporary, release)
+            currentCoroutineContext().ensureActive()
             check(temporary.renameTo(destination)) { "无法保存安装包，请检查剩余空间" }
-            destination
+            currentCoroutineContext().ensureActive()
+            runCatching { folder.listFiles() }.getOrNull()?.forEach { cached ->
+                val name = cached.name
+                if (name != destination.name && name.startsWith("SONG-") && name.endsWith(".apk")) {
+                    currentCoroutineContext().ensureActive()
+                    runCatching { if (cached.isFile) cached.delete() }
+                }
+            }
+            return destination
         } finally {
             call.cancel()
             if (downloadCall === call) downloadCall = null
@@ -128,9 +158,9 @@ class AppUpdateRepository @Inject constructor(
         }
     }
 
-    fun cancelDownload() { downloadCall?.cancel() }
+    override fun cancelDownload() { downloadCall?.cancel() }
 
-    suspend fun installIntent(file: File, release: UpdateManifest): Intent = withContext(Dispatchers.IO) {
+    override suspend fun installIntent(file: File, release: UpdateManifest): Intent = withContext(Dispatchers.IO) {
         // Recheck immediately before handing the file to Android; never install arbitrary paths.
         require(file.canonicalFile == File(context.filesDir, "updates/SONG-${release.versionCode}.apk").canonicalFile)
         verifyFile(file, release)
@@ -139,12 +169,17 @@ class AppUpdateRepository @Inject constructor(
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
 
-    private fun verifyFile(file: File, release: UpdateManifest) {
+    private suspend fun verifyFile(file: File, release: UpdateManifest) {
         require(file.length() == release.sizeBytes) { "安装包下载不完整，请重试" }
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input ->
             val buffer = ByteArray(32 * 1024)
-            while (true) { val n = input.read(buffer); if (n < 0) break; digest.update(buffer, 0, n) }
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val n = input.read(buffer)
+                if (n < 0) break
+                digest.update(buffer, 0, n)
+            }
         }
         require(digest.digest().hex().equals(release.sha256, true)) { "安装包校验失败，请重新下载" }
         val archive = context.packageManager.getPackageArchiveInfo(file.path, signingFlags())

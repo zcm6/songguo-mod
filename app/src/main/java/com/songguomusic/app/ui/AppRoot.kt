@@ -1566,6 +1566,12 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                     debugSettingsCategory = SettingsCategory.DEDICATED_SOURCE_DOWNLOAD
                                     debugSettingsCategoryToken++
                                 }
+                                "settings_updates" -> {
+                                    navController.popBackStack(Routes.ROOT, inclusive = false)
+                                    topLevelPagerState.requestScrollToPage(SongChromeDestination.Settings.ordinal)
+                                    debugSettingsCategory = SettingsCategory.UPDATES
+                                    debugSettingsCategoryToken++
+                                }
                                 "settings_dedicated_login" -> {
                                     navController.popBackStack(Routes.ROOT, inclusive = false)
                                     topLevelPagerState.requestScrollToPage(SongChromeDestination.Settings.ordinal)

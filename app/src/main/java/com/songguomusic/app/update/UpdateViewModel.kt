@@ -6,8 +6,11 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,11 +32,23 @@ data class UpdateUiState(
 )
 
 @HiltViewModel
-class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepository) : ViewModel() {
+class UpdateViewModel : ViewModel {
+    private val repository: UpdateGateway
+
+    @Inject
+    constructor(repository: AppUpdateRepository) : super() {
+        this.repository = repository
+    }
+
+    internal constructor(gateway: UpdateGateway, scope: CoroutineScope) : super(scope) {
+        repository = gateway
+    }
+
     private val mutableState = MutableStateFlow(UpdateUiState())
     val state = mutableState.asStateFlow()
     private var automaticAttempted = false
     private var revealAutomaticUpdate = false
+    private val downloadGeneration = AtomicLong()
     private var downloadJob: Job? = null
     private var downloaded: File? = null
 
@@ -74,10 +89,8 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
                 return@launch
             }
             when (result) {
-                UpdateCheckResult.CoexistenceBuild -> finishCheck(COEXISTENCE_UPDATE_NOTICE)
                 UpdateCheckResult.Throttled -> finishCheck("本次未发起 GitHub 检查，请重试", failed = true)
-                UpdateCheckResult.NotPublished -> finishCheck("GitHub 暂无更新清单，可使用备用下载",
-                    failed = true, backupReason = UpdateFallbackPolicy.checkResult(result))
+                UpdateCheckResult.NotPublished,
                 UpdateCheckResult.UpToDate -> finishCheck("当前已是最新版本")
                 is UpdateCheckResult.Available -> mutableState.update {
                     val show = it.dialogVisible || (revealAutomaticUpdate && result.installBlockReason == null)
@@ -98,23 +111,46 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
     fun download() {
         val current = mutableState.value
         val release = current.release ?: return
-        if (current.installBlockReason != null || downloadJob?.isCompleted == false) return
+        if (current.installBlockReason != null || current.preparingInstall || downloadJob != null) return
+        val generation = downloadGeneration.incrementAndGet()
+        downloaded = null
         mutableState.update {
             it.copy(progress = 0, error = null, readyToInstall = false, backupReason = null)
         }
-        downloadJob = viewModelScope.launch {
+        // Register the job before Main.immediate can run it to completion.
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                downloaded = repository.download(release) { progress -> mutableState.update { it.copy(progress = progress) } }
-                mutableState.update { it.copy(progress = null, readyToInstall = true) }
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (error: Exception) {
+                val file = repository.download(release) { progress ->
+                    if (downloadGeneration.get() == generation) {
+                        mutableState.update { state ->
+                            if (downloadGeneration.get() == generation && state.progress != null) {
+                                state.copy(progress = progress)
+                            } else state
+                        }
+                    }
+                }
                 ensureActive()
+                if (downloadGeneration.get() != generation) return@launch
+                downloaded = file
+                mutableState.update { it.copy(progress = null, readyToInstall = true) }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                ensureActive()
+                if (downloadGeneration.get() != generation) return@launch
                 mutableState.update {
                     it.copy(progress = null, error = error.userMessage(),
                         backupReason = UpdateFallbackPolicy.downloadFailure(error))
                 }
+            } finally {
+                if (downloadGeneration.get() == generation) {
+                    downloadJob = null
+                    mutableState.update { if (it.progress != null) it.copy(progress = null) else it }
+                }
             }
         }
+        downloadJob = job
+        job.start()
     }
 
     fun dismiss() {
@@ -123,7 +159,9 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
     }
 
     fun cancelDownload() {
+        downloadGeneration.incrementAndGet()
         downloadJob?.cancel()
+        downloadJob = null
         repository.cancelDownload()
         mutableState.update {
             it.copy(progress = null, error = "下载已取消，可重新下载", backupReason = null)
@@ -131,21 +169,45 @@ class UpdateViewModel @Inject constructor(private val repository: AppUpdateRepos
     }
 
     fun install(onIntent: (Intent) -> Unit) {
-        val release = mutableState.value.release ?: return
-        val file = downloaded ?: return
         if (mutableState.value.preparingInstall) return
+        val file = downloaded
+        if (file == null) {
+            mutableState.update {
+                it.copy(readyToInstall = false, error = "安装包已失效，请重新下载", backupReason = null)
+            }
+            return
+        }
+        val release = mutableState.value.release ?: return
         mutableState.update { it.copy(preparingInstall = true, error = null, backupReason = null) }
         viewModelScope.launch {
-            try { onIntent(repository.installIntent(file, release)) }
-            catch (cancel: CancellationException) { throw cancel }
-            catch (error: Exception) { mutableState.update { it.copy(error = error.userMessage()) } }
-            finally { mutableState.update { it.copy(preparingInstall = false) } }
+            try {
+                val intent = try {
+                    repository.installIntent(file, release)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (error: Exception) {
+                    downloaded = null
+                    mutableState.update {
+                        it.copy(readyToInstall = false, error = error.userMessage(), backupReason = null)
+                    }
+                    return@launch
+                }
+                try {
+                    onIntent(intent)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    mutableState.update { it.copy(error = "无法打开系统安装程序，请稍后重试。") }
+                }
+            } finally {
+                mutableState.update { it.copy(preparingInstall = false) }
+            }
         }
     }
 
     fun installationPermissionNeeded() { mutableState.update { it.copy(error = "请允许安装应用；返回后再次点击“安装更新”。") } }
 
-    fun installationSettingsUnavailable() { mutableState.update { it.copy(error = "请在系统设置中允许松果SONG安装应用，然后重试。") } }
+    fun installationSettingsUnavailable() { mutableState.update { it.copy(error = "请在系统设置中允许松果SONG 专属版安装应用，然后重试。") } }
 
     override fun onCleared() { repository.cancelDownload(); super.onCleared() }
 

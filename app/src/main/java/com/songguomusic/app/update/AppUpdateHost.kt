@@ -180,8 +180,7 @@ fun AppUpdateHost(
                         UpdateDialogStage.Current -> Text("当前已是最新版本",
                             style = MaterialTheme.typography.bodyMedium, color = ink)
                         UpdateDialogStage.Failed -> Text(
-                            if (displayed.backupReason != null) "GitHub 检查失败，可使用备用下载"
-                            else displayed.error ?: "GitHub 检查失败，可使用备用下载",
+                            displayed.error ?: "GitHub 检查失败，可使用备用下载",
                             style = MaterialTheme.typography.bodyMedium, color = ink,
                         )
                         UpdateDialogStage.Available -> UpdateAvailableContent(displayed)
