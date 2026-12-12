@@ -61,8 +61,6 @@ internal const val UPDATE_BACKUP_SHARE_URL = "https://wwbaj.lanzouw.com/b01jtmjx
 // This is a public folder extraction code, not a cloud-account password or API credential.
 internal const val UPDATE_BACKUP_EXTRACTION_CODE = "ljhzcm999"
 internal const val UPDATE_BACKUP_SHARE_TEXT = "$UPDATE_BACKUP_SHARE_URL\n提取码：$UPDATE_BACKUP_EXTRACTION_CODE"
-@Deprecated("Removed by ui-dev in T003 Step 3")
-internal const val UPDATE_QUARK_SHARE_URL = ""
 
 internal object UpdateBackupPolicy {
     fun isOfficialShareUrl(value: String): Boolean =
@@ -97,10 +95,6 @@ internal object UpdateBackupPolicy {
             BackupActionResult.UNAVAILABLE
         }
     }
-
-    @Deprecated("Removed by ui-dev in T003 Step 3")
-    fun openQuark(openExternal: (String) -> Unit, copyLink: (String) -> Unit): BackupActionResult =
-        BackupActionResult.UNAVAILABLE
 }
 
 internal enum class BackupActionResult { OPENED, COPIED, UNAVAILABLE }

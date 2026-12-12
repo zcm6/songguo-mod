@@ -160,7 +160,7 @@ fun AppUpdateHost(
                 val stage = displayed.dialogStage()
                 val ownsInput = stage == currentStage
                 Column(
-                    Modifier.fillMaxWidth().heightIn(max = 300.dp).verticalScroll(rememberScrollState())
+                    Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState())
                         .padding(top = 11.dp)
                         .then(when {
                             !ownsInput -> Modifier.clearAndSetSemantics {}
@@ -180,11 +180,23 @@ fun AppUpdateHost(
                         UpdateDialogStage.Current -> Text("当前已是最新版本",
                             style = MaterialTheme.typography.bodyMedium, color = ink)
                         UpdateDialogStage.Failed -> Text(
-                            if (displayed.backupReason != null) "GitHub 检查失败，可使用备用下载"
-                            else displayed.error ?: "GitHub 检查失败，可使用备用下载",
+                            displayed.error ?: "GitHub 检查失败，可使用备用下载",
                             style = MaterialTheme.typography.bodyMedium, color = ink,
                         )
                         UpdateDialogStage.Available -> UpdateAvailableContent(displayed)
+                    }
+                    if (displayed.backupReason != null &&
+                        (stage == UpdateDialogStage.Failed || stage == UpdateDialogStage.Available)
+                    ) {
+                        UpdateBackupActionsSection(
+                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                            ink = ink,
+                            muted = MaterialTheme.colorScheme.onSurfaceVariant,
+                            compact = true,
+                            buttonContainerColor = ink.copy(alpha = .06f),
+                            buttonBorderColor = ink.copy(alpha = .16f),
+                            enabled = acceptsInput && ownsInput && !displayed.preparingInstall,
+                        )
                     }
                 }
             }
