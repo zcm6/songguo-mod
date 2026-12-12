@@ -24,7 +24,7 @@ import androidx.compose.ui.unit.dp
 import com.songguomusic.app.ui.theme.SongText as Text
 
 private const val BACKUP_DOWNLOAD_NOTICE =
-    "网页下载不经过 App 内校验；请仅从本人的蓝奏云分享目录下载正式签名包。不同签名版本不能覆盖，请勿卸载或清除数据。"
+    "网页下载不经过 App 内校验；仅使用官方目录正式包。测试版不能覆盖，请勿卸载或清除数据。"
 
 @Stable
 internal class UpdateBackupActionsState(
@@ -37,10 +37,6 @@ internal class UpdateBackupActionsState(
         internal set
 }
 
-@Composable
-internal fun rememberUpdateBackupActionsState(): UpdateBackupActionsState =
-    remember { UpdateBackupActionsState() }
-
 /** Feedback remains page-owned even while a lazy list has disposed the visible card. */
 @Composable
 internal fun rememberUpdateBackupActionsContent(
@@ -50,9 +46,8 @@ internal fun rememberUpdateBackupActionsContent(
     compact: Boolean = false,
     buttonContainerColor: Color = ink.copy(alpha = 0.08f),
     buttonBorderColor: Color = muted.copy(alpha = 0.24f),
-    enabled: Boolean = true,
 ): @Composable () -> Unit {
-    val state = rememberUpdateBackupActionsState()
+    val state = remember { UpdateBackupActionsState() }
     return {
         UpdateBackupActionsSection(
             modifier = modifier,
@@ -62,7 +57,6 @@ internal fun rememberUpdateBackupActionsContent(
             compact = compact,
             buttonContainerColor = buttonContainerColor,
             buttonBorderColor = buttonBorderColor,
-            enabled = enabled,
         )
     }
 }
@@ -70,13 +64,12 @@ internal fun rememberUpdateBackupActionsContent(
 @Composable
 internal fun UpdateBackupActionsSection(
     modifier: Modifier = Modifier,
-    state: UpdateBackupActionsState = rememberUpdateBackupActionsState(),
+    state: UpdateBackupActionsState = remember { UpdateBackupActionsState() },
     ink: Color = MaterialTheme.colorScheme.onSurface,
     muted: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     compact: Boolean = false,
     buttonContainerColor: Color = ink.copy(alpha = 0.08f),
     buttonBorderColor: Color = muted.copy(alpha = 0.24f),
-    enabled: Boolean = true,
 ) {
     val context = LocalContext.current
     val copyToClipboard: (String, String) -> Unit = { label, text ->
@@ -97,23 +90,18 @@ internal fun UpdateBackupActionsSection(
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
     }
-    Column(
-        modifier.testTag("update_backup_downloads"),
-        verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp),
-    ) {
-        if (!compact) {
-            Text(
-                text = "备用下载",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = ink,
-            )
-            Text(
-                text = "GitHub 无法连接时，可通过蓝奏云下载。",
-                style = MaterialTheme.typography.bodySmall,
-                color = muted,
-            )
-        }
+    Column(modifier.testTag("update_backup_downloads"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+            text = "备用下载",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = ink,
+        )
+        Text(
+            text = "GitHub 无法连接时，可通过蓝奏云下载。",
+            style = MaterialTheme.typography.bodySmall,
+            color = muted,
+        )
         UpdateActionButton(
             label = "蓝奏云",
             onClick = {
@@ -132,7 +120,6 @@ internal fun UpdateBackupActionsSection(
                     else -> "无法打开或复制，请手动使用下方链接。"
                 }
             },
-            enabled = enabled,
             modifier = Modifier.fillMaxWidth().testTag("update_backup_lanzou"),
             containerColor = buttonContainerColor,
             borderColor = buttonBorderColor,
