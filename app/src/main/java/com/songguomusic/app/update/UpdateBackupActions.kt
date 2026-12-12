@@ -10,8 +10,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -22,9 +24,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.songguomusic.app.ui.theme.SongText as Text
+import kotlinx.coroutines.delay
 
 private const val BACKUP_DOWNLOAD_NOTICE =
     "网页下载不经过 App 内校验；仅使用官方目录正式包。测试版不能覆盖，请勿卸载或清除数据。"
+private const val TRANSIENT_FEEDBACK_DURATION_MS = 4_000L
 
 @Stable
 internal class UpdateBackupActionsState(
@@ -35,6 +39,41 @@ internal class UpdateBackupActionsState(
         internal set
     var showManualShareText by mutableStateOf(initialShowManualShareText)
         internal set
+    var feedbackAutoClear by mutableStateOf(false)
+        internal set
+    var transientFeedbackToken by mutableIntStateOf(0)
+        internal set
+
+    internal fun recordOutcome(outcome: BackupOpenOutcome) {
+        transientFeedbackToken++
+        showManualShareText = outcome.result == BackupActionResult.UNAVAILABLE
+        feedbackAutoClear = outcome.result == BackupActionResult.OPENED && outcome.extractionCodeCopied
+        feedback = when {
+            feedbackAutoClear -> "已复制提取码 $UPDATE_BACKUP_EXTRACTION_CODE，正在打开蓝奏云…"
+            outcome.result == BackupActionResult.OPENED -> null
+            outcome.result == BackupActionResult.COPIED ->
+                "无法打开浏览器，蓝奏云链接和提取码已复制。"
+            else -> "无法打开或复制，请手动使用下方链接。"
+        }
+    }
+
+    internal fun clearTransientFeedbackIfMatching(token: Int) {
+        if (feedbackAutoClear && transientFeedbackToken == token) {
+            feedback = null
+            feedbackAutoClear = false
+        }
+    }
+}
+
+@Composable
+private fun AutoClearTransientBackupFeedback(state: UpdateBackupActionsState) {
+    val token = state.transientFeedbackToken
+    val shouldAutoClear = state.feedback != null && state.feedbackAutoClear
+    LaunchedEffect(shouldAutoClear, token) {
+        if (!shouldAutoClear) return@LaunchedEffect
+        delay(TRANSIENT_FEEDBACK_DURATION_MS)
+        state.clearTransientFeedbackIfMatching(token)
+    }
 }
 
 /** Feedback remains page-owned even while a lazy list has disposed the visible card. */
@@ -48,6 +87,7 @@ internal fun rememberUpdateBackupActionsContent(
     buttonBorderColor: Color = muted.copy(alpha = 0.24f),
 ): @Composable () -> Unit {
     val state = remember { UpdateBackupActionsState() }
+    AutoClearTransientBackupFeedback(state)
     return {
         UpdateBackupActionsSection(
             modifier = modifier,
@@ -57,6 +97,7 @@ internal fun rememberUpdateBackupActionsContent(
             compact = compact,
             buttonContainerColor = buttonContainerColor,
             buttonBorderColor = buttonBorderColor,
+            autoClearTransientFeedback = false,
         )
     }
 }
@@ -70,7 +111,11 @@ internal fun UpdateBackupActionsSection(
     compact: Boolean = false,
     buttonContainerColor: Color = ink.copy(alpha = 0.08f),
     buttonBorderColor: Color = muted.copy(alpha = 0.24f),
+    autoClearTransientFeedback: Boolean = true,
 ) {
+    if (autoClearTransientFeedback) {
+        AutoClearTransientBackupFeedback(state)
+    }
     val context = LocalContext.current
     val copyToClipboard: (String, String) -> Unit = { label, text ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -105,20 +150,13 @@ internal fun UpdateBackupActionsSection(
         UpdateActionButton(
             label = "蓝奏云",
             onClick = {
-                val outcome = UpdateBackupPolicy.openWithExtractionCode(
-                    openExternal = openExternal,
-                    copyLink = copyLink,
-                    copyExtractionCode = copyCode,
+                state.recordOutcome(
+                    UpdateBackupPolicy.openWithExtractionCode(
+                        openExternal = openExternal,
+                        copyLink = copyLink,
+                        copyExtractionCode = copyCode,
+                    ),
                 )
-                state.showManualShareText = outcome.result == BackupActionResult.UNAVAILABLE
-                state.feedback = when {
-                    outcome.result == BackupActionResult.OPENED && outcome.extractionCodeCopied ->
-                        "已复制提取码 $UPDATE_BACKUP_EXTRACTION_CODE，正在打开蓝奏云…"
-                    outcome.result == BackupActionResult.OPENED -> null
-                    outcome.result == BackupActionResult.COPIED ->
-                        "无法打开浏览器，蓝奏云链接和提取码已复制。"
-                    else -> "无法打开或复制，请手动使用下方链接。"
-                }
             },
             modifier = Modifier.fillMaxWidth().testTag("update_backup_lanzou"),
             containerColor = buttonContainerColor,
