@@ -87,6 +87,13 @@ internal fun catalogLoadAllStallReason(
         if (serverClaimsMore && (merged.nextOffset == null || (!retryingExistingOffset && offset > 0 && merged.items.size <= previousCount))) {
             return "分页未返回新增歌曲，未能确认已加载全部歌曲"
         }
+        val emptyBeforeKnownTotal = total != null &&
+            offset < total &&
+            merged.items.size < total &&
+            (page.items.isEmpty() || (!retryingExistingOffset && offset > 0 && merged.items.size <= previousCount))
+        if (emptyBeforeKnownTotal) {
+            return "分页未返回新增歌曲，未能确认已加载全部歌曲"
+        }
     }
     val mergedNext = merged.nextOffset
     if (mergedNext != null && mergedNext <= offset) {
@@ -125,23 +132,31 @@ internal fun <T> mergeCatalogSectionPage(
     page: CatalogPage<T>,
     requestedOffset: Int,
     key: (T) -> String,
+    checkInheritedTotalOnEmpty: Boolean = false,
 ): CatalogSectionState<T> {
     val incoming = page.items.distinctBy(key)
     val existing = if (requestedOffset == 0) emptyList() else previous.items
     val seen = existing.mapTo(hashSetOf(), key)
     val additions = incoming.filter { seen.add(key(it)) }
+    val mergedItems = existing + additions
     val resolvedTotal = page.total?.takeIf { it >= 0 } ?: previous.total
     val pageNext = page.nextOffset
     val serverClaimsMore = pageNext != null && (resolvedTotal == null || pageNext < resolvedTotal)
+    val emptyBeforeKnownTotal = checkInheritedTotalOnEmpty &&
+        additions.isEmpty() &&
+        resolvedTotal != null &&
+        requestedOffset < resolvedTotal &&
+        mergedItems.size < resolvedTotal
     val stalledReason = page.stalledReason?.takeIf(String::isNotBlank) ?: when {
         serverClaimsMore && pageNext <= requestedOffset -> "分页游标停滞，未能确认已加载全部歌曲"
         serverClaimsMore && additions.isEmpty() -> "分页未返回新增歌曲，未能确认已加载全部歌曲"
+        emptyBeforeKnownTotal -> "分页未返回新增歌曲，未能确认已加载全部歌曲"
         else -> null
     }
     // Empty or repeated pages cannot produce an endless "load more" loop, even with a bad cursor.
     val next = pageNext?.takeIf { stalledReason == null && it > requestedOffset && additions.isNotEmpty() }
     return CatalogSectionState(
-        items = existing + additions,
+        items = mergedItems,
         initialized = true,
         nextOffset = next,
         total = resolvedTotal,
@@ -213,7 +228,15 @@ internal class CatalogLoadedPages<T>(private val keyOf: (T) -> String) {
         while (true) {
             val loaded = pages[offset] ?: break
             reachable += offset
-            merged = mergeCatalogSectionPage(merged, loaded.page, offset, keyOf)
+            val checkInheritedTotalOnEmpty = loaded.request.source == MusicSource.NETEASE &&
+                (loaded.request.kind == CatalogMetadataKind.ARTIST_SONGS || loaded.request.kind == CatalogMetadataKind.ALBUM_SONGS)
+            merged = mergeCatalogSectionPage(
+                previous = merged,
+                page = loaded.page,
+                requestedOffset = offset,
+                key = keyOf,
+                checkInheritedTotalOnEmpty = checkInheritedTotalOnEmpty,
+            )
             val next = merged.nextOffset?.takeIf { total == null || it < total }
             merged = merged.copy(nextOffset = next)
             if (next == null || next !in pages) break
@@ -326,6 +349,9 @@ internal suspend fun runGuardedPlayNextBatch(
     isCurrent: () -> Boolean,
     resolve: suspend (Song) -> Song?,
     commit: (List<Song>) -> Unit,
+    isRouteCurrent: () -> Boolean = { true },
+    onNotice: (message: String, failure: Boolean) -> Unit = { _, _ -> },
+    onCompleted: () -> Unit = {},
 ): GuardedPlayNextBatchOutcome {
     if (tracks.isEmpty() || !isCurrent()) {
         return GuardedPlayNextBatchOutcome(discarded = true, total = tracks.size, committed = 0)
@@ -359,11 +385,13 @@ internal suspend fun runGuardedPlayNextBatch(
         return GuardedPlayNextBatchOutcome(discarded = true, total = tracks.size, committed = 0)
     }
     if (ready.isEmpty()) {
+        val message = "所选歌曲暂时无法播放，未加入下一首"
+        onNotice(message, true)
         return GuardedPlayNextBatchOutcome(
             discarded = false,
             total = tracks.size,
             committed = 0,
-            message = "所选歌曲暂时无法播放，未加入下一首",
+            message = message,
             failure = true,
         )
     }
@@ -372,11 +400,18 @@ internal suspend fun runGuardedPlayNextBatch(
         return GuardedPlayNextBatchOutcome(discarded = true, total = tracks.size, committed = 0)
     }
     commit(ready.toList())
+    // Synchronous commit increments PlayerController's playback intent epoch itself, so post-commit
+    // feedback must check only whether this page route is still active rather than the pre-commit guard.
+    if (!isRouteCurrent()) {
+        return GuardedPlayNextBatchOutcome(discarded = true, total = tracks.size, committed = ready.size)
+    }
     val message = if (ready.size == tracks.size) {
         "已将 ${ready.size} 首歌曲按原顺序设为下一首"
     } else {
         "已按原顺序加入下一首 ${ready.size}/${tracks.size} 首，其余歌曲暂时无法播放"
     }
+    onNotice(message, false)
+    if (ready.size == tracks.size) onCompleted()
     return GuardedPlayNextBatchOutcome(
         discarded = false,
         total = tracks.size,
@@ -883,29 +918,30 @@ abstract class CatalogViewModel(
         if (tracks.isEmpty() || _batchBusy.value || _playbackBusy.value) return
         val revision = routeRevision
         val guard = player.captureHistoryPlaybackGuard()
-        fun current() = routeRevision == revision && player.isHistoryPlaybackGuardCurrent(guard)
+        fun routeCurrent() = routeRevision == revision
+        fun playbackCurrent() = routeCurrent() && player.isHistoryPlaybackGuardCurrent(guard)
         _batchBusy.value = true
         viewModelScope.launch {
             try {
-                val outcome = runGuardedPlayNextBatch(
+                runGuardedPlayNextBatch(
                     tracks = tracks,
-                    isCurrent = ::current,
+                    isCurrent = ::playbackCurrent,
                     resolve = { song -> remoteMusic.resolvePlayback(song).song },
                     commit = player::playNextBatch,
+                    isRouteCurrent = ::routeCurrent,
+                    onNotice = { message, failure ->
+                        _notice.value = message
+                        AppNoticeCenter.post(
+                            if (failure) "所选歌曲暂时无法播放" else message,
+                            failure = failure,
+                        )
+                    },
+                    onCompleted = onCompleted,
                 )
-                if (outcome.discarded || !current()) return@launch
-                outcome.message?.let { message ->
-                    _notice.value = message
-                    AppNoticeCenter.post(
-                        if (outcome.failure) "所选歌曲暂时无法播放" else message,
-                        failure = outcome.failure,
-                    )
-                }
-                if (!outcome.failure && outcome.committed == outcome.total) onCompleted()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                if (current()) {
+                if (playbackCurrent()) {
                     _notice.value = "批量加入下一首未完成，请查看当前队列"
                     AppNoticeCenter.post("批量加入下一首未完成", failure = true)
                 }
