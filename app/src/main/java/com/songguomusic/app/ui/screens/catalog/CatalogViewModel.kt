@@ -79,7 +79,17 @@ internal fun catalogLoadAllStallReason(
     page?.stalledReason?.takeIf(String::isNotBlank)?.let { return it }
     val total = merged.total
     if (page != null) {
-        val pageNext = page.nextOffset
+        val rawCount = (page.rawItemCount ?: page.items.size).coerceAtLeast(0)
+        val inheritedNextLong = offset.coerceAtLeast(0).toLong() + rawCount
+        val inheritedNext = if (
+            page.nextOffset == null &&
+            !page.paginationExplicitlyEnded &&
+            total != null &&
+            rawCount > 0 &&
+            inheritedNextLong < total &&
+            inheritedNextLong <= Int.MAX_VALUE
+        ) inheritedNextLong.toInt() else null
+        val pageNext = page.nextOffset ?: inheritedNext
         val serverClaimsMore = pageNext != null && (total == null || pageNext < total)
         if (serverClaimsMore && pageNext <= offset) {
             return "分页游标停滞，未能确认已加载全部歌曲"
@@ -87,7 +97,8 @@ internal fun catalogLoadAllStallReason(
         if (serverClaimsMore && (merged.nextOffset == null || (!retryingExistingOffset && offset > 0 && merged.items.size <= previousCount))) {
             return "分页未返回新增歌曲，未能确认已加载全部歌曲"
         }
-        val emptyBeforeKnownTotal = total != null &&
+        val emptyBeforeKnownTotal = !page.paginationExplicitlyEnded &&
+            total != null &&
             offset < total &&
             merged.items.size < total &&
             (page.items.isEmpty() || (!retryingExistingOffset && offset > 0 && merged.items.size <= previousCount))
@@ -132,7 +143,7 @@ internal fun <T> mergeCatalogSectionPage(
     page: CatalogPage<T>,
     requestedOffset: Int,
     key: (T) -> String,
-    checkInheritedTotalOnEmpty: Boolean = false,
+    checkInheritedTotal: Boolean = false,
 ): CatalogSectionState<T> {
     val incoming = page.items.distinctBy(key)
     val existing = if (requestedOffset == 0) emptyList() else previous.items
@@ -140,21 +151,33 @@ internal fun <T> mergeCatalogSectionPage(
     val additions = incoming.filter { seen.add(key(it)) }
     val mergedItems = existing + additions
     val resolvedTotal = page.total?.takeIf { it >= 0 } ?: previous.total
-    val pageNext = page.nextOffset
-    val serverClaimsMore = pageNext != null && (resolvedTotal == null || pageNext < resolvedTotal)
-    val emptyBeforeKnownTotal = checkInheritedTotalOnEmpty &&
+    val rawCount = (page.rawItemCount ?: page.items.size).coerceAtLeast(0)
+    val nextCandidateLong = requestedOffset.coerceAtLeast(0).toLong() + rawCount
+    val inheritedNext = if (
+        checkInheritedTotal &&
+        page.nextOffset == null &&
+        !page.paginationExplicitlyEnded &&
+        resolvedTotal != null &&
+        rawCount > 0 &&
+        nextCandidateLong < resolvedTotal &&
+        nextCandidateLong <= Int.MAX_VALUE
+    ) nextCandidateLong.toInt() else null
+    val effectivePageNext = page.nextOffset ?: inheritedNext
+    val serverClaimsMore = effectivePageNext != null && (resolvedTotal == null || effectivePageNext < resolvedTotal)
+    val emptyBeforeKnownTotal = checkInheritedTotal &&
+        !page.paginationExplicitlyEnded &&
         additions.isEmpty() &&
         resolvedTotal != null &&
         requestedOffset < resolvedTotal &&
         mergedItems.size < resolvedTotal
     val stalledReason = page.stalledReason?.takeIf(String::isNotBlank) ?: when {
-        serverClaimsMore && pageNext <= requestedOffset -> "分页游标停滞，未能确认已加载全部歌曲"
+        serverClaimsMore && effectivePageNext <= requestedOffset -> "分页游标停滞，未能确认已加载全部歌曲"
         serverClaimsMore && additions.isEmpty() -> "分页未返回新增歌曲，未能确认已加载全部歌曲"
         emptyBeforeKnownTotal -> "分页未返回新增歌曲，未能确认已加载全部歌曲"
         else -> null
     }
     // Empty or repeated pages cannot produce an endless "load more" loop, even with a bad cursor.
-    val next = pageNext?.takeIf { stalledReason == null && it > requestedOffset && additions.isNotEmpty() }
+    val next = effectivePageNext?.takeIf { stalledReason == null && it > requestedOffset && additions.isNotEmpty() }
     return CatalogSectionState(
         items = mergedItems,
         initialized = true,
@@ -228,14 +251,14 @@ internal class CatalogLoadedPages<T>(private val keyOf: (T) -> String) {
         while (true) {
             val loaded = pages[offset] ?: break
             reachable += offset
-            val checkInheritedTotalOnEmpty = loaded.request.source == MusicSource.NETEASE &&
+            val checkInheritedTotal = loaded.request.source == MusicSource.NETEASE &&
                 (loaded.request.kind == CatalogMetadataKind.ARTIST_SONGS || loaded.request.kind == CatalogMetadataKind.ALBUM_SONGS)
             merged = mergeCatalogSectionPage(
                 previous = merged,
                 page = loaded.page,
                 requestedOffset = offset,
                 key = keyOf,
-                checkInheritedTotalOnEmpty = checkInheritedTotalOnEmpty,
+                checkInheritedTotal = checkInheritedTotal,
             )
             val next = merged.nextOffset?.takeIf { total == null || it < total }
             merged = merged.copy(nextOffset = next)

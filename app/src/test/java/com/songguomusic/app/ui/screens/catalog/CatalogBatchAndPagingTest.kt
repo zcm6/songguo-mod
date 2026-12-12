@@ -560,4 +560,92 @@ class CatalogBatchAndPagingTest {
         assertNull(state.stalledOffset)
         assertTrue(state.isPaginationComplete)
     }
+
+    @Test
+    fun neteaseNonEmptyShortPageMissingTotalAndMoreContinuesFromRawOffsetAndHandlesRetry() = runBlocking {
+        val json = Json { ignoreUnknownKeys = true }
+        fun songsRows(ids: Iterable<Int>): String = ids.joinToString(",") { id ->
+            """{"id":$id,"name":"Song $id","ar":[{"id":1,"name":"Artist"}],"al":{"id":10,"name":"Album"},"dt":180000}"""
+        }
+        val page0Json = """{"code":200,"more":true,"total":90,"songs":[${songsRows(1..30)}]}"""
+        // Non-empty short page (10 raw rows, including 1 duplicate id=30) missing both `more` and `total`.
+        // Continuation cursor must advance by rawItemCount (30 + 10 = 40), not deduplicated additions (9).
+        val shortPageMissingFieldsJson = """{"code":200,"songs":[${songsRows(listOf(30) + (31..39).toList())}]}"""
+        val page40Json = """{"code":200,"more":true,"total":90,"songs":[${songsRows(40..69)}]}"""
+        val page70Json = """{"code":200,"more":false,"total":90,"songs":[${songsRows(70..89)}]}"""
+
+        val parsedPage0 = parseNeteaseArtistSongs(json.parseToJsonElement(page0Json).jsonObject, offset = 0, limit = 30, json = json)
+        val parsedShort = parseNeteaseArtistSongs(json.parseToJsonElement(shortPageMissingFieldsJson).jsonObject, offset = 30, limit = 30, json = json)
+        assertNull(parsedShort.nextOffset)
+        assertNull(parsedShort.total)
+        assertEquals(10, parsedShort.rawItemCount)
+        assertFalse(parsedShort.paginationExplicitlyEnded)
+
+        // Feed page 0 and non-empty short page 1 -> must NOT complete early; must advance nextOffset to 40.
+        val pages = CatalogLoadedPages<Song>(Song::platformRowKey)
+        var state = pages.record(artistSongsRequest(0), parsedPage0, CatalogSectionState())
+        state = pages.record(artistSongsRequest(30), parsedShort, state)
+        assertEquals(39, state.items.size)
+        assertEquals(90, state.total)
+        assertEquals("Short page must advance cursor by rawItemCount (30 + 10 = 40)", 40, state.nextOffset)
+        assertNull(state.stalledReason)
+        assertFalse("Short page under inherited total=90 must never report Complete", state.isPaginationComplete)
+
+        // First loadAll: offset 40 fails transiently -> must return retryable Incomplete retaining all 39 loaded songs.
+        val attempts = mutableListOf<Pair<Int, Boolean>>()
+        val failedAt40 = runCatalogLoadAll(
+            isOwnerCurrent = { true },
+            readState = { state },
+            writeState = { state = it },
+            fetchPage = { offset, force ->
+                attempts += offset to force
+                if (offset == 40) throw IllegalStateException("临时网络波动")
+                error("Unexpected offset $offset")
+            },
+            recordPage = { offset, page, previous ->
+                pages.record(artistSongsRequest(offset), page, previous)
+            },
+        )
+        assertEquals(listOf(40 to false), attempts)
+        assertTrue(failedAt40 is CatalogLoadAllResult.Incomplete)
+        assertEquals(39, (failedAt40 as CatalogLoadAllResult.Incomplete).loadedSongs.size)
+        assertEquals(40, state.retryOffset)
+        assertFalse(state.isPaginationComplete)
+
+        // Second loadAll: retries offset 40 (force=true), then 70 (more=false -> explicitly ended) -> Complete with all 89 unique tracks.
+        val completed = runCatalogLoadAll(
+            isOwnerCurrent = { true },
+            readState = { state },
+            writeState = { state = it },
+            fetchPage = { offset, force ->
+                attempts += offset to force
+                val raw = when (offset) {
+                    40 -> page40Json
+                    70 -> page70Json
+                    else -> error("Unexpected offset $offset")
+                }
+                parseNeteaseArtistSongs(json.parseToJsonElement(raw).jsonObject, offset, 30, json) to true
+            },
+            recordPage = { offset, page, previous ->
+                pages.record(artistSongsRequest(offset), page, previous)
+            },
+        )
+        assertEquals(listOf(40 to false, 40 to true, 70 to false), attempts)
+        assertTrue(completed is CatalogLoadAllResult.Complete)
+        assertEquals((1L..89L).toList(), (completed as CatalogLoadAllResult.Complete).songs.map(Song::id))
+        assertNull(state.nextOffset)
+        assertNull(state.stalledReason)
+        assertTrue(state.isPaginationComplete)
+
+        // Explicitly ended short page (`more=false`) must finish as Complete without inventing a continuation cursor.
+        val explicitEndJson = """{"code":200,"more":false,"songs":[${songsRows(31..40)}]}"""
+        val explicitPages = CatalogLoadedPages<Song>(Song::platformRowKey)
+        var explicitState = explicitPages.record(artistSongsRequest(0), parsedPage0, CatalogSectionState())
+        val parsedExplicitEnd = parseNeteaseArtistSongs(json.parseToJsonElement(explicitEndJson).jsonObject, offset = 30, limit = 30, json = json)
+        assertTrue(parsedExplicitEnd.paginationExplicitlyEnded)
+        explicitState = explicitPages.record(artistSongsRequest(30), parsedExplicitEnd, explicitState)
+        assertNull(explicitState.nextOffset)
+        assertNull(explicitState.stalledReason)
+        assertTrue(explicitState.isPaginationComplete)
+    }
 }
