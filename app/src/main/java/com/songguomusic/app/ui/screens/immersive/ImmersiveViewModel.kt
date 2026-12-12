@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.songguomusic.app.data.db.PlaylistSongEntity
 import com.songguomusic.app.data.model.LyricDocument
 import com.songguomusic.app.data.download.SongDownloadRepository
 import com.songguomusic.app.data.model.MusicSource
@@ -102,6 +103,96 @@ internal fun playingStagePlaylistIndex(catalog: List<ImmersivePlaylist>, source:
 
 internal fun stageCatalogNeedsRefresh(nowMs: Long, loadedAtMs: Long?): Boolean =
     loadedAtMs == null || nowMs < loadedAtMs || nowMs - loadedAtMs >= 300_000L
+
+internal data class LocalStagePlaylistCounts(
+    val counts: Map<Long, Int>,
+    val mediaStoreReadable: Boolean,
+) {
+    fun countFor(playlistId: Long): Int? = when {
+        mediaStoreReadable -> counts[playlistId] ?: 0
+        else -> counts[playlistId]?.takeIf { it > 0 }
+    }
+}
+
+internal fun resolveLocalStagePlaylistSongs(
+    playlistSongIds: List<Long>,
+    mediaStoreResult: Result<List<Song>>,
+    completedDownloadedSongs: List<Song>,
+    canReadMediaStore: Boolean = true,
+): List<Song> {
+    if (playlistSongIds.isEmpty()) return emptyList()
+    val downloadedById = com.songguomusic.app.ui.screens.playlist.mergeLocalPlaylistSongsById(
+        mediaStoreSongs = emptyList(),
+        completedDownloadedSongs = completedDownloadedSongs,
+    )
+    val effectiveMediaStore = if (canReadMediaStore) mediaStoreResult else Result.failure(SecurityException())
+    val mediaStoreSongs = effectiveMediaStore.getOrElse { error ->
+        if (error is SecurityException && playlistSongIds.any(downloadedById::containsKey)) {
+            emptyList()
+        } else {
+            throw error
+        }
+    }
+    val byId = com.songguomusic.app.ui.screens.playlist.mergeLocalPlaylistSongsById(
+        mediaStoreSongs = mediaStoreSongs,
+        completedDownloadedSongs = completedDownloadedSongs,
+    )
+    return playlistSongIds.mapNotNull(byId::get)
+}
+
+internal fun resolveLocalStagePlaylistCounts(
+    mediaStoreResult: Result<List<Song>>?,
+    completedDownloadedSongs: List<Song>,
+    favorites: Set<Long>,
+    memberships: List<PlaylistSongEntity>,
+    canReadMediaStore: Boolean = true,
+): LocalStagePlaylistCounts? {
+    val effectiveResult = if (canReadMediaStore) mediaStoreResult else Result.failure(SecurityException())
+    if (effectiveResult == null) return null
+    val mediaStoreSongs = effectiveResult.getOrNull()
+    if (mediaStoreSongs != null) {
+        val mergedIds = com.songguomusic.app.ui.screens.playlist.mergeLocalPlaylistSongsById(
+            mediaStoreSongs = mediaStoreSongs,
+            completedDownloadedSongs = completedDownloadedSongs,
+        ).keys
+        return LocalStagePlaylistCounts(
+            counts = readableLocalPlaylistCounts(mergedIds, favorites, memberships),
+            mediaStoreReadable = true,
+        )
+    }
+    val error = effectiveResult.exceptionOrNull()
+    if (error !is SecurityException || completedDownloadedSongs.isEmpty()) return null
+    val downloadedIds = com.songguomusic.app.ui.screens.playlist.mergeLocalPlaylistSongsById(
+        mediaStoreSongs = emptyList(),
+        completedDownloadedSongs = completedDownloadedSongs,
+    ).keys
+    val safCounts = readableLocalPlaylistCounts(downloadedIds, favorites, memberships)
+        .filterValues { it > 0 }
+    return safCounts.takeIf { it.isNotEmpty() }?.let {
+        LocalStagePlaylistCounts(counts = it, mediaStoreReadable = false)
+    }
+}
+
+internal fun observeLocalStagePlaylistCounts(
+    canReadMediaStore: () -> Boolean,
+    mediaStoreSongs: Flow<Result<List<Song>>>,
+    completedDownloadedSongs: Flow<List<Song>>,
+    favorites: Flow<Set<Long>>,
+    memberships: Flow<List<PlaylistSongEntity>>,
+): Flow<LocalStagePlaylistCounts?> = combine(
+    mediaStoreSongs,
+    completedDownloadedSongs,
+    favorites,
+    memberships,
+) { result, downloaded, favs, members ->
+    resolveLocalStagePlaylistCounts(
+        mediaStoreResult = result,
+        completedDownloadedSongs = downloaded,
+        favorites = favs,
+        memberships = members,
+        canReadMediaStore = canReadMediaStore(),
+    )
+}
 
 data class StagePlaylistDetail(
     val playlist: ImmersivePlaylist,
@@ -291,17 +382,21 @@ class ImmersiveViewModel @Inject constructor(
     private val browsingSelection = mineLayout.sourceSwitcherSelection
         .map(::StageBrowsingSelection).stateIn(viewModelScope, SharingStarted.Eagerly, null)
     val selectedSource = browsingSelection.map { it?.key }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
-    private val localCounts = combine(active, shelf, browsingSelection) { visible, open, selection ->
-        visible && open && selection != null && (selection.key == null || browsingBuiltinSource(selection.key) == MusicSource.LOCAL)
+    private val localCounts = combine(active, shelf, browsingSelection, foreground) { visible, open, selection, inForeground ->
+        visible && open && inForeground && selection != null && (selection.key == null || browsingBuiltinSource(selection.key) == MusicSource.LOCAL)
     }.distinctUntilChanged().flatMapLatest { needed ->
-        if (!needed || !music.canReadSongs) return@flatMapLatest flowOf(null)
-        val visibleIds = music.observeSongs().map { result -> result.getOrNull()?.mapTo(HashSet(), Song::id) }
-        combine(visibleIds, local.favoriteIdsForUi, local.playlistMemberships) { ids, favorites, memberships ->
-            ids?.let { readableLocalPlaylistCounts(it, favorites, memberships) }
-        }.onStart { emit(null) }
+        if (!needed) return@flatMapLatest flowOf(null)
+        viewModelScope.launch { runCatching { downloadRepository.refreshCompletedFileAvailability() } }
+        observeLocalStagePlaylistCounts(
+            canReadMediaStore = { music.canReadSongs },
+            mediaStoreSongs = if (music.canReadSongs) music.observeSongs() else flowOf(Result.failure(SecurityException())),
+            completedDownloadedSongs = downloadRepository.completedPlayableSongs,
+            favorites = local.favoriteIdsForUi,
+            memberships = local.playlistMemberships,
+        ).onStart { emit(null) }
     }.flowOn(Dispatchers.Default)
     private val localCatalog = combine(local.playlists, localCounts) { lists, counts ->
-        fun subtitle(id: Long, fallback: String) = counts?.let { "${it[id] ?: 0} 首" } ?: fallback
+        fun subtitle(id: Long, fallback: String) = counts?.countFor(id)?.let { "$it 首" } ?: fallback
         listOf(ImmersivePlaylist("local:$FAVORITES_PLAYLIST_ID", "我喜欢的音乐", subtitle(FAVORITES_PLAYLIST_ID, "本地收藏"),
             localId = FAVORITES_PLAYLIST_ID, source = MusicSource.LOCAL)) + lists.map {
             ImmersivePlaylist("local:${it.id}", it.name, subtitle(it.id, "本地歌单"), localId = it.id, source = MusicSource.LOCAL)
@@ -558,22 +653,23 @@ class ImmersiveViewModel @Inject constructor(
             try {
                 val rows = when {
                     item.localId != null -> local.observeSongIds(item.localId).flatMapLatest { ids ->
-                        if (ids.isEmpty()) flowOf(emptyList()) else combine(
-                            music.observeSongs(checkMediaChanges = false),
-                            downloadRepository.completedPlayableSongs,
-                        ) { result, downloaded ->
-                            val mediaStoreSongs = result.getOrElse { error ->
-                                if (error is SecurityException && downloaded.isNotEmpty() && ids.any { id -> downloaded.any { it.id == id } }) {
-                                    emptyList()
-                                } else {
-                                    throw error
-                                }
+                        if (ids.isEmpty()) flowOf(emptyList()) else {
+                            val mediaStoreFlow = if (music.canReadSongs) {
+                                music.observeSongs(checkMediaChanges = false)
+                            } else {
+                                flowOf(Result.failure(SecurityException()))
                             }
-                            val byId = com.songguomusic.app.ui.screens.playlist.mergeLocalPlaylistSongsById(
-                                mediaStoreSongs = mediaStoreSongs,
-                                completedDownloadedSongs = downloaded,
-                            )
-                            ids.mapNotNull(byId::get)
+                            combine(
+                                mediaStoreFlow,
+                                downloadRepository.completedPlayableSongs,
+                            ) { result, downloaded ->
+                                resolveLocalStagePlaylistSongs(
+                                    playlistSongIds = ids,
+                                    mediaStoreResult = result,
+                                    completedDownloadedSongs = downloaded,
+                                    canReadMediaStore = music.canReadSongs,
+                                )
+                            }
                         }
                     }.flowOn(Dispatchers.Default)
                     item.neteaseId != null -> flowOf(netease.loadPlaylistSongs(item.neteaseId).second)

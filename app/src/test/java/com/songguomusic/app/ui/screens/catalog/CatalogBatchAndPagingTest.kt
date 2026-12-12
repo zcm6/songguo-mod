@@ -3,9 +3,13 @@ package com.songguomusic.app.ui.screens.catalog
 import com.songguomusic.app.data.model.CatalogPage
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.remote.catalog.CatalogMetadataChange
 import com.songguomusic.app.data.remote.catalog.CatalogMetadataKind
+import com.songguomusic.app.data.remote.catalog.parseNeteaseArtistSongs
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -229,5 +233,170 @@ class CatalogBatchAndPagingTest {
         assertEquals("分页游标停滞，未能确认已加载全部歌曲", stalled.stalledReason)
         assertEquals(30, stalled.stalledOffset)
         assertFalse(stalled.isPaginationComplete)
+    }
+
+    @Test
+    fun neteaseEmptyPageJsonWithMoreTrueFlowsIntoStallAndIncompleteLoadAll() = runBlocking {
+        val json = Json { ignoreUnknownKeys = true }
+        val page0Json = """
+            {
+              "code": 200,
+              "more": true,
+              "total": 90,
+              "songs": [
+                {"id": 101, "name": "Song 101", "ar": [{"id": 1, "name": "Artist"}], "al": {"id": 10, "name": "Album"}, "dt": 180000},
+                {"id": 102, "name": "Song 102", "ar": [{"id": 1, "name": "Artist"}], "al": {"id": 10, "name": "Album"}, "dt": 180000}
+              ]
+            }
+        """.trimIndent()
+        val emptyStalledPageJson = """{"code":200,"more":true,"total":90,"songs":[]}"""
+        val recoveredPageJson = """
+            {
+              "code": 200,
+              "more": false,
+              "total": 31,
+              "songs": [
+                {"id": 103, "name": "Song 103", "ar": [{"id": 1, "name": "Artist"}], "al": {"id": 10, "name": "Album"}, "dt": 180000}
+              ]
+            }
+        """.trimIndent()
+
+        val pages = CatalogLoadedPages<Song>(Song::platformRowKey)
+        val parsedPage0 = parseNeteaseArtistSongs(json.parseToJsonElement(page0Json).jsonObject, offset = 0, limit = 30, json = json)
+        var state = pages.record(artistSongsRequest(0), parsedPage0, CatalogSectionState())
+        assertEquals(2, state.nextOffset)
+        assertFalse(state.isPaginationComplete)
+
+        val parsedEmpty = parseNeteaseArtistSongs(json.parseToJsonElement(emptyStalledPageJson).jsonObject, offset = 30, limit = 30, json = json)
+        assertFalse("Provider must surface stalledReason on empty more=true page", parsedEmpty.stalledReason.isNullOrBlank())
+        assertNull(parsedEmpty.nextOffset)
+
+        // Feed real parsed empty page at offset 30 (simulating page 1 of a 30-item first page).
+        val page0Full = CatalogPage(items = parsedPage0.items, nextOffset = 30, total = 90)
+        val pagesFrom30 = CatalogLoadedPages<Song>(Song::platformRowKey)
+        state = pagesFrom30.record(artistSongsRequest(0), page0Full, CatalogSectionState())
+        state = pagesFrom30.record(artistSongsRequest(30), parsedEmpty, state)
+        assertNull(state.nextOffset)
+        assertNotNull(state.stalledReason)
+        assertEquals(30, state.stalledOffset)
+        assertFalse("Stalled empty page must never report pagination complete", state.isPaginationComplete)
+
+        // Trigger loadAll while server still returns empty more=true JSON -> must return Incomplete and retain retry offset 30.
+        val attempted = mutableListOf<Pair<Int, Boolean>>()
+        val incomplete = runCatalogLoadAll(
+            isOwnerCurrent = { true },
+            readState = { state },
+            writeState = { state = it },
+            fetchPage = { offset, force ->
+                attempted += offset to force
+                parseNeteaseArtistSongs(json.parseToJsonElement(emptyStalledPageJson).jsonObject, offset, 30, json) to true
+            },
+            recordPage = { offset, page, previous ->
+                pagesFrom30.record(artistSongsRequest(offset), page, previous)
+            },
+        )
+        assertEquals(listOf(30 to true), attempted)
+        assertTrue("Empty more=true page must return Incomplete instead of Complete", incomplete is CatalogLoadAllResult.Incomplete)
+        assertEquals(listOf(101L, 102L), (incomplete as CatalogLoadAllResult.Incomplete).loadedSongs.map(Song::id))
+        assertEquals(30, state.retryOffset)
+        assertEquals(30, state.stalledOffset)
+        assertFalse(state.isPaginationComplete)
+
+        // Retry again once server returns remaining tracks -> recovers to Complete.
+        val recovered = runCatalogLoadAll(
+            isOwnerCurrent = { true },
+            readState = { state },
+            writeState = { state = it },
+            fetchPage = { offset, force ->
+                attempted += offset to force
+                parseNeteaseArtistSongs(json.parseToJsonElement(recoveredPageJson).jsonObject, offset, 30, json) to true
+            },
+            recordPage = { offset, page, previous ->
+                pagesFrom30.record(artistSongsRequest(offset), page, previous)
+            },
+        )
+        assertEquals(listOf(30 to true, 30 to true), attempted)
+        assertTrue(recovered is CatalogLoadAllResult.Complete)
+        assertEquals(listOf(101L, 102L, 103L), (recovered as CatalogLoadAllResult.Complete).songs.map(Song::id))
+        assertNull(state.stalledReason)
+        assertNull(state.stalledOffset)
+        assertTrue(state.isPaginationComplete)
+    }
+
+    @Test
+    fun playNextBatchDiscardsResultsAndSkipsNoticeWhenQueueSwitchesMidBatch() = runBlocking {
+        var queueGuardEpoch = 1L
+        val capturedEpoch = queueGuardEpoch
+        val resolvedOrder = mutableListOf<Long>()
+        val committedBatches = mutableListOf<List<Song>>()
+        val tracks = listOf(song(1L), song(2L), song(3L))
+
+        val outcome = runGuardedPlayNextBatch(
+            tracks = tracks,
+            isCurrent = { queueGuardEpoch == capturedEpoch },
+            resolve = { track ->
+                resolvedOrder += track.id
+                // Simulate user switching to a new playback queue while track 1 is resolving.
+                if (track.id == 1L) queueGuardEpoch++
+                track.copy(remoteStreamUrl = "https://cdn.example.org/${track.id}.mp3")
+            },
+            commit = { committedBatches += it },
+        )
+
+        assertTrue("Stale batch must be marked discarded", outcome.discarded)
+        assertEquals(0, outcome.committed)
+        assertNull("Discarded batch must not emit a success or failure notice", outcome.message)
+        assertTrue("New playback queue must never be mutated by stale batch", committedBatches.isEmpty())
+        assertEquals("Should stop resolving remaining tracks once guard invalidates", listOf(1L), resolvedOrder)
+    }
+
+    @Test
+    fun playNextBatchDiscardsBeforeCommitWhenGuardInvalidatesAfterFinalResolution() = runBlocking {
+        var guardValid = true
+        val committedBatches = mutableListOf<List<Song>>()
+        val tracks = listOf(song(10L), song(11L))
+
+        var checksAfterSecondResolve = 0
+        val outcome = runGuardedPlayNextBatch(
+            tracks = tracks,
+            isCurrent = {
+                if (!guardValid) false
+                else {
+                    if (checksAfterSecondResolve > 0) {
+                        guardValid = false
+                        false
+                    } else true
+                }
+            },
+            resolve = { track ->
+                if (track.id == 11L) checksAfterSecondResolve = 1
+                track.copy(remoteStreamUrl = "https://cdn.example.org/${track.id}.mp3")
+            },
+            commit = { committedBatches += it },
+        )
+
+        assertTrue(outcome.discarded)
+        assertNull(outcome.message)
+        assertTrue(committedBatches.isEmpty())
+    }
+
+    @Test
+    fun playNextBatchCommitsInOrderWhenGuardRemainsCurrent() = runBlocking {
+        val committedBatches = mutableListOf<List<Song>>()
+        val tracks = listOf(song(21L), song(22L))
+
+        val outcome = runGuardedPlayNextBatch(
+            tracks = tracks,
+            isCurrent = { true },
+            resolve = { track -> track.copy(remoteStreamUrl = "https://cdn.example.org/${track.id}.mp3") },
+            commit = { committedBatches += it },
+        )
+
+        assertFalse(outcome.discarded)
+        assertFalse(outcome.failure)
+        assertEquals(2, outcome.committed)
+        assertEquals("已将 2 首歌曲按原顺序设为下一首", outcome.message)
+        assertEquals(1, committedBatches.size)
+        assertEquals(listOf(21L, 22L), committedBatches.single().map(Song::id))
     }
 }

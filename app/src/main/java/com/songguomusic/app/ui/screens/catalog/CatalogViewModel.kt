@@ -76,6 +76,7 @@ internal fun catalogLoadAllStallReason(
     retryingExistingOffset: Boolean = false,
 ): String? {
     merged.stalledReason?.let { return it }
+    page?.stalledReason?.takeIf(String::isNotBlank)?.let { return it }
     val total = merged.total
     if (page != null) {
         val pageNext = page.nextOffset
@@ -132,13 +133,13 @@ internal fun <T> mergeCatalogSectionPage(
     val resolvedTotal = page.total?.takeIf { it >= 0 } ?: previous.total
     val pageNext = page.nextOffset
     val serverClaimsMore = pageNext != null && (resolvedTotal == null || pageNext < resolvedTotal)
-    val stalledReason = page.stalledReason ?: when {
+    val stalledReason = page.stalledReason?.takeIf(String::isNotBlank) ?: when {
         serverClaimsMore && pageNext <= requestedOffset -> "分页游标停滞，未能确认已加载全部歌曲"
         serverClaimsMore && additions.isEmpty() -> "分页未返回新增歌曲，未能确认已加载全部歌曲"
         else -> null
     }
     // Empty or repeated pages cannot produce an endless "load more" loop, even with a bad cursor.
-    val next = pageNext?.takeIf { it > requestedOffset && additions.isNotEmpty() }
+    val next = pageNext?.takeIf { stalledReason == null && it > requestedOffset && additions.isNotEmpty() }
     return CatalogSectionState(
         items = existing + additions,
         initialized = true,
@@ -310,6 +311,79 @@ internal suspend fun runCatalogLoadAll(
     } else {
         CatalogLoadAllResult.Complete(allSongs)
     }
+}
+
+internal data class GuardedPlayNextBatchOutcome(
+    val discarded: Boolean,
+    val total: Int,
+    val committed: Int,
+    val message: String? = null,
+    val failure: Boolean = false,
+)
+
+internal suspend fun runGuardedPlayNextBatch(
+    tracks: List<Song>,
+    isCurrent: () -> Boolean,
+    resolve: suspend (Song) -> Song?,
+    commit: (List<Song>) -> Unit,
+): GuardedPlayNextBatchOutcome {
+    if (tracks.isEmpty() || !isCurrent()) {
+        return GuardedPlayNextBatchOutcome(discarded = true, total = tracks.size, committed = 0)
+    }
+    val ready = mutableListOf<Song>()
+    for (song in tracks) {
+        currentCoroutineContext().ensureActive()
+        if (!isCurrent()) {
+            return GuardedPlayNextBatchOutcome(discarded = true, total = tracks.size, committed = 0)
+        }
+        try {
+            val resolved = resolve(song)
+            currentCoroutineContext().ensureActive()
+            if (!isCurrent()) {
+                return GuardedPlayNextBatchOutcome(discarded = true, total = tracks.size, committed = 0)
+            }
+            if (resolved != null) {
+                resolvedQueueSong(song, resolved)?.let(ready::add)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (!isCurrent()) {
+                return GuardedPlayNextBatchOutcome(discarded = true, total = tracks.size, committed = 0)
+            }
+            // Other selected songs can still resolve.
+        }
+    }
+    currentCoroutineContext().ensureActive()
+    if (!isCurrent()) {
+        return GuardedPlayNextBatchOutcome(discarded = true, total = tracks.size, committed = 0)
+    }
+    if (ready.isEmpty()) {
+        return GuardedPlayNextBatchOutcome(
+            discarded = false,
+            total = tracks.size,
+            committed = 0,
+            message = "所选歌曲暂时无法播放，未加入下一首",
+            failure = true,
+        )
+    }
+    // Re-check immediately before mutating the active queue.
+    if (!isCurrent()) {
+        return GuardedPlayNextBatchOutcome(discarded = true, total = tracks.size, committed = 0)
+    }
+    commit(ready.toList())
+    val message = if (ready.size == tracks.size) {
+        "已将 ${ready.size} 首歌曲按原顺序设为下一首"
+    } else {
+        "已按原顺序加入下一首 ${ready.size}/${tracks.size} 首，其余歌曲暂时无法播放"
+    }
+    return GuardedPlayNextBatchOutcome(
+        discarded = false,
+        total = tracks.size,
+        committed = ready.size,
+        message = message,
+        failure = false,
+    )
 }
 
 internal data class CatalogBatchCollectTarget(
@@ -807,42 +881,34 @@ abstract class CatalogViewModel(
     fun playNextBatch(selected: List<Song>, onCompleted: () -> Unit) {
         val tracks = selected.distinctBy(Song::platformRowKey)
         if (tracks.isEmpty() || _batchBusy.value || _playbackBusy.value) return
+        val revision = routeRevision
+        val guard = player.captureHistoryPlaybackGuard()
+        fun current() = routeRevision == revision && player.isHistoryPlaybackGuardCurrent(guard)
         _batchBusy.value = true
         viewModelScope.launch {
-            val ready = mutableListOf<Song>()
             try {
-                for (song in tracks) {
-                    currentCoroutineContext().ensureActive()
-                    try {
-                        remoteMusic.resolvePlayback(song).song?.let { resolved ->
-                            resolvedQueueSong(song, resolved)?.let(ready::add)
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        // Other selected songs can still resolve.
-                    }
+                val outcome = runGuardedPlayNextBatch(
+                    tracks = tracks,
+                    isCurrent = ::current,
+                    resolve = { song -> remoteMusic.resolvePlayback(song).song },
+                    commit = player::playNextBatch,
+                )
+                if (outcome.discarded || !current()) return@launch
+                outcome.message?.let { message ->
+                    _notice.value = message
+                    AppNoticeCenter.post(
+                        if (outcome.failure) "所选歌曲暂时无法播放" else message,
+                        failure = outcome.failure,
+                    )
                 }
-                currentCoroutineContext().ensureActive()
-                if (ready.isEmpty()) {
-                    _notice.value = "所选歌曲暂时无法播放，未加入下一首"
-                    AppNoticeCenter.post("所选歌曲暂时无法播放", failure = true)
-                    return@launch
-                }
-                player.playNextBatch(ready.toList())
-                val message = if (ready.size == tracks.size) {
-                    "已将 ${ready.size} 首歌曲按原顺序设为下一首"
-                } else {
-                    "已按原顺序加入下一首 ${ready.size}/${tracks.size} 首，其余歌曲暂时无法播放"
-                }
-                _notice.value = message
-                AppNoticeCenter.post(message)
-                if (ready.size == tracks.size) onCompleted()
+                if (!outcome.failure && outcome.committed == outcome.total) onCompleted()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                _notice.value = "批量加入下一首未完成，请查看当前队列"
-                AppNoticeCenter.post("批量加入下一首未完成", failure = true)
+                if (current()) {
+                    _notice.value = "批量加入下一首未完成，请查看当前队列"
+                    AppNoticeCenter.post("批量加入下一首未完成", failure = true)
+                }
             } finally {
                 _batchBusy.value = false
             }
@@ -1105,14 +1171,14 @@ class CatalogArtistViewModel @Inject constructor(
         val revision = routeRevision
         val before = _songs.value
         if (before.loading || _loadingAllForDownload.value) return
-        val offset = if (reset || !before.initialized) 0 else before.retryOffset ?: before.nextOffset ?: return
+        val offset = if (reset || !before.initialized) 0 else before.retryOffset ?: before.nextOffset ?: before.stalledOffset ?: return
         val request = request(artist, CatalogMetadataKind.ARTIST_SONGS, offset, 30)
         val appliedBefore = appliedVersion(request)
         _songs.value = before.copy(loading = true, error = null, refreshing = userRefresh)
         activeReads.add(request)
         songsJob = viewModelScope.launch {
             try {
-                val page = catalog.getArtistSongs(artist, offset, 30, force || before.retryOffset == offset)
+                val page = catalog.getArtistSongs(artist, offset, 30, force || before.retryOffset == offset || before.stalledOffset == offset)
                 if (!owns(artist, revision)) return@launch
                 if (appliedVersion(request) == appliedBefore) _songs.value = songPages.record(request, page, _songs.value)
             } catch (error: CancellationException) {
@@ -1441,14 +1507,14 @@ class CatalogAlbumViewModel @Inject constructor(
         val revision = routeRevision
         val before = _songs.value
         if (before.loading || _loadingAllForDownload.value) return
-        val offset = if (reset || !before.initialized) 0 else before.retryOffset ?: before.nextOffset ?: return
+        val offset = if (reset || !before.initialized) 0 else before.retryOffset ?: before.nextOffset ?: before.stalledOffset ?: return
         val request = request(album, CatalogMetadataKind.ALBUM_SONGS, offset, 30)
         val appliedBefore = appliedVersion(request)
         _songs.value = before.copy(loading = true, error = null, refreshing = userRefresh)
         activeReads.add(request)
         songsJob = viewModelScope.launch {
             try {
-                val page = catalog.getAlbumSongs(album, offset, 30, force || before.retryOffset == offset)
+                val page = catalog.getAlbumSongs(album, offset, 30, force || before.retryOffset == offset || before.stalledOffset == offset)
                 if (!owns(album, revision)) return@launch
                 if (appliedVersion(request) == appliedBefore) _songs.value = songPages.record(request, page, _songs.value)
             } catch (error: CancellationException) {

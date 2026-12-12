@@ -334,13 +334,14 @@ internal fun CatalogSongSection(
     Column(Modifier.fillMaxSize()) {
         if (showToolbar) CatalogCardToolbar(catalogLoadedSongsLabel(state.items.size, showPagingHint && state.nextOffset != null), selectionNote,
             searchActive && isPageActive, searchQuery, "搜索歌手歌曲", onSearchActiveChange, onSearchQueryChange)
-        if (searching) CatalogSearchProgress(visible.size, "首歌曲", state.loading || state.nextOffset != null, state.error, onLoadMore)
+        val pagingError = state.error ?: state.stalledReason
+        if (searching) CatalogSearchProgress(visible.size, "首歌曲", state.loading || state.nextOffset != null, pagingError, onLoadMore)
         Box(Modifier.weight(1f)) {
             when {
-                searching && visible.isEmpty() -> CatalogSearchEmpty("歌曲", state.loading || state.nextOffset != null, state.error)
+                searching && visible.isEmpty() -> CatalogSearchEmpty("歌曲", state.loading || state.nextOffset != null, pagingError)
                 state.loading && !state.refreshing && state.items.isEmpty() -> CatalogLoading("正在加载歌曲…")
-                state.items.isEmpty() -> CatalogStatus(state.error ?: emptyMessage,
-                    onRetry = onLoadMore.takeIf { state.error != null })
+                state.items.isEmpty() -> CatalogStatus(pagingError ?: emptyMessage,
+                    onRetry = onLoadMore.takeIf { pagingError != null })
                 else -> PlaylistGlassLazyColumn(Modifier.fillMaxSize().then(arrival), state = scroll, contentPadding = PaddingValues(bottom = 132.dp)) {
                     itemsIndexed(visible, key = { _, (_, song) -> song.platformRowKey() }, contentType = { _, _ -> "catalog_song" }) { visibleIndex, (originalIndex, song) ->
                         val liked = favorites.lookup(song)
@@ -371,7 +372,7 @@ internal fun CatalogSongSection(
                         if (visibleIndex < visible.lastIndex) PlaylistSongDivider(palette, 80.dp)
                     }
                     item("catalog-song-footer") {
-                        CatalogSectionFooter(state.loading, state.error, state.nextOffset != null, onLoadMore)
+                        CatalogSectionFooter(state.loading, pagingError, state.nextOffset != null, onLoadMore)
                     }
                 }
             }
