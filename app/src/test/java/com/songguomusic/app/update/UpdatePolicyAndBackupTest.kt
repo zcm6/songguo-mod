@@ -212,10 +212,6 @@ class UpdatePolicyAndBackupTest {
         val network = UpdateNetworkException("offline")
         assertEquals(UpdateFallbackReason.CHECK_UNAVAILABLE, UpdateFallbackPolicy.checkFailure(network))
         assertEquals(UpdateFallbackReason.DOWNLOAD_UNAVAILABLE, UpdateFallbackPolicy.downloadFailure(network))
-        assertNull(UpdateFallbackPolicy.checkResult(UpdateCheckResult.NotPublished))
-        assertNull(UpdateFallbackPolicy.checkResult(UpdateCheckResult.Throttled))
-        assertNull(UpdateFallbackPolicy.checkResult(UpdateCheckResult.UpToDate))
-        assertNull(UpdateFallbackPolicy.checkResult(UpdateCheckResult.Available(manifest(), null)))
         listOf(
             IllegalArgumentException("signature"), IllegalStateException("hash"),
             SecurityException(), SSLHandshakeException("TLS"), IOException("disk"),

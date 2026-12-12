@@ -48,8 +48,6 @@ internal object UpdateFallbackPolicy {
     fun checkFailure(error: Exception): UpdateFallbackReason? =
         if (error is UpdateNetworkException) UpdateFallbackReason.CHECK_UNAVAILABLE else null
 
-    fun checkResult(result: UpdateCheckResult): UpdateFallbackReason? = null
-
     fun downloadFailure(error: Exception): UpdateFallbackReason? =
         if (error is UpdateNetworkException) UpdateFallbackReason.DOWNLOAD_UNAVAILABLE else null
 }
