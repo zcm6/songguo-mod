@@ -3,6 +3,10 @@ package com.songguomusic.app.player
 import android.media.AudioAttributes as SystemAudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -69,13 +73,54 @@ class PlaybackInterruptionRecoveryTest {
         assertFalse(focus.hasFocus || focus.isTransientlyPaused)
     }
 
-    @Test fun unplugDuringStreamRefreshRevokesPermissionBeforeDelayedPlay() {
+    @Test fun unplugThenReconnectDuringStreamRefreshPermanentlyRevokesDelayedPlay() = runBlocking {
         var connected = true
-        val permit = InterruptionResumeAuthorization("song", 100, requiresExternalOutput = true)
-        fun mayPlay(nowMs: Long) = permit.allows("song", nowMs, pausedByUser = false) { connected }
+        val session = InterruptionResumeSession()
+        lateinit var change: (Int) -> Unit
+        var requests = 0
+        val focus = SharedAudioFocusManager(
+            createRequest = { callback ->
+                change = callback
+                PlaybackFocusRequest({ requests++; true }) {}
+            },
+            initialAllowConcurrent = false,
+            onDuckScaleChanged = {},
+            onFocusLost = { transient ->
+                session.begin("song", 100, connected)
+                transient
+            },
+            onTransientFocusRegained = {},
+        )
+        assertTrue(focus.acquireFocus())
+        change(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        val permit = requireNotNull(session.current)
+        fun mayPlay(nowMs: Long) = session.canResume(permit, "song", nowMs, false) { connected }
         assertTrue(mayPlay(2_000))
+        val url = CompletableDeferred<Unit>()
+        val delayedStart = async(start = CoroutineStart.UNDISPATCHED) {
+            url.await()
+            mayPlay(3_000) && focus.acquireFocus()
+        }
         connected = false
+        session.cancel()
+        focus.cancelPendingResume()
         assertFalse(mayPlay(2_100))
+        connected = true
+        url.complete(Unit)
+        assertFalse(delayedStart.await())
+        assertFalse(permit.allows("song", 3_000, false) { connected })
+        assertEquals(1, requests)
+        assertFalse(focus.hasFocus)
+    }
+
+    @Test fun newInterruptionOfSameTrackCannotReuseAnEarlierRefresh() {
+        val session = InterruptionResumeSession()
+        val old = session.begin("same", 0, external = true)
+        val delayedAuthorization = { session.canResume(old, "same", 2_000, false) { true } }
+        assertTrue(delayedAuthorization())
+        val fresh = session.begin("same", 1_500, external = true)
+        assertFalse(delayedAuthorization())
+        assertTrue(session.canResume(fresh, "same", 2_000, false) { true })
     }
 
     @Test fun permanentFocusLossIgnoresBriefShortVideoGapBeforeResuming() {

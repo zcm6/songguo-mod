@@ -6,6 +6,9 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import androidx.media3.common.Player
+import com.songguomusic.app.data.model.Song
+import kotlinx.coroutines.CancellationException
 
 /**
  * Pure focus transition reducer so AudioFocus continuity rules are directly unit-testable.
@@ -130,16 +133,20 @@ internal class SharedAudioFocusManager(
 
     val hasFocus: Boolean get() = state.hasFocus
     val isTransientlyPaused: Boolean get() = state.transientlyPaused
+    var lossGeneration: Long = 0L
+        private set
     val duckScale: Float get() = state.duckScale
 
     private fun onFocusChange(focusChange: Int) {
         when (state.onFocusChange(focusChange, allowConcurrentPlayback)) {
             SharedAudioFocusState.EventResult.LOST_PERMANENT -> {
+                lossGeneration++
                 onDuckScaleChanged(1f)
                 abandonFocus()
                 onFocusLost(false)
             }
             SharedAudioFocusState.EventResult.LOST_TRANSIENT -> {
+                lossGeneration++
                 onDuckScaleChanged(1f)
                 awaitingResume = true
                 if (!onFocusLost(true)) abandonFocus()
@@ -202,6 +209,11 @@ internal class SharedAudioFocusManager(
         if (awaitingResume) abandonFocus()
     }
 
+    /** Only an unfulfilled start may survive the cancellation of a pending URL lookup.
+     * An already playing deck supplies its live intent at commit and rollback instead. */
+    fun qualitySwitchIntent(pendingStart: Boolean): QualitySwitchIntent =
+        QualitySwitchIntent(this, lossGeneration, pendingStart)
+
     fun updateAllowConcurrentPlayback(allow: Boolean, isActivelyPlaying: Boolean) {
         if (allowConcurrentPlayback == allow) return
         allowConcurrentPlayback = allow
@@ -210,5 +222,49 @@ internal class SharedAudioFocusManager(
         } else if (isActivelyPlaying) {
             acquireFocus()
         }
+    }
+}
+
+internal class QualitySwitchIntent(
+    private val focus: SharedAudioFocusManager,
+    private val generation: Long,
+    private val pendingStart: Boolean,
+) {
+    /** Both paths prepare the resource first and sample the live focus/intent afterwards. */
+    fun replaceOrRestore(
+        player: Player,
+        replacement: Song,
+        original: Song,
+        install: (Song) -> Unit,
+        blocked: () -> Boolean,
+        start: () -> Boolean,
+    ): Boolean {
+        fun commit(song: Song): Boolean {
+            install(song)
+            if (player.mediaItemCount == 0) return false
+            player.prepare()
+            apply(player, blocked(), start)
+            return true
+        }
+        return try {
+            commit(replacement)
+        } catch (error: Throwable) {
+            if (error is CancellationException) throw error
+            commit(original)
+            false
+        }
+    }
+
+    fun apply(player: Player, blocked: Boolean, start: () -> Boolean): Boolean {
+        if (blocked || focus.isTransientlyPaused ||
+            player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        ) {
+            player.pause()
+            return false
+        }
+        // A later recovery or explicit Play owns the live intent. Never re-request on its behalf.
+        if (generation != focus.lossGeneration) return player.playWhenReady
+        if (!player.playWhenReady && !pendingStart) return false
+        return start()
     }
 }

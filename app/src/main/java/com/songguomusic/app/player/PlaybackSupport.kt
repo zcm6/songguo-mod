@@ -824,6 +824,7 @@ internal fun playbackDataSourceFactory(context: Context, clients: SongHttpClient
 internal class PlaybackHttpRequest(
     val headers: Map<String, String>,
     val qishuiPlayback: QishuiPlaybackSession? = null,
+    val primaryMedia: PrimaryMedia? = null,
 ) {
     override fun toString(): String = "PlaybackHttpRequest(redacted)"
 }
@@ -840,7 +841,8 @@ private class TransportScopedMediaSource(
     override fun canUpdateMediaItem(mediaItem: MediaItem): Boolean {
         val next = mediaItem.localConfiguration?.tag as? PlaybackHttpRequest ?: return false
         if (transport.qishuiPlayback != null || next.qishuiPlayback != null) return false
-        return transport.headers == next.headers && super.canUpdateMediaItem(mediaItem)
+        return transport.primaryMedia == next.primaryMedia &&
+            transport.headers == next.headers && super.canUpdateMediaItem(mediaItem)
     }
 }
 

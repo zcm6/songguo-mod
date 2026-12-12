@@ -55,14 +55,44 @@ internal class InterruptionResumeAuthorization(
     val mediaId: String,
     private val startedAtMs: Long,
     val requiresExternalOutput: Boolean,
+    val generation: Long = 0L,
 ) {
+    private var revoked = false
+
+    fun revoke() { revoked = true }
+
     fun allows(currentId: String?, nowMs: Long, pausedByUser: Boolean, hasExternalOutput: () -> Boolean): Boolean =
-        !pausedByUser && currentId == mediaId && nowMs - startedAtMs in 0 until MAX_WATCH_MS &&
+        !revoked && !pausedByUser && currentId == mediaId && nowMs - startedAtMs in 0 until MAX_WATCH_MS &&
             (!requiresExternalOutput || hasExternalOutput())
 
     companion object {
         const val MAX_WATCH_MS = 30 * 60_000L
     }
+}
+
+/** The asynchronous URL callback borrows a permit. Only this session may issue or retire it. */
+internal class InterruptionResumeSession {
+    var generation = 0L
+        private set
+    var current: InterruptionResumeAuthorization? = null
+        private set
+
+    fun begin(id: String, nowMs: Long, external: Boolean): InterruptionResumeAuthorization {
+        current?.revoke()
+        return InterruptionResumeAuthorization(id, nowMs, external, ++generation).also { current = it }
+    }
+
+    fun cancel() {
+        generation++
+        current?.revoke()
+        current = null
+    }
+
+    fun canResume(
+        permit: InterruptionResumeAuthorization, mediaId: String?, nowMs: Long,
+        pausedByUser: Boolean, hasExternalOutput: () -> Boolean,
+    ): Boolean = current === permit && permit.generation == generation &&
+        permit.allows(mediaId, nowMs, pausedByUser, hasExternalOutput)
 }
 
 /**
@@ -102,12 +132,12 @@ internal class PlaybackInterruptionHandler(
     private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
     private var deviceCallback: AudioDeviceCallback? = null
     private var modeListener: Any? = null
-    private var authorization: InterruptionResumeAuthorization? = null
+    private val session = InterruptionResumeSession()
     private var recoveringInternally = false
     private var recoveryAttemptActive = false
-    private var generation = 0L
+    private val generation get() = session.generation
 
-    val isWatching: Boolean get() = authorization != null
+    val isWatching: Boolean get() = session.current != null
 
     /** Focus gain and foreground events may only wake an already authorized watch. */
     fun nudgeWatcher() {
@@ -139,17 +169,31 @@ internal class PlaybackInterruptionHandler(
      */
     fun onExternalFocusLoss(transient: Boolean) {
         Log.i("SongInterruption", "externalFocusLoss transient=$transient ignoring=${shouldIgnoreFocusLoss()}")
-        if (recoveringInternally || shouldIgnoreFocusLoss()) return
-        onFocusInterrupted()
-        if (recoveryAttemptActive) return
-        if (settings.resumeAfterInterruption && !settings.allowConcurrentPlayback && player.playerError == null) {
-            watchInterruption(transient = transient)
+        if (shouldIgnoreFocusLoss()) {
+            cancelResume()
+            return
         }
+        onFocusInterrupted()
+        // A new OS loss invalidates even a URL refresh that already left the polling loop.
+        val canWatch = settings.resumeAfterInterruption && !settings.allowConcurrentPlayback &&
+            player.playerError == null && player.currentMediaItem != null
+        if (isWatching) cancelWatch(replacing = canWatch)
+        if (canWatch) watchInterruption(transient = transient)
     }
 
     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
         Log.i("SongInterruption", "ready=$playWhenReady reason=$reason suppression=${player.playbackSuppressionReason}")
+        if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
+            cancelResume()
+            return
+        }
         if (recoveringInternally) return
+        if (recoveryAttemptActive && isRecoveryInFlight() &&
+            (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS || isTransientlySuppressed())
+        ) {
+            onExternalFocusLoss(transient = isTransientlySuppressed())
+            return
+        }
         if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) {
             if (shouldIgnoreFocusLoss()) return
             onFocusInterrupted()
@@ -166,8 +210,6 @@ internal class PlaybackInterruptionHandler(
             if (settings.resumeAfterInterruption && !settings.allowConcurrentPlayback) {
                 watchInterruption(transient = true)
             }
-        } else if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
-            cancelResume()
         } else if (playWhenReady && !isTransientlySuppressed() && recoveryAttemptActive) {
             // Recovery succeeded; let the verification loop see `player.isPlaying` and finish cleanly.
             watchWakeups?.trySend(Unit)
@@ -186,7 +228,7 @@ internal class PlaybackInterruptionHandler(
 
     private fun canResume(permit: InterruptionResumeAuthorization): Boolean =
         settings.resumeAfterInterruption && !settings.allowConcurrentPlayback && player.playerError == null &&
-            permit.allows(player.currentMediaItem?.mediaId, SystemClock.elapsedRealtime(),
+            session.canResume(permit, player.currentMediaItem?.mediaId, SystemClock.elapsedRealtime(),
                 shouldIgnoreFocusLoss(), ::hasExternalAudioOutput)
 
     private fun isAudioBusy(elapsedSinceInterruptMs: Long): Pair<Boolean, Boolean> {
@@ -210,10 +252,9 @@ internal class PlaybackInterruptionHandler(
             return
         }
         val id = player.currentMediaItem?.mediaId ?: return
-        val request = ++generation
         val watchStartMs = SystemClock.elapsedRealtime()
-        val permit = InterruptionResumeAuthorization(id, watchStartMs, hasExternalAudioOutput())
-        authorization = permit
+        val permit = session.begin(id, watchStartMs, hasExternalAudioOutput())
+        val request = permit.generation
         gate.arm(id, watchStartMs, transient = transient)
         onPendingChanged(true)
         receiverRegistered = runCatching {
@@ -237,8 +278,7 @@ internal class PlaybackInterruptionHandler(
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
                 if (request != generation) return
                 if (permit.requiresExternalOutput &&
-                    removedDevices.any { isExternalPlaybackDeviceType(it.type) } &&
-                    !hasExternalAudioOutput()
+                    removedDevices.any { it.isSink && isExternalPlaybackDeviceType(it.type) }
                 ) {
                     Log.i("SongInterruption", "external output disconnected during interruption; cancelling auto-resume")
                     cancelResume()
@@ -290,7 +330,6 @@ internal class PlaybackInterruptionHandler(
                         recoveryAttemptActive = true
                         recoveringInternally = true
                         try {
-                            // An expired signed URL may finish resolving after this watch hands off.
                             resume { canResume(permit) }
                         } finally {
                             recoveringInternally = false
@@ -298,11 +337,17 @@ internal class PlaybackInterruptionHandler(
                         // Verify focus was actually granted; Telecom / BT SCO->A2DP / OEM focus handoff
                         // can briefly delay focus release, so allow bounded backoff retries.
                         delay(RESUME_VERIFY_DELAY_MS)
-                        recoveryAttemptActive = false
                         if (request != generation) break
-                        // If resume() kicked off an async expired-URL refresh (`onlineTransitionPending`),
-                        // yield ownership to that recovery instead of retrying every 450ms and clobbering it.
-                        val recovered = isRecoveryInFlight() || player.isPlaying ||
+                        // Hand off retries, but keep unplug/noisy callbacks and the permit alive
+                        // until the asynchronous refresh completes or the original deadline expires.
+                        if (isRecoveryInFlight()) {
+                            while (request == generation && isRecoveryInFlight() &&
+                                SystemClock.elapsedRealtime() - watchStartMs < InterruptionResumeAuthorization.MAX_WATCH_MS
+                            ) delay(POLL_INTERVAL_MS)
+                            break
+                        }
+                        recoveryAttemptActive = false
+                        val recovered = player.isPlaying ||
                             (player.playWhenReady && !isTransientlySuppressed() &&
                                 player.playbackState == Player.STATE_BUFFERING)
                         if (recovered) break
@@ -332,6 +377,10 @@ internal class PlaybackInterruptionHandler(
     override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
         if (recoveringInternally) return
         if (isTransientlySuppressed()) {
+            if (recoveryAttemptActive && isRecoveryInFlight()) {
+                onExternalFocusLoss(transient = true)
+                return
+            }
             onFocusInterrupted()
             if (recoveryAttemptActive) return
             if (!settings.resumeAfterInterruption) player.pause()
@@ -345,23 +394,33 @@ internal class PlaybackInterruptionHandler(
         }
     }
 
-    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) { cancelResume() }
+    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        // A same-track quality/URL replacement retains the watch. QQ first clears its
+        // timeline synchronously inside resume() before installing the refreshed track.
+        if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED &&
+            (mediaItem != null && mediaItem.mediaId == session.current?.mediaId ||
+                mediaItem == null && recoveringInternally && isRecoveryInFlight())
+        ) return
+        cancelResume()
+    }
     override fun onPlayerError(error: PlaybackException) { cancelResume() }
 
-    fun cancelResume() {
-        generation++
+    fun cancelResume() = cancelWatch(replacing = false)
+
+    private fun cancelWatch(replacing: Boolean) {
         recoveryAttemptActive = false
         watchWakeups = null
-        watch?.cancel()
+        val oldWatch = watch
         watch = null
-        stopWatching()
+        stopWatching(replacing)
+        oldWatch?.cancel()
     }
 
-    private fun stopWatching() {
+    private fun stopWatching(replacing: Boolean = false) {
         gate.cancel()
-        if (authorization == null) return
-        authorization = null
-        onPendingChanged(false)
+        if (!isWatching) return
+        session.cancel()
+        if (!replacing) onPendingChanged(false)
         playbackCallback?.let { runCatching { audioManager.unregisterAudioPlaybackCallback(it) } }
         playbackCallback = null
         deviceCallback?.let { runCatching { audioManager.unregisterAudioDeviceCallback(it) } }
