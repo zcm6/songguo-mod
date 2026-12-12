@@ -87,19 +87,44 @@ internal class PageReturnMotion {
     private var previewClock = 0f
     private var backActive = false
 
-    fun frame(clock: Float, dragging: Boolean, exiting: Boolean, returning: Boolean = true): PageReturnFrame {
+    fun seedPreviewClock(clock: Float) {
+        if (!clock.isFinite()) return
+        val clamped = clock.coerceIn(0f, 1f)
+        if (clamped > previewClock) previewClock = clamped
+        if (clamped > 0f) backActive = true
+    }
+
+    fun frame(
+        clock: Float,
+        dragging: Boolean,
+        exiting: Boolean,
+        returning: Boolean = true,
+        localPreview: Float = 0f,
+    ): PageReturnFrame {
         val p = clock.coerceIn(0f, 1f)
-        if (p == 0f) previewClock = 0f
+        val local = if (localPreview.isFinite()) localPreview.coerceIn(0f, 1f) else 0f
+        if (!exiting && local > 0f) {
+            backActive = true
+            previewClock = local
+            return PageReturnFrame(0f, roundedBackScale(limitedBackPreviewProgress(local)))
+        }
+        if (p == 0f && !exiting && local == 0f) previewClock = 0f
         if (returning) backActive = true
         if (!backActive) return PageReturnFrame(0f, 1f)
-        if (!exiting && p == 0f) backActive = false
+        if (!exiting && p == 0f && local == 0f) backActive = false
         if (dragging && exiting) {
-            previewClock = p
-            return PageReturnFrame(0f, roundedBackScale(limitedBackPreviewProgress(p)))
+            val held = maxOf(p, local)
+            previewClock = held
+            return PageReturnFrame(0f, roundedBackScale(limitedBackPreviewProgress(held)))
         }
-        if (!exiting) return PageReturnFrame(0f, roundedBackScale(limitedBackPreviewProgress(p)))
+        if (!exiting) return PageReturnFrame(0f, roundedBackScale(limitedBackPreviewProgress(maxOf(p, local))))
         if (p == 1f) return PageReturnFrame(1f, 1f)
-        val travel = ((p - previewClock) / (1f - previewClock).coerceAtLeast(.001f)).coerceIn(0f, 1f)
+        val travel = if (p >= previewClock) {
+            ((p - previewClock) / (1f - previewClock).coerceAtLeast(.001f)).coerceIn(0f, 1f)
+        } else {
+            // Committed after a deferred mid-entry local preview where NavHost's pop clock starts at 0.
+            p
+        }
         val departure = SongMotionEasings.SurfaceClose.transform(travel)
         // Keep the Navigation clock unchanged while carrying its bounded visual pose to release.
         val preview = roundedBackScale(limitedBackPreviewProgress(previewClock))

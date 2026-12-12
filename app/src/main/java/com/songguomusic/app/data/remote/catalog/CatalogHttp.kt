@@ -9,8 +9,11 @@ import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import okhttp3.Authenticator
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
 import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -26,6 +29,18 @@ class CatalogHttp @Inject constructor(client: OkHttpClient, private val json: Js
         .readTimeout(20, TimeUnit.SECONDS)
         .callTimeout(25, TimeUnit.SECONDS)
         .build()
+
+    private val anonymousDirectoryClient = this.client.newBuilder()
+        .cookieJar(CookieJar.NO_COOKIES)
+        .authenticator(Authenticator.NONE)
+        .followRedirects(false)
+        .build()
+
+    internal suspend fun getAnonymousDirectory(url: HttpUrl): JsonObject {
+        val request = Request.Builder().url(url).header("User-Agent", "SongguoMusic")
+            .header("Accept", "application/json").get().build()
+        return decode(execute(request, anonymousDirectoryClient))
+    }
 
     suspend fun get(
         url: String,
@@ -70,8 +85,8 @@ class CatalogHttp @Inject constructor(client: OkHttpClient, private val json: Js
         throw CatalogLoadException("平台资料暂时无法读取，请稍后重试", error)
     }
 
-    private suspend fun execute(request: Request): String = suspendCancellableCoroutine { continuation ->
-        val call = client.newCall(request)
+    private suspend fun execute(request: Request, transport: OkHttpClient = client): String = suspendCancellableCoroutine { continuation ->
+        val call = transport.newCall(request)
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, error: IOException) {
@@ -84,7 +99,12 @@ class CatalogHttp @Inject constructor(client: OkHttpClient, private val json: Js
                 try {
                     val text = response.use {
                         if (!it.isSuccessful) throw CatalogLoadException(
-                            if (it.code == 429) "请求较频繁，请稍后重试" else "平台资料暂时不可用，请稍后重试",
+                            when {
+                                it.code == 429 -> "请求较频繁，请稍后重试"
+                                transport !== anonymousDirectoryClient -> "平台资料暂时不可用，请稍后重试"
+                                it.code == 401 || it.code == 403 -> "平台拒绝访问这份资料（HTTP ${it.code}）"
+                                else -> "平台未提供公开目录资料（HTTP ${it.code}），请稍后重试"
+                            },
                         )
                         val body = it.body ?: throw CatalogLoadException("平台未返回资料，请稍后重试")
                         val bytes = body.byteStream().use { stream ->

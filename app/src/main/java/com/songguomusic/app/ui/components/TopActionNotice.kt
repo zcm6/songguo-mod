@@ -46,6 +46,9 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.songguomusic.app.data.remote.QishuiBusinessRejection
+import com.songguomusic.app.data.remote.QqMusicuRejected
+import com.songguomusic.app.data.remote.QqSongHeartException
 import com.songguomusic.app.ui.components.chrome.ProvideSongChromePlaybackMaterial
 import com.songguomusic.app.ui.components.chrome.rememberAccountHaloPhase
 import com.songguomusic.app.ui.components.chrome.songChromeNavigationBody
@@ -71,8 +74,13 @@ internal object AppNoticeCenter {
     }
 
     fun postFailure(message: String, error: Throwable) {
-        if (error is CancellationException) throw error
-        post(message, failure = true)
+        val detail = when (error) {
+            is CancellationException -> throw error
+            is QqSongHeartException -> error.userMessage
+            is QqMusicuRejected, is QishuiBusinessRejection -> error.message
+            else -> null
+        }
+        post(detail ?: message, failure = true)
     }
 }
 

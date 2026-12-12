@@ -72,6 +72,10 @@ internal class AccountScopedRecommendationPreview<T> {
         mutable.value = null
     }
 
+    @Synchronized fun discard(token: Token) {
+        if (isCurrent(token)) mutable.value = null
+    }
+
     @Synchronized fun publish(token: Token, windowDate: LocalDate, songs: List<T>, qualityReady: Boolean): Boolean {
         if (!isCurrent(token)) return false
         if (mutable.value?.windowDate?.isAfter(windowDate) == true) return false
@@ -141,9 +145,13 @@ enum class KugouClientEdition(
         "c8006ed03842d2628209bd314984ca5ed6cfe06e30c95f9d4704d9c49791d7a935ba950ecb0bc8ebf5f5994f0bac927a7eb151b3c1de343303fa539c83136eccfd7d7e511e2dbce18eaa9f784c9b50d443e75865979e0a5e216e46c684066a8d6b998580bbaa22d73f5790286bb14742e83244e44db6d707ffe162c5c7002d45",
     );
 
-    internal fun devicePublicKey(): PublicKey = KeyFactory.getInstance("RSA").generatePublic(
-        RSAPublicKeySpec(BigInteger(deviceRsaModulus, 16), BigInteger.valueOf(65537)),
-    )
+    private val cachedDevicePublicKey: PublicKey by lazy {
+        KeyFactory.getInstance("RSA").generatePublic(
+            RSAPublicKeySpec(BigInteger(deviceRsaModulus, 16), BigInteger.valueOf(65537)),
+        )
+    }
+
+    internal fun devicePublicKey(): PublicKey = cachedDevicePublicKey
 
     companion object {
         internal const val CookieKey = "song_kugou_edition"
@@ -211,6 +219,11 @@ internal class PlaybackAuthorizationScope(
     privateAccount: String?,
     privateCookie: String?,
     dedicated: Boolean = false,
+    platformCredentialGeneration: String? = null,
+    platformVipType: Int? = null,
+    primaryVipType: Int? = null,
+    platformEdition: String? = null,
+    platformDailyCheckIn: Boolean? = null,
 ) {
     private val proof: ByteArray = MessageDigest.getInstance("SHA-256").run {
         update(playbackScopeNonce)
@@ -222,10 +235,12 @@ internal class PlaybackAuthorizationScope(
                 update(bytes)
             }
         }
-        field("playback-auth-scope-v1")
+        field("playback-auth-scope-v2")
         field(primaryAccount); field(primaryCookie); field(primarySvip?.toString())
         field(privateEnabled.toString()); field(privateAccount); field(privateCookie)
         field(dedicated.toString())
+        field(platformCredentialGeneration); field(platformVipType?.toString())
+        field(primaryVipType?.toString()); field(platformEdition); field(platformDailyCheckIn?.toString())
         digest()
     }
 
@@ -261,9 +276,25 @@ internal fun pinnedNeteaseTransportCookie(cookie: String?): String = cookie.orEm
 internal const val PRIVATE_PLAYBACK_MARKER = "private_playback_account"
 internal val Song.usesDedicatedPlaybackAccount: Boolean get() = platformData[PRIVATE_PLAYBACK_MARKER] == "dedicated"
 internal val Song.usesPrivatePlaybackAccount: Boolean get() = usesDedicatedPlaybackAccount || platformData[PRIVATE_PLAYBACK_MARKER] == "1"
-internal fun Song.withoutAccountPlaybackResolution(): Song = copy(remoteStreamUrl = null, remoteHeaders = emptyMap(), isTrial = false,
-    platformData = platformData.filterKeys { !it.startsWith("playback_") && !it.startsWith("netease_quality_catalog_") &&
-        it != "netease_play_quality_level" && it != PRIVATE_PLAYBACK_MARKER })
+
+internal fun Song.withoutAccountPlaybackResolution(): Song {
+    val qishui = source == MusicSource.QISHUI
+    val originalDuration = if (qishui) platformData[QishuiSongProvider.QISHUI_FULL_DURATION_MS_KEY]
+        ?.toLongOrNull()?.takeIf { it in 1..86_400_000L } else null
+    return copy(
+        remoteStreamUrl = null,
+        isTrial = false,
+        durationMs = originalDuration ?: durationMs,
+        remoteHeaders = emptyMap(),
+        qishuiPlayback = null,
+        platformData = platformData.filterKeys {
+            !it.startsWith("playback_") && !it.startsWith("netease_quality_catalog_") &&
+                it != "netease_play_quality_level" && it != PRIVATE_PLAYBACK_MARKER &&
+                (!qishui || (it != QishuiSongProvider.QISHUI_FULL_DURATION_MS_KEY &&
+                    it != QishuiSongProvider.QISHUI_STREAM_TYPE_KEY))
+        },
+    )
+}
 
 /** Deliberately not a data class: diagnostics must never stringify credentials. */
 internal class PrivatePlaybackCredential(val source: MusicSource, val userId: String, val cookie: String)
@@ -487,22 +518,50 @@ internal fun collectionArtwork(value: String): String? = value.trim().takeIf(Str
     }.replace("{size}", "480")
 }
 
-/** Cloud-list source 2 is an album; musiclib_id is its album id, not the cloud-list id. */
-internal fun isKugouAlbumCollection(item: JsonObject): Boolean = item.text("source") == "2"
+/** Soft-deleted cloud-list entries returned by incremental sync must be skipped. */
+internal fun isKugouDeletedCatalogItem(item: JsonObject): Boolean =
+    item.text("is_del") == "1" || item.text("is_drop") == "1"
 
-internal fun parseKugouCollectedAlbums(root: JsonObject, offset: Int): AccountCollectionPage {
-    val rows = extractKugouPlaylistRows(root)
-    val albums = rows.filter { isKugouAlbumCollection(it.item) }.mapNotNull { row ->
+/** Cloud-list source 2 is an album; album id may appear in musiclib_id, album_id, albumid, or list_create_listid. */
+internal fun isKugouAlbumCollection(item: JsonObject): Boolean =
+    !isKugouDeletedCatalogItem(item) && item.text("source") == "2"
+
+internal fun kugouCollectedAlbumId(item: JsonObject): String? {
+    for (key in listOf("musiclib_id", "album_id", "albumid", "list_create_listid")) {
+        val candidate = item.text(key).trim()
+        if ((candidate.toLongOrNull() ?: 0L) > 0L) return candidate
+    }
+    return null
+}
+
+internal fun parseKugouCollectedAlbumsFromRows(rows: List<KugouPlaylistRow>): List<CatalogAlbum> =
+    rows.filter { isKugouAlbumCollection(it.item) }.mapNotNull { row ->
         val item = row.item
-        val id = item.text("musiclib_id").takeIf { (it.toLongOrNull() ?: 0) > 0 } ?: return@mapNotNull null
+        val id = kugouCollectedAlbumId(item) ?: return@mapNotNull null
+        val name = item.text("name", "album_name", "listname").trim().takeIf(String::isNotBlank)
+            ?: return@mapNotNull null
         val artists = item.rows("authors").mapNotNull { author ->
             author.text("author_id").takeIf { (it.toLongOrNull() ?: 0) > 0 }?.let {
                 CatalogArtist(MusicSource.KUGOU, it, author.text("author_name"))
             }
         }
-        CatalogAlbum(MusicSource.KUGOU, id, item.text("name"), artists.joinToString(" / ") { it.name },
-            collectionArtwork(item.text("pic", "imgurl")), songCount = item.text("count").toIntOrNull(), artists = artists)
+        val artistText = artists.joinToString(" / ") { it.name }.ifBlank {
+            item.text("list_create_username", "author_name", "singername").trim()
+        }
+        CatalogAlbum(
+            MusicSource.KUGOU,
+            id,
+            name,
+            artistText,
+            collectionArtwork(item.text("pic", "imgurl")),
+            songCount = item.text("count", "songcount", "song_count").toIntOrNull(),
+            artists = artists,
+        )
     }.distinctBy { it.stableKey }
+
+internal fun parseKugouCollectedAlbums(root: JsonObject, offset: Int): AccountCollectionPage {
+    val rows = extractKugouPlaylistRows(root)
+    val albums = parseKugouCollectedAlbumsFromRows(rows)
     // Pagination counts cloud catalogue rows, including ordinary playlists, not just albums.
     return AccountCollectionPage(albums = albums, nextOffset = if (rows.size >= 50) offset + 50 else null)
 }

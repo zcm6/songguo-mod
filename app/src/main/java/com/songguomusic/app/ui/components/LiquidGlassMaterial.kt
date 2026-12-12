@@ -46,12 +46,16 @@ internal fun ProvideFloatingGlassBackdrop(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun rememberGlassCapture(backgroundOnly: Boolean, allowHalfFilterSampling: Boolean = false): Pair<CoverBackdrop, Modifier> {
+private fun rememberGlassCapture(
+    backgroundOnly: Boolean,
+    allowHalfFilterSampling: Boolean = false,
+    replayDirectly: Boolean = true,
+): Pair<CoverBackdrop, Modifier> {
     val layer = rememberGraphicsLayer()
     val source = remember(layer, allowHalfFilterSampling) {
         CoverBackdrop(layer, allowHalfFilterSampling).also { it.backgroundOnly = backgroundOnly }
     }
-    val capture = Modifier.captureGlassBackdrop(source)
+    val capture = Modifier.captureGlassBackdrop(source, replayDirectly = replayDirectly)
     return source to capture
 }
 
@@ -59,9 +63,14 @@ private fun rememberGlassCapture(backgroundOnly: Boolean, allowHalfFilterSamplin
 @Composable
 internal fun GlassBackgroundSurface(modifier: Modifier = Modifier,
     background: Modifier = Modifier.coverAmbientBackground(), allowHalfFilterSampling: Boolean = false,
+    replayDirectly: Boolean = true,
     backgroundContent: (@Composable BoxScope.() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit) {
-    val (source, capture) = rememberGlassCapture(backgroundOnly = true, allowHalfFilterSampling = allowHalfFilterSampling)
+    val (source, capture) = rememberGlassCapture(
+        backgroundOnly = true,
+        allowHalfFilterSampling = allowHalfFilterSampling,
+        replayDirectly = replayDirectly,
+    )
     CompositionLocalProvider(LocalGlassBackgroundBackdrop provides source) {
         Box(modifier) {
             Box(Modifier.matchParentSize().then(capture).then(background)) {
@@ -250,11 +259,24 @@ private class GlassMaterialCache {
     }
 
     fun lightShader(): Any? {
-        if (!shaderAttempted && Build.VERSION.SDK_INT>=33) {
-            shaderAttempted=true
-            compiledShader=runCatching { android.graphics.RuntimeShader(LiquidGlassMaterialOptics.Shader) as Any }.getOrNull()
+        if (!shaderAttempted && Build.VERSION.SDK_INT >= 33) {
+            shaderAttempted = true
+            compiledShader = SharedLiquidGlassMaterialShader.get()
         }
         return compiledShader
+    }
+}
+
+private object SharedLiquidGlassMaterialShader {
+    private var shader: Any? = null
+    private var attempted = false
+
+    fun get(): Any? {
+        if (!attempted && Build.VERSION.SDK_INT >= 33) {
+            attempted = true
+            shader = runCatching { android.graphics.RuntimeShader(LiquidGlassMaterialOptics.Shader) as Any }.getOrNull()
+        }
+        return shader
     }
 }
 
@@ -354,6 +376,9 @@ internal fun Modifier.liquidGlassMaterial(shape: Shape, segment: GlassCardSegmen
     val tint = LocalCoverAmbient.current ?: Color.Transparent
     val reveal = LocalGlassReveal.current
     val layer = rememberGraphicsLayer()
+    val outputLayer = rememberGraphicsLayer()
+    val lastOutputEffect = remember { arrayOfNulls<RenderEffect>(1) }
+    val lastOutputContentSignal = remember { longArrayOf(Long.MIN_VALUE) }
     // Compile lazily once in LIGHT, never during OFF/BASIC or on each Shape invalidation.
     val effectCache = remember { GlassMaterialCache() }
     val recording = remember { DemoGlassCommands() }
@@ -374,6 +399,11 @@ internal fun Modifier.liquidGlassMaterial(shape: Shape, segment: GlassCardSegmen
         }
         val effect = effectCache.value
         layer.renderEffect = effect.effect
+        layer.compositingStrategy = androidx.compose.ui.graphics.layer.CompositingStrategy.Auto
+        outputLayer.renderEffect = null
+        outputLayer.compositingStrategy = if (effect.effect != null)
+            androidx.compose.ui.graphics.layer.CompositingStrategy.Offscreen
+        else androidx.compose.ui.graphics.layer.CompositingStrategy.Auto
         val enhanced = mode != PlayerMenuMaterialMode.OFF
         val light = Brush.linearGradient(
             if (enhanced) EnhancedGlassLightColors else BasicGlassLightColors,
@@ -414,7 +444,10 @@ internal fun Modifier.liquidGlassMaterial(shape: Shape, segment: GlassCardSegmen
                         producerView.rootView !== view.rootView
                     if (!crossWindow) lastRecordedExternalSignal[0] = Long.MIN_VALUE
                     val externalChanged = crossWindow && lastRecordedExternalSignal[0] != externalSignal
-                    if (layer.size != buffer || recording.needsRecording(sourceLayer, buffer, inset, mapping) || externalChanged) {
+                    val liveContentSignal = contentSignal ?: Long.MIN_VALUE
+                    val contentChanged = lastOutputContentSignal[0] != liveContentSignal
+                    val needsRecord = layer.size != buffer || recording.needsRecording(sourceLayer, buffer, inset, mapping) || externalChanged || contentChanged
+                    if (needsRecord) {
                         val retainedMapping = mapping
                         layer.record(size=buffer) {
                             withTransform({transform(retainedMapping.cachedMatrix())}) {drawLayer(sourceLayer)}
@@ -422,13 +455,23 @@ internal fun Modifier.liquidGlassMaterial(shape: Shape, segment: GlassCardSegmen
                         recording.recorded(sourceLayer, buffer, inset, mapping)
                         lastRecordedExternalSignal[0] = if (crossWindow) externalSignal else Long.MIN_VALUE
                     }
-                    withTransform({translate(-inset.toFloat(),-inset.toFloat())}) {drawLayer(layer)}
+                    if (needsRecord || outputLayer.size != buffer || lastOutputEffect[0] !== effect.effect) {
+                        outputLayer.record(size = buffer) { drawLayer(layer) }
+                        lastOutputEffect[0] = effect.effect
+                        lastOutputContentSignal[0] = liveContentSignal
+                    }
+                    withTransform({translate(-inset.toFloat(),-inset.toFloat())}) {drawLayer(outputLayer)}
                     replayedSource = true
                 }
             }
             if (!replayedSource) {
                 lastRecordedExternalSignal[0] = Long.MIN_VALUE
-                if (recording.forget()) layer.record(size = IntSize(1, 1)) { }
+                lastOutputEffect[0] = null
+                lastOutputContentSignal[0] = Long.MIN_VALUE
+                if (recording.forget()) {
+                    layer.record(size = IntSize(1, 1)) { }
+                    outputLayer.record(size = IntSize(1, 1)) { }
+                }
             }
             val optical = .70f+.30f*GlassOptics.opticalProgress(p)
             val tintAmount = glassChromaticTintAmount(tint, .022f)

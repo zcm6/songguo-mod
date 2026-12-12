@@ -26,7 +26,7 @@ interface MusicSourceApi {
         @Query("type") type: Int = 1,
         @Query("limit") limit: Int = 20,
         @Query("offset") offset: Int = 0,
-    ): NeteaseSearchResponse
+    ): JsonObject
 
     /** 匿名获取标准音质播放地址；仅返回平台允许匿名播放/试听的内容。 */
     @FormUrlEncoded
@@ -104,17 +104,6 @@ interface MusicSourceApi {
     ): NeteaseLikedSongsResponse
 
 }
-
-@Serializable
-data class NeteaseSearchResponse(
-    val result: NeteaseSearchResult? = null,
-)
-
-@Serializable
-data class NeteaseSearchResult(
-    val songCount: Int = 0,
-    val songs: List<NeteaseSong> = emptyList(),
-)
 
 @Serializable
 data class NeteaseSong(

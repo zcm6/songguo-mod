@@ -173,6 +173,10 @@ class PlaybackListeningRecorder(
                 iterator.remove()
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: IllegalArgumentException) {
+                // Non-retryable schema/source rejection must not head-of-line deadlock all subsequent writes.
+                metadataByEvent.remove(next.write.snapshot.eventId)
+                iterator.remove()
             } catch (_: Exception) {
                 _failure.value = "聆听记录未能保存，请重试；播放不受影响"
                 return

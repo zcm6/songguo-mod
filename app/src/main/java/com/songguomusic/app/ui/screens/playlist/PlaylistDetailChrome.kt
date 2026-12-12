@@ -14,6 +14,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -56,6 +57,8 @@ import coil3.size.Precision
 import coil3.size.Scale
 import com.songguomusic.app.util.ArtworkRequest
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -76,6 +79,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -110,6 +114,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
+import com.songguomusic.app.data.remote.catalog.qqPlaybackPayFlag
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.repository.FAVORITES_PLAYLIST_ID
@@ -225,10 +230,20 @@ internal fun canDeletePlatformPlaylist(
         MusicSource.KUGOU -> platformData["listid"]
             ?: playlistId.removePrefix(KUGOU_CLOUD_LIST_PREFIX)
                 .takeIf { playlistId.startsWith(KUGOU_CLOUD_LIST_PREFIX) }
+        MusicSource.QISHUI -> platformData["qishuiNativePlaylistId"]
+            ?.takeIf { platformData["qishuiPlaylistType"] in setOf("2", "3", "11") }
+        MusicSource.BODIAN -> com.songguomusic.app.data.remote.parseBodianPlaylistId(playlistId)?.rawId
         else -> null
     }
     return deleteId.isPositiveNumericId()
 }
+
+internal fun canEditPlatformPlaylist(
+    source: MusicSource,
+    owned: Boolean,
+    writable: Boolean,
+    favorite: Boolean,
+): Boolean = (source == MusicSource.BODIAN || source == MusicSource.QISHUI) && owned && writable && !favorite
 
 private fun String?.isPositiveNumericId(): Boolean {
     val normalized = this?.trim().orEmpty()
@@ -484,6 +499,46 @@ internal fun PlaylistDetailHero(
     onLongPressCover: (() -> Unit)? = null,
     heroDetails: (@Composable () -> Unit)? = null,
 ) {
+    PlaylistDetailHero(title, modifier, onLongPressCover) {
+        if (heroDetails != null) {
+            heroDetails()
+        } else {
+            val creator = creatorLabel.takeIf { it.isNotBlank() && it != sourceLabel && it != source.displayName }
+            Row(
+                Modifier.padding(horizontal = PageCardMetrics.HorizontalPadding).padding(top = 4.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+            ) {
+                CatalogCollectionSourceMark(
+                    source = source,
+                    modifier = Modifier.testTag("playlist_hero_source_mark"),
+                    selection = sourceSelection,
+                    label = sourceLabel,
+                )
+                if (accountAvatarUri != null) {
+                    ArtworkImage(uri = accountAvatarUri, fallbackSeed = "account:${source.name}",
+                        cornerRadius = 9.dp, modifier = Modifier.size(18.dp).clip(CircleShape))
+                } else if (creator != null) {
+                    Icon(Icons.Filled.Person, contentDescription = "账号头像", Modifier.size(18.dp))
+                }
+                if (creator != null) {
+                    Text(creator, modifier = Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.bodySmall.withAutoGlassReadability(MaterialTheme.colorScheme.onSurfaceVariant),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PlaylistDetailHero(
+    title: String,
+    modifier: Modifier = Modifier,
+    onLongPressCover: (() -> Unit)? = null,
+    details: @Composable () -> Unit,
+) {
     val header = LocalPlaylistHeaderCollapse.current
     val density = LocalDensity.current
     val haptics by androidx.compose.runtime.rememberUpdatedState(LocalHapticFeedback.current)
@@ -544,39 +599,12 @@ internal fun PlaylistDetailHero(
             horizontalAlignment = Alignment.CenterHorizontally) {
         // Keep the expanded metrics as the scroll-budget input while the toolbar draws the moving title.
         Text(title, Modifier.fillMaxWidth().padding(horizontal = PageCardMetrics.HorizontalPadding)
-            .then(if (titleDrawnInToolbar) Modifier.clearAndSetSemantics { }.drawWithContent { } else Modifier),
+            .then(if (titleDrawnInToolbar) Modifier.clearAndSetSemantics { }.drawWithContent { }
+                else Modifier.semantics { heading() }),
             style = playlistHeroTitleStyle(),
             maxLines = if (travelingTitle) 1 else 2, softWrap = !travelingTitle, overflow = TextOverflow.Ellipsis,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-        if (heroDetails != null) {
-            heroDetails()
-        } else {
-            val creator = creatorLabel.takeIf { it.isNotBlank() && it != sourceLabel && it != source.displayName }
-            Row(
-                Modifier.padding(horizontal = PageCardMetrics.HorizontalPadding).padding(top = 4.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-            ) {
-                CatalogCollectionSourceMark(
-                    source = source,
-                    modifier = Modifier.testTag("playlist_hero_source_mark"),
-                    selection = sourceSelection,
-                    label = sourceLabel,
-                )
-                if (accountAvatarUri != null) {
-                    ArtworkImage(uri = accountAvatarUri, fallbackSeed = "account:${source.name}",
-                        cornerRadius = 9.dp, modifier = Modifier.size(18.dp).clip(CircleShape))
-                } else if (creator != null) {
-                    Icon(Icons.Filled.Person, contentDescription = "账号头像", Modifier.size(18.dp))
-                }
-                if (creator != null) {
-                    Text(creator, modifier = Modifier.weight(1f, fill = false),
-                        style = MaterialTheme.typography.bodySmall.withAutoGlassReadability(MaterialTheme.colorScheme.onSurfaceVariant),
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-        }
+        details()
         }
         }
     }
@@ -736,6 +764,12 @@ internal fun Song.matchesPlaylistQuery(query: String): Boolean {
 }
 
 @Composable
+internal fun rememberPlaylistSearchListState(query: String): LazyListState {
+    val browse = rememberLazyListState()
+    return if (query.isBlank()) browse else key(query) { rememberLazyListState() }
+}
+
+@Composable
 internal fun PlaylistGlassLazyColumn(
     modifier: Modifier = Modifier,
     state: LazyListState = rememberLazyListState(),
@@ -759,6 +793,41 @@ internal data class RemotePlaylistHeroSpec(
     val canBatchRemove: Boolean,
     val canRemoveFromCurrent: Boolean,
 )
+
+@Composable
+internal fun PlaylistDetailScaffold(
+    songs: List<Song>,
+    palette: ListeningCardPalette,
+    artworkDataReady: Boolean,
+    refresh: SongCollectionRefresh,
+    selectionActive: Boolean = false,
+    backdropOwner: String? = null,
+    localArtworkOnly: Boolean = false,
+    onLocalArtworkChange: (Uri?) -> Unit = {},
+    searching: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        containerColor = Color.Transparent,
+        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+    ) { padding ->
+        PlaylistDetailScene(
+            songs = songs,
+            palette = palette,
+            playlistArrival = true,
+            selectionActive = selectionActive,
+            artworkDataReady = artworkDataReady,
+            refresh = refresh,
+            backdropOwner = backdropOwner,
+            localArtworkOnly = localArtworkOnly,
+            onLocalArtworkChange = onLocalArtworkChange,
+            searching = searching,
+        ) {
+            Column(Modifier.fillMaxSize().padding(padding), content = content)
+        }
+    }
+}
 
 @Composable
 internal fun RemotePlaylistDetailScaffold(
@@ -792,7 +861,7 @@ internal fun RemotePlaylistDetailScaffold(
     onBatchDownload: (() -> Unit)? = null,
     loadError: String? = null,
     onRetryLoad: (() -> Unit)? = null,
-    isSongFavorite: (Song) -> Boolean,
+    isSongFavorite: (Song) -> Boolean?,
     isSongBusy: (Int, Song) -> Boolean,
     canStartPlayback: () -> Boolean,
     onPlaySong: (Int, Song) -> Unit,
@@ -801,6 +870,7 @@ internal fun RemotePlaylistDetailScaffold(
     onAddSongToPlaylist: (Song) -> Unit,
     onRemoveSongFromCurrent: (Song) -> Unit,
     onDownloadSong: ((Song) -> Unit)? = null,
+    onReadMissingQqPrice: (suspend (Song) -> Unit)? = null,
 ) {
     val prewarmContext = LocalContext.current.applicationContext
     val prewarmKeys = remember(songs) { songs.take(16).map { it.albumArtUri } }
@@ -819,153 +889,154 @@ internal fun RemotePlaylistDetailScaffold(
             )
         }
     }
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        containerColor = Color.Transparent,
-        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
-    ) { padding ->
-        PlaylistDetailScene(
-            songs = songs,
+    PlaylistDetailScaffold(
+        songs = songs,
+        palette = palette,
+        selectionActive = selection.active,
+        artworkDataReady = !loading || refreshing,
+        refresh = SongCollectionRefresh(refreshing, refreshEnabled, onRefresh),
+        backdropOwner = backdropOwner,
+    ) {
+        val heroCoverUri = hero?.artworkUri ?: songs.firstOrNull()?.albumArtUri
+        val coverSave = rememberCoverSaveController(
+            coverUri = heroCoverUri,
+            title = hero?.title.orEmpty(),
+            category = CoverSaveCategory.PLAYLIST,
             palette = palette,
-            selectionActive = selection.active,
-            artworkDataReady = !loading || refreshing,
-            refresh = SongCollectionRefresh(refreshing, refreshEnabled, onRefresh),
-            playlistArrival = true,
-            backdropOwner = backdropOwner,
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            val heroCoverUri = hero?.artworkUri ?: songs.firstOrNull()?.albumArtUri
-            val coverSave = rememberCoverSaveController(
-                coverUri = heroCoverUri,
-                title = hero?.title.orEmpty(),
-                category = CoverSaveCategory.PLAYLIST,
-                palette = palette,
-            )
-            val mergedOverflowActions = buildList {
-                val firstDestructive = overflowActions.indexOfFirst { it.destructive }
-                if (firstDestructive < 0) {
-                    addAll(overflowActions)
-                    add(coverSave.overflowAction)
-                } else {
-                    addAll(overflowActions.subList(0, firstDestructive))
-                    add(coverSave.overflowAction)
-                    addAll(overflowActions.subList(firstDestructive, overflowActions.size))
+        )
+        val mergedOverflowActions = buildList {
+            val firstDestructive = overflowActions.indexOfFirst { it.destructive }
+            if (firstDestructive < 0) {
+                addAll(overflowActions)
+                add(coverSave.overflowAction)
+            } else {
+                addAll(overflowActions.subList(0, firstDestructive))
+                add(coverSave.overflowAction)
+                addAll(overflowActions.subList(firstDestructive, overflowActions.size))
+            }
+        }
+        PlaylistDetailTopBar(
+            searchActive = searchActive,
+            searchQuery = searchQuery,
+            onSearchActiveChange = onSearchActiveChange,
+            onSearchQueryChange = onSearchQueryChange,
+            onBack = { if (selection.active) selection.finish() else onBack() },
+            menuGlassColor = palette.accent,
+            overflowActions = mergedOverflowActions,
+        )
+        when {
+            loading && !refreshing && hero == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+            hero == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(Icons.Filled.Cloud, contentDescription = null)
+                    Spacer(Modifier.height(8.dp))
+                    Text(unavailableMessage)
+                    if (loadError != null && refreshEnabled && !refreshing && onRetryLoad != null) {
+                        TextButton(onClick = onRetryLoad) { Text("重新加载") }
+                    }
                 }
             }
-            Column(Modifier.fillMaxSize().padding(padding)) {
-                PlaylistDetailTopBar(
-                    searchActive = searchActive,
-                    searchQuery = searchQuery,
-                    onSearchActiveChange = onSearchActiveChange,
-                    onSearchQueryChange = onSearchQueryChange,
-                    onBack = { if (selection.active) selection.finish() else onBack() },
-                    menuGlassColor = palette.accent,
-                    overflowActions = mergedOverflowActions,
+            else -> {
+                PlaylistDetailHero(
+                    artworkUri = hero.artworkUri,
+                    fallbackSeed = hero.fallbackSeed,
+                    title = hero.title,
+                    source = hero.source,
+                    accountAvatarUri = hero.accountAvatarUri,
+                    creatorLabel = hero.creatorLabel,
+                    sourceSelection = hero.sourceSelection,
+                    sourceLabel = hero.sourceLabel,
+                    metadataLabel = hero.countLabel,
+                    canPlay = canPlay,
+                    onPlayAll = onPlayAll,
+                    onShuffle = onShuffle,
+                    songs = songs,
+                    onLongPressCover = if (heroCoverUri != null && !selection.active) coverSave.requestConfirm else null,
                 )
-                when {
-                    loading && !refreshing && hero == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator()
-                    }
-                    hero == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(Icons.Filled.Cloud, contentDescription = null)
-                            Spacer(Modifier.height(8.dp))
-                            Text(unavailableMessage)
+                PlaylistBatchBar(
+                    selection = selection,
+                    visibleSongs = visibleSongs,
+                    countLabel = hero.countLabel,
+                    canPlay = canPlay,
+                    onPlayAll = onPlayAll,
+                    busy = batchBarBusy,
+                    canRemove = hero.canBatchRemove,
+                    onPlayNext = onBatchPlayNext,
+                    onCollect = onBatchCollect,
+                    onRemove = onBatchRemove,
+                    onDownload = onBatchDownload,
+                    removeFromFavorites = hero.favorite,
+                    canCollect = true,
+                )
+                PlaylistGlassListCard(
+                    palette = palette,
+                    followSongListEnd = true,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = PageCardMetrics.HorizontalPadding, end = PageCardMetrics.HorizontalPadding),
+                ) {
+                    when {
+                        loading && !refreshing && songs.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
                         }
-                    }
-                    else -> {
-                        PlaylistDetailHero(
-                            artworkUri = hero.artworkUri,
-                            fallbackSeed = hero.fallbackSeed,
-                            title = hero.title,
-                            source = hero.source,
-                            accountAvatarUri = hero.accountAvatarUri,
-                            creatorLabel = hero.creatorLabel,
-                            sourceSelection = hero.sourceSelection,
-                            sourceLabel = hero.sourceLabel,
-                            metadataLabel = hero.countLabel,
-                            canPlay = canPlay,
-                            onPlayAll = onPlayAll,
-                            onShuffle = onShuffle,
-                            songs = songs,
-                            onLongPressCover = if (heroCoverUri != null && !selection.active) coverSave.requestConfirm else null,
-                        )
-                        PlaylistBatchBar(
-                            selection = selection,
-                            visibleSongs = visibleSongs,
-                            countLabel = hero.countLabel,
-                            canPlay = canPlay,
-                            onPlayAll = onPlayAll,
-                            busy = batchBarBusy,
-                            canRemove = hero.canBatchRemove,
-                            onPlayNext = onBatchPlayNext,
-                            onCollect = onBatchCollect,
-                            onRemove = onBatchRemove,
-                            onDownload = onBatchDownload,
-                            removeFromFavorites = hero.favorite,
-                        )
-                        PlaylistGlassListCard(
-                            palette = palette,
-                            followSongListEnd = true,
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(start = PageCardMetrics.HorizontalPadding, end = PageCardMetrics.HorizontalPadding),
+                        songs.isEmpty() && loadError != null && onRetryLoad != null -> Column(
+                            Modifier.fillMaxWidth().padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            when {
-                                loading && !refreshing && songs.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                    CircularProgressIndicator()
-                                }
-                                songs.isEmpty() && loadError != null && onRetryLoad != null -> Column(
-                                    Modifier.fillMaxWidth().padding(24.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                ) {
-                                    Text(loadError, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    TextButton(onClick = onRetryLoad) { Text("重新加载") }
-                                }
-                                songs.isEmpty() -> PlaylistListEmptyState("这个歌单还没有歌曲")
-                                visibleSongs.isEmpty() && searchQuery.isNotBlank() -> PlaylistListEmptyState("没有找到匹配的歌曲")
-                                else -> PlaylistGlassLazyColumn(
-                                    modifier = Modifier.fillMaxSize().then(songArrival),
-                                    contentPadding = PaddingValues(bottom = 132.dp),
-                                ) {
-                                    itemsIndexed(
-                                        items = visibleSongs,
-                                        key = { _, (index, _) -> rowKeys[index] },
-                                        contentType = { _, _ -> "playlist_song" },
-                                    ) { visibleIndex, (originalIndex, song) ->
-                                        Box(Modifier.fillMaxWidth().onboardingAnchor("playlist_first_song", enabled = visibleIndex == 0)) {
-                                        PlaylistSelectableSongRow(selection, originalIndex, song, enabled = rowSelectionEnabled) {
-                                            val rowFavorite by remember(song, isSongFavorite) {
-                                                derivedStateOf { isSongFavorite(song) }
-                                            }
-                                            val rowBusy by remember(originalIndex, song, isSongBusy) {
-                                                derivedStateOf { isSongBusy(originalIndex, song) }
-                                            }
-                                            AccountPlaylistSongRow(
-                                                song = song,
-                                                isFavorite = rowFavorite,
-                                                busy = rowBusy,
-                                                selectionMode = selection.active,
-                                                onLongPress = {
-                                                    if (rowSelectionEnabled && !batchBarBusy) {
-                                                        selection.startWith(originalIndex, song)
-                                                    }
-                                                },
-                                                canStartPlayback = canStartPlayback,
-                                                canRemoveFromCurrent = hero.canRemoveFromCurrent,
-                                                onPlay = { onPlaySong(originalIndex, song) },
-                                                onPlayNext = { onPlayNextSong(song) },
-                                                onToggleFavorite = { onToggleFavoriteSong(song) },
-                                                onAddToPlaylist = { onAddSongToPlaylist(song) },
-                                                onRemoveFromCurrent = { onRemoveSongFromCurrent(song) },
-                                                onDownload = onDownloadSong?.let { fn -> { fn(song) } },
-                                            )
-                                        }
-                                        }
-                                        if (visibleIndex < visibleSongs.lastIndex) {
-                                            PlaylistSongDivider(palette = palette, contentStartPadding = 80.dp)
-                                        }
+                            Text(loadError, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            TextButton(onClick = onRetryLoad) { Text("重新加载") }
+                        }
+                        songs.isEmpty() -> PlaylistListEmptyState("这个歌单还没有歌曲")
+                        visibleSongs.isEmpty() && searchQuery.isNotBlank() -> PlaylistListEmptyState("没有找到匹配的歌曲")
+                        else -> PlaylistGlassLazyColumn(
+                            modifier = Modifier.fillMaxSize().then(songArrival),
+                            contentPadding = PaddingValues(bottom = 132.dp),
+                        ) {
+                            itemsIndexed(
+                                items = visibleSongs,
+                                key = { _, (index, _) -> rowKeys[index] },
+                                contentType = { _, _ -> "playlist_song" },
+                            ) { visibleIndex, (originalIndex, song) ->
+                                if (onReadMissingQqPrice != null && song.qqPlaybackPayFlag() == null) {
+                                    LaunchedEffect(onReadMissingQqPrice, rowKeys[originalIndex], song.platformData["songtype"]) {
+                                        kotlinx.coroutines.delay(250L)
+                                        onReadMissingQqPrice(song)
                                     }
+                                }
+                                Box(Modifier.fillMaxWidth().onboardingAnchor("playlist_first_song", enabled = visibleIndex == 0)) {
+                                PlaylistSelectableSongRow(selection, originalIndex, song, enabled = rowSelectionEnabled) {
+                                    val rowFavorite by remember(song, isSongFavorite) {
+                                        derivedStateOf { isSongFavorite(song) }
+                                    }
+                                    val rowBusy by remember(originalIndex, song, isSongBusy) {
+                                        derivedStateOf { isSongBusy(originalIndex, song) }
+                                    }
+                                    AccountPlaylistSongRow(
+                                        song = song,
+                                        isFavorite = rowFavorite == true,
+                                        favoriteStatusKnown = rowFavorite != null,
+                                        busy = rowBusy,
+                                        selectionMode = selection.active,
+                                        onLongPress = {
+                                            if (rowSelectionEnabled && !batchBarBusy) {
+                                                selection.startWith(originalIndex, song)
+                                            }
+                                        },
+                                        canStartPlayback = canStartPlayback,
+                                        canRemoveFromCurrent = hero.canRemoveFromCurrent,
+                                        onPlay = { onPlaySong(originalIndex, song) },
+                                        onPlayNext = { onPlayNextSong(song) },
+                                        onToggleFavorite = { onToggleFavoriteSong(song) },
+                                        onAddToPlaylist = { onAddSongToPlaylist(song) },
+                                        onRemoveFromCurrent = { onRemoveSongFromCurrent(song) },
+                                        onDownload = onDownloadSong?.let { fn -> { fn(song) } },
+                                    )
+                                }
+                                }
+                                if (visibleIndex < visibleSongs.lastIndex) {
+                                    PlaylistSongDivider(palette = palette, contentStartPadding = 80.dp)
                                 }
                             }
                         }

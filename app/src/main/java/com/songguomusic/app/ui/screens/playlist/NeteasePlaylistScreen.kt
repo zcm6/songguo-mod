@@ -18,10 +18,12 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.neteaseServiceId
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.RemoteMusicRepository
 import com.songguomusic.app.data.remote.RemotePlaylist
@@ -36,6 +38,7 @@ import com.songguomusic.app.ui.screens.home.deriveAmbientCollectionPalette
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,11 +48,30 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
-/** The selected songs and their account are frozen before opening a picker or confirmation. */
-internal data class NeteasePlaylistBatch(
+/** A picker from a previous visit to the same account must not acquire the new page's authority. */
+internal class NeteasePlaylistOwner(val id: String) {
+    fun isCurrent(page: NeteasePlaylistOwner?, signedInId: Long?): Boolean =
+        page === this && signedInId?.toString() == id
+
+    fun favorite(song: Song, lookup: (Long, String) -> Boolean?): Boolean? =
+        song.neteaseServiceId()?.let { lookup(it, id) }
+}
+
+internal class NeteasePlaylistSelection(
     val songs: List<Song>,
-    val accountId: String,
-)
+    val owner: NeteasePlaylistOwner,
+    val batch: Boolean,
+) {
+    fun isDisplayed(page: NeteasePlaylistOwner?, currentSongs: List<Song>): Boolean {
+        if (owner !== page || songs.isEmpty()) return false
+        if (songs.size == 1) {
+            val id = songs.first().neteaseServiceId() ?: return false
+            return currentSongs.any { it.neteaseServiceId() == id }
+        }
+        val available = currentSongs.mapNotNullTo(HashSet(), Song::neteaseServiceId)
+        return songs.all { it.neteaseServiceId()?.let(available::contains) == true }
+    }
+}
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @HiltViewModel
@@ -65,16 +87,19 @@ class NeteasePlaylistViewModel @Inject constructor(
     val playlist = MutableStateFlow<RemotePlaylist?>(initialCached?.first ?: accountRepository.cachedPlaylist(playlistId))
     val songs = MutableStateFlow<List<Song>>(initialCached?.second.orEmpty())
     private var loadRequest = 0L
+    private var writableRequest = 0L
+    private var pendingPlayback: Job? = null
     val loading = MutableStateFlow(initialCached == null)
     val refreshing = MutableStateFlow(false)
     val resolvingId = MutableStateFlow<Long?>(null)
     val notice = MutableStateFlow<String?>(null)
-    val likedSongIds = accountRepository.likedSongIds
+    internal val favoriteRevision = accountRepository.favoriteRevision
     val writablePlaylists = MutableStateFlow<List<RemotePlaylist>>(emptyList())
     val playlistsLoading = MutableStateFlow(false)
+    val playlistsError = MutableStateFlow<String?>(null)
     val deletingPlaylist = MutableStateFlow(false)
     val batchBusy = MutableStateFlow(false)
-    val accountId = MutableStateFlow<String?>(null)
+    internal val pageOwner = MutableStateFlow<NeteasePlaylistOwner?>(null)
     val accountAvatarUrl = accountRepository.session
         .map { it?.profile?.avatarUrl.orEmpty() }
         .distinctUntilChanged()
@@ -83,21 +108,29 @@ class NeteasePlaylistViewModel @Inject constructor(
         viewModelScope.launch { kotlinx.coroutines.delay(420L); libraryHistory.recordPlaylist(MusicSource.NETEASE, playlistId.toString()) }
         playlist.value = accountRepository.cachedPlaylist(playlistId)
         viewModelScope.launch {
-            var previousAccount: String? = null
             var observedAccount = false
             accountRepository.observePlaylistSongs(playlistId).collectLatest { snapshot ->
-                accountId.value = snapshot.accountId
-                if (observedAccount && snapshot.accountId != previousAccount) {
-                    ++loadRequest
-                    loading.value = false
-                    refreshing.value = false
-                    songs.value = emptyList()
-                    playlist.value = null
-                    writablePlaylists.value = emptyList()
-                    if (snapshot.accountId != null) load()
+                if (!observedAccount || snapshot.accountId != pageOwner.value?.id) {
+                    val switched = observedAccount
+                    observedAccount = true
+                    pageOwner.value = snapshot.accountId?.let(::NeteasePlaylistOwner)
+                    if (snapshot.value == null) {
+                        songs.value = emptyList()
+                        playlist.value = null
+                    }
+                    if (switched) {
+                        cancelPendingPlayback()
+                        ++loadRequest
+                        ++writableRequest
+                        loading.value = false
+                        refreshing.value = false
+                        writablePlaylists.value = emptyList()
+                        playlistsLoading.value = false
+                        playlistsError.value = null
+                        notice.value = null
+                        if (snapshot.accountId != null) load()
+                    }
                 }
-                previousAccount = snapshot.accountId
-                observedAccount = true
                 snapshot.value?.let { cached ->
                     playlist.value = cached.first
                     songs.value = cached.second
@@ -142,41 +175,56 @@ class NeteasePlaylistViewModel @Inject constructor(
     fun playAll(shuffle: Boolean? = null, onStarted: () -> Unit) {
         val list = songs.value
         val index = collectionPlaybackStartIndex(list.size, playerController.playMode.value, shuffle) ?: return
-        play(list[index], shuffle, onStarted)
+        play(index, list[index], shuffle, onStarted)
     }
 
-    fun play(song: Song, shuffle: Boolean? = null, onStarted: () -> Unit) {
+    internal fun cancelPendingPlayback() { pendingPlayback?.cancel() }
+
+    fun play(index: Int, song: Song, shuffle: Boolean? = null, onStarted: () -> Unit) {
         if (resolvingId.value != null || batchBusy.value) return
-        viewModelScope.launch {
+        val snapshot = songs.value
+        if (snapshot.getOrNull(index)?.stableKey != song.stableKey) {
+            notice.value = "歌单内容已更新，请重新选择歌曲"
+            return
+        }
+        val owner = pageOwner.value
+        val playerGuard = playerController.captureHistoryPlaybackGuard()
+        fun isCurrent() = pageOwner.value === owner && songs.value == snapshot &&
+            playerController.isHistoryPlaybackGuardCurrent(playerGuard)
+        pendingPlayback = viewModelScope.launch {
             resolvingId.value = song.id
-            val snapshot = songs.value
-            val index = snapshot.indexOfFirst { it.stableKey == song.stableKey }
-            if (index < 0) {
-                notice.value = "歌单内容已更新，请重新选择歌曲"
-                resolvingId.value = null
-                return@launch
+            try {
+                val session = accountRepository.session.first()
+                if (session?.profile?.userId?.toString() != owner?.id || !isCurrent()) return@launch
+                playerController.warmTrackForPlayback(song)
+                val resolution = remoteMusicRepository.resolvePlayback(song)
+                val currentSession = accountRepository.session.first()
+                currentCoroutineContext().ensureActive()
+                if (currentSession?.profile?.userId?.toString() != owner?.id || currentSession?.cookie != session?.cookie ||
+                    !isCurrent() || resolution.externalStarted) return@launch
+                val playable = resolution.song
+                if (playable == null) {
+                    notice.value = resolution.message ?: "这首歌暂时无法播放"
+                    return@launch
+                }
+                val currentPlaylist = playlist.value
+                val started = playerController.playOnlineQueue(
+                    songs = snapshot, startIndex = index, playableCurrent = playable,
+                    source = currentPlaylist?.name ?: "网易云歌单", playlistKey = "NETEASE:$playlistId",
+                    playlistArtworkUrl = currentPlaylist?.coverUrl, shuffle = shuffle,
+                )
+                if (started) {
+                    resolution.message?.let { notice.value = it }
+                    onStarted()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (isCurrent()) notice.value = error.message ?: "这首歌暂时无法播放"
+            } finally {
+                if (resolvingId.value == song.id) resolvingId.value = null
             }
-            playerController.warmTrackForPlayback(song)
-            val resolution = remoteMusicRepository.resolvePlayback(song)
-            val playable = resolution.song
-            if (playable == null) {
-                notice.value = resolution.message ?: "这首歌暂时无法播放"
-                resolvingId.value = null
-                return@launch
-            }
-            val sourceLabel = playlist.value?.name ?: "网易云歌单"
-            playerController.playOnlineQueue(
-                songs = snapshot,
-                startIndex = index,
-                playableCurrent = playable,
-                source = sourceLabel,
-                playlistKey = "NETEASE:$playlistId",
-                playlistArtworkUrl = playlist.value?.coverUrl,
-                shuffle = shuffle,
-            )
-            resolution.message?.let { notice.value = it }
-            resolvingId.value = null
-            onStarted()
         }
     }
 
@@ -194,29 +242,66 @@ class NeteasePlaylistViewModel @Inject constructor(
         }
     }
 
-    fun toggleFavorite(song: Song) {
-        if (batchBusy.value) return
-        val currentlyLiked = playlist.value?.favorite == true || song.id in likedSongIds.value
-        val previousSongs = songs.value
-        val previousPlaylist = playlist.value
-        if (currentlyLiked && previousPlaylist?.favorite == true) {
-            songs.value = previousSongs.filterNot { it.stableKey == song.stableKey }
-            playlist.value = previousPlaylist.copy(trackCount = songs.value.size)
+    internal fun favorite(song: Song, owner: NeteasePlaylistOwner?): Boolean? =
+        owner?.takeIf { it === pageOwner.value }?.favorite(song, accountRepository::cachedLiked)
+
+    internal suspend fun refreshFavoriteState(owner: NeteasePlaylistOwner) {
+        if (!isCurrent(owner)) return
+        try {
+            accountRepository.refreshLikedSongs()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // The last confirmed values for the displayed account remain available offline.
         }
+    }
+
+    internal fun toggleFavorite(song: Song, displayedOwner: NeteasePlaylistOwner?) {
+        writeSong(song, displayedOwner, "网易云红心操作未完成") { id, owner ->
+            accountRepository.restoreLikedSongs()
+            val liked = accountRepository.cachedLiked(id, owner.id) ?: run {
+                checkOwner(owner)
+                accountRepository.refreshLikedSongs(forceRefresh = true)
+                accountRepository.cachedLiked(id, owner.id)
+            } ?: error("未能确认这首歌的红心状态，请重试")
+            checkOwner(owner)
+            check(songs.value.any { it.neteaseServiceId() == id }) { "歌单内容已更新，请重新选择歌曲" }
+            check(accountRepository.setSongLikedConfirmed(id, !liked, song, expectedOwner = owner.id)) {
+                "网易云未确认红心操作"
+            }
+            if (liked) "已从网易云我喜欢移除" else "已添加到网易云我喜欢"
+        }
+    }
+
+    private fun writeSong(
+        song: Song,
+        owner: NeteasePlaylistOwner?,
+        failureMessage: String,
+        write: suspend (Long, NeteasePlaylistOwner) -> String,
+    ) {
+        if (owner == null || pageOwner.value !== owner || batchBusy.value || resolvingId.value != null || deletingPlaylist.value) return
+        val id = song.neteaseServiceId() ?: return
+        if (songs.value.none { it.neteaseServiceId() == id }) return
+        resolvingId.value = song.id
         viewModelScope.launch {
-            resolvingId.value = song.id
-            runCatching { check(accountRepository.setSongLikedConfirmed(song.id, !currentlyLiked, song)) }
-                .onSuccess {
-                    notice.value = if (currentlyLiked) "已从网易云我喜欢移除" else "已添加到网易云我喜欢"
-                    notice.value?.let { AppNoticeCenter.post(it) }
+            try {
+                if (!isCurrent(owner) || songs.value.none { it.neteaseServiceId() == id }) return@launch
+                val message = write(id, owner)
+                if (isCurrent(owner)) {
+                    notice.value = message
+                    AppNoticeCenter.post(message)
                 }
-                .onFailure {
-                    songs.value = previousSongs
-                    playlist.value = previousPlaylist
-                    notice.value = it.message ?: "网易云红心操作失败"
-                    if (it !is CancellationException) AppNoticeCenter.post("网易云红心操作未完成", failure = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (isCurrent(owner)) {
+                    val message = error.message ?: failureMessage
+                    notice.value = message
+                    AppNoticeCenter.post(message, failure = true)
                 }
-            resolvingId.value = null
+            } finally {
+                if (resolvingId.value == song.id) resolvingId.value = null
+            }
         }
     }
 
@@ -245,26 +330,28 @@ class NeteasePlaylistViewModel @Inject constructor(
         }
     }
 
-    fun remove(song: Song, owner: String?) {
-        if (owner == null || accountId.value != owner || batchBusy.value ||
+    internal fun remove(song: Song, owner: NeteasePlaylistOwner?) {
+        if (owner == null || pageOwner.value !== owner || batchBusy.value ||
             resolvingId.value != null || deletingPlaylist.value) return
         val target = playlist.value?.takeIf { it.owned && !it.favorite } ?: return
+        val id = song.neteaseServiceId() ?: return
         val previousSongs = songs.value
-        if (previousSongs.none { it.stableKey == song.stableKey }) return
-        val remaining = previousSongs.filterNot { it.stableKey == song.stableKey }
+        val remaining = previousSongs.filterNot { it.neteaseServiceId() == id }
+        if (remaining.size == previousSongs.size) return
         val optimisticPlaylist = target.copy(trackCount = remaining.size)
         resolvingId.value = song.id
         songs.value = remaining
         playlist.value = optimisticPlaylist
         viewModelScope.launch {
             try {
-                accountRepository.removeSongFromPlaylist(target.id, song.id, expectedOwner = owner)
-                if (accountId.value == owner) notice.value = "已从网易云歌单移除"
+                if (!isCurrent(owner)) return@launch
+                accountRepository.removeSongFromPlaylist(target.id, id, expectedOwner = owner.id)
+                if (isCurrent(owner)) notice.value = "已从网易云歌单移除"
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                if (accountId.value == owner) {
-                    if (songs.value == remaining && playlist.value == optimisticPlaylist) {
+                if (isCurrent(owner)) {
+                    if (songs.value === remaining && playlist.value === optimisticPlaylist) {
                         songs.value = previousSongs
                         playlist.value = target
                     }
@@ -276,61 +363,55 @@ class NeteasePlaylistViewModel @Inject constructor(
         }
     }
 
-    fun loadWritablePlaylists() {
+    internal fun loadWritablePlaylists(owner: NeteasePlaylistOwner, forceRefresh: Boolean = false) {
+        if (pageOwner.value !== owner) return
+        val request = ++writableRequest
+        playlistsLoading.value = true
+        playlistsError.value = null
         viewModelScope.launch {
-            val requestedAccount = accountRepository.session.first()?.profile?.userId
-            playlistsLoading.value = true
             try {
-                val targets = accountRepository.loadPlaylists().filter(RemotePlaylist::owned)
-                if (accountRepository.session.first()?.profile?.userId == requestedAccount) {
-                    writablePlaylists.value = targets
-                }
-            } catch (error: CancellationException) {
-                throw error
+                if (!isCurrent(owner) || request != writableRequest) return@launch
+                val targets = accountRepository.loadPlaylists(forceRefresh = forceRefresh, allowStaleOnFailure = false)
+                    .filter { it.owned && it.id != playlistId }
+                if (isCurrent(owner) && request == writableRequest) writablePlaylists.value = targets
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
-                if (accountRepository.session.first()?.profile?.userId == requestedAccount) {
-                    notice.value = error.message ?: "网易云歌单加载失败"
-                }
+                if (isCurrent(owner) && request == writableRequest) playlistsError.value = error.message ?: "网易云歌单加载失败"
             } finally {
-                playlistsLoading.value = false
+                if (request == writableRequest) playlistsLoading.value = false
             }
         }
     }
 
-    fun addToPlaylist(target: RemotePlaylist, song: Song) {
-        if (batchBusy.value) return
-        viewModelScope.launch {
-            resolvingId.value = song.id
-            runCatching {
-                check(if (target.favorite) accountRepository.setSongLikedConfirmed(song.id, true, song)
-                else accountRepository.addSongToPlaylistConfirmed(target.id, song.id, song))
-            }
-                .onSuccess {
-                    notice.value = "已收藏到《${target.name}》"
-                    AppNoticeCenter.post("已加入《${target.name}》")
-                }
-                .onFailure {
-                    notice.value = it.message ?: "收藏到歌单失败"
-                    if (it !is CancellationException) AppNoticeCenter.post("未能加入《${target.name}》", failure = true)
-                }
-            resolvingId.value = null
+    internal fun closeWritablePlaylists(owner: NeteasePlaylistOwner) {
+        if (pageOwner.value !== owner) return
+        ++writableRequest
+        playlistsLoading.value = false
+        playlistsError.value = null
+    }
+
+    private suspend fun collectSong(target: RemotePlaylist, song: Song, id: Long, owner: NeteasePlaylistOwner) {
+        check(target.owned && target.id != playlistId && target in writablePlaylists.value) { "请选择可编辑的其他网易云歌单" }
+        val confirmed = if (target.favorite) accountRepository.setSongLikedConfirmed(id, true, song, expectedOwner = owner.id)
+        else accountRepository.addSongToPlaylistConfirmed(target.id, id, song, expectedOwner = owner.id)
+        check(confirmed) { "网易云未确认收藏到歌单" }
+    }
+
+    internal fun addToPlaylist(target: RemotePlaylist, song: Song, owner: NeteasePlaylistOwner) {
+        writeSong(song, owner, "未能加入《${target.name}》") { id, current ->
+            collectSong(target, song, id, current)
+            "已收藏到《${target.name}》"
         }
     }
 
-    internal fun captureBatch(selected: List<Song>): NeteasePlaylistBatch? {
-        if (batchBusy.value || resolvingId.value != null || deletingPlaylist.value) return null
-        val owner = accountId.value ?: run {
-            notice.value = "请先登录网易云音乐"
-            return null
-        }
-        val currentKeys = songs.value.mapTo(HashSet()) { it.stableKey }
-        val targets = selected.filter { it.source == MusicSource.NETEASE && it.stableKey in currentKeys }
-            .distinctBy(Song::stableKey)
-        if (targets.isEmpty()) return null
-        return NeteasePlaylistBatch(targets.toList(), owner)
+    internal fun captureSelection(selected: List<Song>, owner: NeteasePlaylistOwner?, batch: Boolean = true): NeteasePlaylistSelection? {
+        if (owner == null || batchBusy.value || resolvingId.value != null || deletingPlaylist.value) return null
+        val selection = NeteasePlaylistSelection(selected.distinctBy(Song::neteaseServiceId), owner, batch)
+        return selection.takeIf { it.isDisplayed(pageOwner.value, songs.value) }
     }
 
-    internal fun playNextBatch(target: NeteasePlaylistBatch, onCompleted: () -> Unit) {
+    internal fun playNextBatch(target: NeteasePlaylistSelection, onCompleted: () -> Unit) {
         if (batchBusy.value || resolvingId.value != null || deletingPlaylist.value || target.songs.isEmpty()) return
         batchBusy.value = true
         viewModelScope.launch {
@@ -338,10 +419,10 @@ class NeteasePlaylistViewModel @Inject constructor(
             try {
                 // Resolve in displayed order and commit once; cancellation never leaves a partial queue edit.
                 for (song in target.songs) {
-                    checkBatchOwner(target.accountId)
+                    checkOwner(target.owner)
                     try {
                         val resolution = remoteMusicRepository.resolvePlayback(song)
-                        checkBatchOwner(target.accountId)
+                        checkOwner(target.owner)
                         resolution.song?.let(readySongs::add)
                     } catch (error: CancellationException) {
                         throw error
@@ -351,7 +432,7 @@ class NeteasePlaylistViewModel @Inject constructor(
                         // A failed resolution cannot prevent other selected songs from resolving.
                     }
                 }
-                checkBatchOwner(target.accountId)
+                checkOwner(target.owner)
                 currentCoroutineContext().ensureActive()
                 if (readySongs.isEmpty()) {
                     notice.value = "所选歌曲暂时无法播放，未加入下一首"
@@ -376,50 +457,50 @@ class NeteasePlaylistViewModel @Inject constructor(
         }
     }
 
-    internal fun addBatchToPlaylist(target: RemotePlaylist, batch: NeteasePlaylistBatch, onCompleted: () -> Unit) {
-        if (!target.owned || target.id == playlistId || writablePlaylists.value.none { it.id == target.id && it.owned }) {
-            notice.value = "请选择可编辑的其他网易云歌单"
-            return
-        }
-        runBatch(batch, "收藏到《${target.name}》", onCompleted = onCompleted) { song ->
-            if (target.favorite) accountRepository.setSongLiked(song.id, true, song, expectedOwner = batch.accountId)
-            else accountRepository.addSongToPlaylist(target.id, song.id, song, expectedOwner = batch.accountId)
+    internal fun addBatchToPlaylist(target: RemotePlaylist, batch: NeteasePlaylistSelection, onCompleted: () -> Unit) {
+        runBatch(batch, "收藏到《${target.name}》", onCompleted = onCompleted) { song, id ->
+            collectSong(target, song, id, batch.owner)
         }
     }
 
-    internal fun removeBatch(batch: NeteasePlaylistBatch, onCompleted: () -> Unit) {
+    internal fun removeBatch(batch: NeteasePlaylistSelection, onCompleted: () -> Unit) {
+        if (pageOwner.value !== batch.owner) return
         val current = playlist.value
         if (current?.owned != true) {
             notice.value = "这个歌单不支持批量移除"
             return
         }
         val action = if (current.favorite) "取消收藏" else "从歌单移除"
-        runBatch(batch, action, refreshCurrent = true, onCompleted = onCompleted) { song ->
+        runBatch(batch, action, refreshCurrent = true, onCompleted = onCompleted) { song, id ->
             check(playlist.value?.let { it.id == current.id && it.owned && it.favorite == current.favorite } == true) {
                 "歌单内容已变化，请重新选择"
             }
-            if (current.favorite) accountRepository.setSongLiked(song.id, false, song, expectedOwner = batch.accountId)
-            else accountRepository.removeSongFromPlaylist(current.id, song.id, expectedOwner = batch.accountId)
+            if (current.favorite) {
+                check(accountRepository.setSongLikedConfirmed(id, false, song, expectedOwner = batch.owner.id)) { "网易云未确认取消收藏" }
+            } else accountRepository.removeSongFromPlaylist(current.id, id, expectedOwner = batch.owner.id)
         }
     }
 
     private class BatchAccountChanged : IllegalStateException()
 
-    private suspend fun checkBatchOwner(expectedAccount: String) {
+    private suspend fun isCurrent(owner: NeteasePlaylistOwner): Boolean {
+        val signedInId = accountRepository.session.first()?.profile?.userId
+        return owner.isCurrent(pageOwner.value, signedInId)
+    }
+
+    private suspend fun checkOwner(owner: NeteasePlaylistOwner) {
         currentCoroutineContext().ensureActive()
-        if (accountRepository.session.first()?.profile?.userId?.toString() != expectedAccount) {
-            throw BatchAccountChanged()
-        }
+        if (!isCurrent(owner)) throw BatchAccountChanged()
     }
 
     private fun runBatch(
-        target: NeteasePlaylistBatch,
+        target: NeteasePlaylistSelection,
         action: String,
         refreshCurrent: Boolean = false,
         onCompleted: () -> Unit,
-        operation: suspend (Song) -> Unit,
+        operation: suspend (Song, Long) -> Unit,
     ) {
-        if (batchBusy.value || resolvingId.value != null || deletingPlaylist.value || target.songs.isEmpty()) return
+        if (batchBusy.value || resolvingId.value != null || deletingPlaylist.value || !target.isDisplayed(pageOwner.value, songs.value)) return
         batchBusy.value = true
         viewModelScope.launch {
             var completed = 0
@@ -430,10 +511,10 @@ class NeteasePlaylistViewModel @Inject constructor(
             try {
                 for (song in target.songs) {
                     try {
-                        checkBatchOwner(target.accountId)
+                        checkOwner(target.owner)
                         attempted++
-                        operation(song)
-                        checkBatchOwner(target.accountId)
+                        operation(song, checkNotNull(song.neteaseServiceId()) { "缺少有效的网易云歌曲 ID" })
+                        checkOwner(target.owner)
                         completed++
                     } catch (error: CancellationException) {
                         throw error
@@ -446,16 +527,16 @@ class NeteasePlaylistViewModel @Inject constructor(
                 }
                 if (!accountChanged) {
                     try {
-                        checkBatchOwner(target.accountId)
+                        checkOwner(target.owner)
                     } catch (_: BatchAccountChanged) {
                         accountChanged = true
                     }
                 }
                 if (refreshCurrent && attempted > 0 && !accountChanged) {
                     try {
-                        checkBatchOwner(target.accountId)
+                        checkOwner(target.owner)
                         val (meta, tracks) = accountRepository.loadPlaylistSongs(playlistId, forceRefresh = true)
-                        checkBatchOwner(target.accountId)
+                        checkOwner(target.owner)
                         playlist.value = meta
                         songs.value = tracks
                     } catch (error: CancellationException) {
@@ -466,17 +547,17 @@ class NeteasePlaylistViewModel @Inject constructor(
                         refreshFailed = true
                     }
                 }
+                if (accountChanged || !isCurrent(target.owner)) return@launch
                 notice.value = when {
-                    accountChanged -> "账号已变化，批量操作已停止；此前确认完成 $completed 首"
                     failed == 0 -> "已将 $completed 首歌曲${action}"
                     completed == 0 -> "$failed 首歌曲的操作未能确认完成，请刷新后检查"
                     else -> "已确认${action} $completed 首，另有 $failed 首未能确认，请刷新后检查"
                 } + if (refreshFailed) "；列表刷新失败，请稍后刷新" else ""
-                if (completed == target.songs.size && !accountChanged) onCompleted()
+                if (completed == target.songs.size) onCompleted()
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
-                notice.value = "批量操作未完成，此前确认完成 $completed/${target.songs.size} 首"
+                if (isCurrent(target.owner)) notice.value = "批量操作未完成，此前确认完成 $completed/${target.songs.size} 首"
             } finally {
                 batchBusy.value = false
             }
@@ -492,20 +573,25 @@ fun NeteasePlaylistScreen(
     viewModel: NeteasePlaylistViewModel = hiltViewModel(),
     onOpenCollectionPlayer: () -> Unit = onOpenPlayer,
 ) {
+    LifecycleResumeEffect(viewModel) {
+        onPauseOrDispose { viewModel.cancelPendingPlayback() }
+    }
     val playlist by viewModel.playlist.collectAsStateWithLifecycle()
     val songs by viewModel.songs.collectAsStateWithLifecycle()
     val loading by viewModel.loading.collectAsStateWithLifecycle()
     val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
     val songArrival = Modifier.contentArrival(viewModel, hasContent = songs.isNotEmpty(), loading = loading && !refreshing)
     val resolvingIdState = viewModel.resolvingId.collectAsStateWithLifecycle()
-    val likedSongIdsState = viewModel.likedSongIds.collectAsStateWithLifecycle()
+    val favoriteRevision by viewModel.favoriteRevision.collectAsStateWithLifecycle()
     val anyResolving by remember(resolvingIdState) { derivedStateOf { resolvingIdState.value != null } }
     val writablePlaylists by viewModel.writablePlaylists.collectAsStateWithLifecycle()
     val playlistsLoading by viewModel.playlistsLoading.collectAsStateWithLifecycle()
+    val playlistsError by viewModel.playlistsError.collectAsStateWithLifecycle()
     val deletingPlaylist by viewModel.deletingPlaylist.collectAsStateWithLifecycle()
     val batchBusyState = viewModel.batchBusy.collectAsStateWithLifecycle()
     val batchBusy by batchBusyState
-    val accountId by viewModel.accountId.collectAsStateWithLifecycle()
+    val owner = viewModel.pageOwner.collectAsStateWithLifecycle().value
+    val accountId = owner?.id
     val accountAvatarUrl by viewModel.accountAvatarUrl.collectAsStateWithLifecycle(initialValue = "")
     val accountAvatarUri = remember(accountAvatarUrl) {
         accountAvatarUrl.takeIf(String::isNotBlank)?.let(Uri::parse)
@@ -513,16 +599,20 @@ fun NeteasePlaylistScreen(
     val palette = animateListeningCardPalette(
         remember(playbackGlassColor) { deriveAmbientCollectionPalette(playbackGlassColor) },
     )
-    var addTarget by remember { mutableStateOf<Song?>(null) }
-    var batchAddTarget by remember { mutableStateOf<NeteasePlaylistBatch?>(null) }
-    var batchUnfavoriteTarget by remember { mutableStateOf<NeteasePlaylistBatch?>(null) }
+    var addTarget by remember(owner) { mutableStateOf<NeteasePlaylistSelection?>(null) }
+    var batchUnfavoriteTarget by remember(owner) { mutableStateOf<NeteasePlaylistSelection?>(null) }
+    fun openPicker(selected: List<Song>, batch: Boolean) {
+        val picked = viewModel.captureSelection(selected, owner, batch) ?: return
+        addTarget = picked
+        viewModel.loadWritablePlaylists(picked.owner)
+    }
     var showPlaylistActionConfirm by rememberSaveable { mutableStateOf(false) }
     var searchActive by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     val visibleSongs = remember(songs, searchQuery) { playlistVisibleSongs(songs, searchQuery) }
     val rowKeys = remember(songs) { songCollectionRowKeys(songs) }
     val playlistAction = playlist?.let { neteasePlaylistActionKind(it.owned, it.favorite) }
-    val selection = rememberPlaylistBatchSelection(songs, resetKey = "${playlist?.id}:$accountId")
+    val selection = rememberPlaylistBatchSelection(songs, resetKey = owner)
     val refreshEnabled = refreshing || (!loading && !selection.active && !batchBusy && !deletingPlaylist && !anyResolving)
     val playAll = com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin {
         viewModel.playAll(onStarted = onOpenCollectionPlayer)
@@ -538,9 +628,8 @@ fun NeteasePlaylistScreen(
         if (!accountId.isNullOrBlank() && hasSongs) viewModel.warmPlaybackTransport()
     }
 
-    LaunchedEffect(accountId) {
-        batchAddTarget = null
-        batchUnfavoriteTarget = null
+    LaunchedEffect(viewModel, owner) {
+        if (owner != null) viewModel.refreshFavoriteState(owner)
     }
 
     val hero = playlist?.let { current ->
@@ -624,17 +713,12 @@ fun NeteasePlaylistScreen(
         onPlayAll = playAll,
         onShuffle = shuffle,
         onBatchPlayNext = {
-            viewModel.captureBatch(selection.selectedSongs(songs))?.let { viewModel.playNextBatch(it, selection::finish) }
+            viewModel.captureSelection(selection.selectedSongs(songs), owner)?.let { viewModel.playNextBatch(it, selection::finish) }
         },
-        onBatchCollect = {
-            viewModel.captureBatch(selection.selectedSongs(songs))?.let {
-                batchAddTarget = it
-                viewModel.loadWritablePlaylists()
-            }
-        },
+        onBatchCollect = { openPicker(selection.selectedSongs(songs), batch = true) },
         onBatchRemove = {
             val currentPlaylist = playlist ?: return@RemotePlaylistDetailScaffold
-            viewModel.captureBatch(selection.selectedSongs(songs))?.let {
+            viewModel.captureSelection(selection.selectedSongs(songs), owner)?.let {
                 if (currentPlaylist.favorite) batchUnfavoriteTarget = it
                 else viewModel.removeBatch(it, selection::finish)
             }
@@ -648,22 +732,18 @@ fun NeteasePlaylistScreen(
                 }
             }
         },
-        isSongFavorite = remember(playlist?.favorite, likedSongIdsState) {
-            val favoritePlaylist = playlist?.favorite == true
-            { song: Song -> favoritePlaylist || song.id in likedSongIdsState.value }
+        isSongFavorite = remember(viewModel, owner, favoriteRevision) {
+            { song: Song -> viewModel.favorite(song, owner) }
         },
         isSongBusy = remember(resolvingIdState, batchBusyState) {
             { _: Int, song: Song -> resolvingIdState.value == song.id || batchBusyState.value }
         },
         canStartPlayback = { viewModel.resolvingId.value == null && !viewModel.batchBusy.value },
-        onPlaySong = { _, song -> viewModel.play(song, onStarted = onOpenPlayer) },
+        onPlaySong = { index, song -> viewModel.play(index, song, onStarted = onOpenPlayer) },
         onPlayNextSong = viewModel::playNext,
-        onToggleFavoriteSong = viewModel::toggleFavorite,
-        onAddSongToPlaylist = { song ->
-            addTarget = song
-            viewModel.loadWritablePlaylists()
-        },
-        onRemoveSongFromCurrent = { song -> viewModel.remove(song, accountId) },
+        onToggleFavoriteSong = { song -> viewModel.toggleFavorite(song, owner) },
+        onAddSongToPlaylist = { song -> openPicker(listOf(song), batch = false) },
+        onRemoveSongFromCurrent = { song -> viewModel.remove(song, owner) },
         onDownloadSong = downloadRequest?.let { request -> { song -> request(listOf(song)) } },
     )
 
@@ -676,41 +756,41 @@ fun NeteasePlaylistScreen(
             confirmEnabled = !batchBusy,
             glassColor = palette.accent,
             onConfirm = {
-                batchUnfavoriteTarget = null
-                viewModel.removeBatch(target, selection::finish)
+                if (batchUnfavoriteTarget === target) {
+                    batchUnfavoriteTarget = null
+                    viewModel.removeBatch(target, selection::finish)
+                }
             },
             onDismiss = { batchUnfavoriteTarget = null },
         )
     }
 
-    batchAddTarget?.let { target ->
-        NeteaseAddToPlaylistDialog(
-            playlists = writablePlaylists.filter { it.id != playlist?.id },
-            loading = playlistsLoading,
-            onRefresh = viewModel::loadWritablePlaylists,
-            onAddTo = { id ->
-                writablePlaylists.firstOrNull { it.id == id }?.let {
-                    viewModel.addBatchToPlaylist(it, target, selection::finish)
-                }
-                batchAddTarget = null
-            },
-            onDismiss = { batchAddTarget = null },
-            song = null,
-            glassColor = playbackGlassColor,
-        )
-    }
-
-    addTarget?.let { target ->
-        NeteaseAddToPlaylistDialog(
-            playlists = writablePlaylists.filter { it.id != playlist?.id },
-            loading = playlistsLoading,
-            onRefresh = viewModel::loadWritablePlaylists,
-            onAddTo = { id ->
-                writablePlaylists.firstOrNull { it.id == id }?.let { viewModel.addToPlaylist(it, target) }
+    addTarget?.let { picked ->
+        val singleSong = picked.songs.first().takeUnless { picked.batch }
+        fun closePicker() {
+            if (addTarget === picked) {
                 addTarget = null
+                viewModel.closeWritablePlaylists(picked.owner)
+            }
+        }
+        NeteaseAddToPlaylistDialog(
+            playlists = writablePlaylists,
+            loading = playlistsLoading,
+            errorMessage = playlistsError,
+            onRefresh = { if (addTarget === picked) viewModel.loadWritablePlaylists(picked.owner, forceRefresh = true) },
+            onAddTo = { id ->
+                if (addTarget === picked) {
+                    val target = writablePlaylists.firstOrNull { it.id == id }
+                    closePicker()
+                    if (target != null) {
+                        if (singleSong != null) viewModel.addToPlaylist(target, singleSong, picked.owner)
+                        else viewModel.addBatchToPlaylist(target, picked, selection::finish)
+                    }
+                }
             },
-            onDismiss = { addTarget = null },
-            song = target,
+            onDismiss = ::closePicker,
+            song = singleSong,
+            expectedOwner = picked.owner.id,
             glassColor = playbackGlassColor,
         )
     }

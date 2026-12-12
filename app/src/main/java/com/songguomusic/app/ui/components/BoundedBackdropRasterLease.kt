@@ -1,14 +1,78 @@
 package com.songguomusic.app.ui.components
 
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.view.ViewTreeObserver
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.layer.CompositingStrategy
 import androidx.compose.ui.unit.IntSize
 import java.io.Closeable
+
+/**
+ * Tracks active scroll, touch, and marquee sweeps inside `root_body_backdrop_source`.
+ * While all root body content is completely stationary (idle), `root_body_backdrop_source`
+ * safely leases a hardware `Offscreen` layer so external 21–30fps chrome halos/rims replay
+ * the entire page as a single GPU texture quad instead of re-traversing the page tree.
+ */
+internal class RootBodyActivityTracker {
+    private val main = Handler(Looper.getMainLooper())
+    private var touchEpoch = 0L
+    private var touchActive by mutableStateOf(false)
+    private var activeMarqueeCount by mutableIntStateOf(0)
+    private val busySources = mutableStateListOf<() -> Boolean>()
+    var rootBodyRasterized by mutableStateOf(false)
+
+    val isBusy: Boolean by derivedStateOf {
+        if (touchActive || activeMarqueeCount > 0) return@derivedStateOf true
+        for (i in 0 until busySources.size) {
+            if (busySources[i]()) return@derivedStateOf true
+        }
+        false
+    }
+
+    fun beginTouch() {
+        touchEpoch++
+        touchActive = true
+    }
+
+    fun endTouch(settleDelayMs: Long = 450L) {
+        val epoch = ++touchEpoch
+        main.postDelayed({ if (touchEpoch == epoch) touchActive = false }, settleDelayMs)
+    }
+
+    fun beginMarquee() {
+        activeMarqueeCount++
+    }
+
+    fun endMarquee() {
+        if (activeMarqueeCount > 0) activeMarqueeCount--
+    }
+
+    fun registerBusySource(source: () -> Boolean): () -> Unit {
+        busySources.add(source)
+        return { busySources.remove(source) }
+    }
+
+    fun clear() {
+        touchEpoch++
+        main.removeCallbacksAndMessages(null)
+        touchActive = false
+        rootBodyRasterized = false
+    }
+}
+
+internal val LocalRootBodyActivityTracker = staticCompositionLocalOf<RootBodyActivityTracker?> { null }
 
 /** Home's existing clipped search source remains live; only its replay strategy is leased. */
 @Composable

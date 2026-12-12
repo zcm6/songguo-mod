@@ -10,6 +10,7 @@ import com.songguomusic.app.data.plugins.InstalledMusicPlugin
 import com.songguomusic.app.data.plugins.parsePluginLyrics
 import com.songguomusic.app.util.ZhConv
 import com.songguomusic.app.data.prefs.SettingsRepository
+import com.songguomusic.app.data.remote.BodianLyricsProvider
 import com.songguomusic.app.data.remote.KugouLyricsProvider
 import com.songguomusic.app.data.remote.NeteaseLyricsProvider
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
@@ -62,6 +63,7 @@ class LyricsRepository @Inject constructor(
     private val kugouLyricsProvider: KugouLyricsProvider,
     private val qqLyricsProvider: QqLyricsProvider,
     private val qishuiLyricsProvider: QishuiLyricsProvider,
+    private val bodianLyricsProvider: BodianLyricsProvider,
     private val musicPlugins: MusicPluginRepository,
     private val neteaseAccounts: NeteaseAccountRepository,
     private val platformAccounts: PlatformAccountRepository,
@@ -101,7 +103,13 @@ class LyricsRepository @Inject constructor(
         val onlineEnabled = lastOnlineLyricsEnabled ?: return null
         val simplify = lastSimplifyLyrics ?: return null
         if (!onlineEnabled) return null
-        val owner = runCatching { captureOwner(song) }.getOrNull() ?: return null
+        val owner = try {
+            captureOwner(song)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } ?: return null
         if (!owner.eligible) return null
         val cacheKey = lyricsCacheKey(song)
         val scopedKey = owner.diskNamespace?.let { "$it\u0000$cacheKey" } ?: return null
@@ -347,7 +355,7 @@ class LyricsRepository @Inject constructor(
 
     private fun ownerEvents(song: Song): Flow<OwnerEvent> = when (song.source) {
         MusicSource.NETEASE -> neteaseAccounts.session.map { OwnerEvent(neteaseOwner(it)) }
-        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> platformAccounts.session(song.source)
+        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platformAccounts.session(song.source)
             .map { OwnerEvent(platformOwner(song.source, it)) }
         MusicSource.PLUGIN -> merge(
             musicPlugins.store.plugins.map { OwnerEvent(pluginOwner(song.pluginId.orEmpty(), it)) },
@@ -358,7 +366,7 @@ class LyricsRepository @Inject constructor(
 
     private suspend fun captureOwner(song: Song): LyricsOwnerScope = when (song.source) {
         MusicSource.NETEASE -> neteaseOwner(neteaseAccounts.session.first())
-        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI -> platformOwner(song.source, platformAccounts.session(song.source).first())
+        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platformOwner(song.source, platformAccounts.session(song.source).first())
         MusicSource.PLUGIN -> pluginOwner(song.pluginId.orEmpty(), musicPlugins.store.plugins.value)
         // These routes call the independent LRCLIB endpoint without a source account credential.
         MusicSource.LOCAL, MusicSource.SPOTIFY -> LyricsOwnerScope("LRCLIB:${song.source.name}", null)
@@ -397,6 +405,7 @@ class LyricsRepository @Inject constructor(
         LyricsRoute.QQ -> loadFromProvider(qqLyricsProvider, song)
         LyricsRoute.KUGOU -> loadFromProvider(kugouLyricsProvider, song)
         LyricsRoute.QISHUI -> loadFromProvider(qishuiLyricsProvider, song)
+        LyricsRoute.BODIAN -> loadFromProvider(bodianLyricsProvider, song)
         LyricsRoute.LOCAL -> remoteMusicRepository.fetchLrclibLyrics(
             title = song.title,
             artist = song.artist,
@@ -480,7 +489,7 @@ internal fun PlatformLyricsPayload.restoreLegacyWordTiming(source: MusicSource):
     }
 }
 
-internal enum class LyricsRoute { LOCAL, NETEASE, QQ, KUGOU, QISHUI, LRCLIB, PLUGIN }
+internal enum class LyricsRoute { LOCAL, NETEASE, QQ, KUGOU, QISHUI, BODIAN, LRCLIB, PLUGIN }
 
 internal fun lyricsRouteFor(source: MusicSource): LyricsRoute = when (source) {
     MusicSource.LOCAL -> LyricsRoute.LOCAL
@@ -488,6 +497,7 @@ internal fun lyricsRouteFor(source: MusicSource): LyricsRoute = when (source) {
     MusicSource.QQ -> LyricsRoute.QQ
     MusicSource.KUGOU -> LyricsRoute.KUGOU
     MusicSource.QISHUI -> LyricsRoute.QISHUI
+    MusicSource.BODIAN -> LyricsRoute.BODIAN
     MusicSource.SPOTIFY -> LyricsRoute.LRCLIB
     MusicSource.PLUGIN -> LyricsRoute.PLUGIN
 }

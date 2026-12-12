@@ -4,8 +4,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.util.LruCache
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.core.graphics.drawable.toBitmap
 import coil3.imageLoader
@@ -48,8 +50,11 @@ internal fun recommendationMosaicKey(
         else -> DailyRecommendationRefresh.currentWindowDate()
     },
 ): String? {
+    val windowValid = identity != null &&
+        (identity.windowDate == currentWindow || identity.windowDate == currentWindow.minusDays(1))
+    val hasValidArtwork = members.any { it.second.isNotBlank() && it.second != "null" }
     if (identity == null || identity.accountId.isBlank() || identity.source.isBlank() ||
-        identity.windowDate != currentWindow || members.isEmpty() || members.any { it.second.isBlank() } ||
+        !windowValid || members.isEmpty() || !hasValidArtwork ||
         width <= 0 || height <= 0 || width.toLong() * height > 2_000_000L || !density.isFinite() || density <= 0f) return null
     val digest = MessageDigest.getInstance("SHA-256")
     fun field(value: String) {
@@ -58,7 +63,7 @@ internal fun recommendationMosaicKey(
         digest.update(':'.code.toByte())
         digest.update(bytes)
     }
-    listOf("home-mosaic-v1", identity.source, identity.accountId, identity.windowDate.toString(),
+    listOf("home-mosaic-v2", identity.source, identity.accountId, identity.windowDate.toString(),
         width.toString(), height.toString(), density.toRawBits().toString(), members.size.toString()).forEach(::field)
     members.forEach { (song, uri) -> field(song); field(uri) }
     return digest.digest().joinToString("") { "%02x".format(it) }
@@ -83,9 +88,38 @@ internal object RecommendationMosaicCache {
     private const val DIRECTORY = "recommendation-mosaics-v1"
     private val writes = Mutex()
     private val fileName = Regex("[a-f0-9]{64}\\.png")
+    private val memoryBitmaps = object : LruCache<String, Bitmap>(8) {
+        override fun sizeOf(key: String, value: Bitmap): Int = 1
+    }
+
     private fun file(context: Context, key: String): File {
         require(key.matches(Regex("[a-f0-9]{64}")))
         return File(File(context.cacheDir, DIRECTORY), "$key.png")
+    }
+
+    fun peekMemoryBitmap(key: String?, width: Int, height: Int): Bitmap? {
+        if (key == null || width <= 0 || height <= 0) return null
+        val cached = memoryBitmaps.get(key) ?: return null
+        return cached.takeIf { !it.isRecycled && it.width == width && it.height == height }
+    }
+
+    suspend fun restoreBitmap(context: Context, key: String, width: Int, height: Int): Bitmap? {
+        peekMemoryBitmap(key, width, height)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            peekMemoryBitmap(key, width, height)?.let { return@withContext it }
+            val target = file(context, key)
+            if (!target.isFile || target.length() == 0L) return@withContext null
+            val decoded = BitmapFactory.decodeFile(target.absolutePath)
+            if (decoded == null || decoded.width != width || decoded.height != height) {
+                decoded?.recycle()
+                target.delete()
+                null
+            } else {
+                target.setLastModified(System.currentTimeMillis())
+                memoryBitmaps.put(key, decoded)
+                decoded
+            }
+        }
     }
 
     suspend fun restore(context: Context, key: String, width: Int, height: Int): File? = withContext(Dispatchers.IO) {
@@ -108,10 +142,12 @@ internal object RecommendationMosaicCache {
             val columns = recommendationMosaicColumnCount(songs.size)
             if (columns == 0) return@withLock null
             val artworkUris = songs.map(Song::albumArtUri)
+            val validDistinctUris = artworkUris.filterNotNull().filter { it.toString().isNotBlank() }.distinct()
+            if (validDistinctUris.isEmpty()) return@withLock null
             val side = max((width.toFloat() / columns).roundToInt(), (height / 3f).roundToInt()).coerceAtLeast(1)
             val limiter = Semaphore(4)
             val bitmaps = coroutineScope {
-                artworkUris.distinct().map { uri -> async {
+                validDistinctUris.map { uri -> async {
                     limiter.withPermit {
                         // The visible slots use their own measured rectangles. Keep the square
                         // request used for the durable mosaic, once per distinct artwork URI.
@@ -121,29 +157,40 @@ internal object RecommendationMosaicCache {
                     }
                 } }.awaitAll().toMap()
             }
-            val tiles = artworkUris.map(bitmaps::get)
-            if (tiles.any { it == null }) return@withLock null
+            val tiles = artworkUris.map { uri -> uri?.let(bitmaps::get) }
+            val expectedValidTiles = artworkUris.count { it != null && it.toString().isNotBlank() }
+            val loadedTiles = tiles.count { it != null }
+            // Require at least 75% of real-URI covers so offline failures are never persisted,
+            // while a single permanently missing/404 album cover in a 35-song radar list still caches.
+            if (loadedTiles == 0 || loadedTiles * 4 < expectedValidTiles * 3) return@withLock null
             currentCoroutineContext().ensureActive()
             val target = file(context, key)
             val temporary = File(target.parentFile, "$key.tmp")
             var composed: Bitmap? = null
+            var keptInMemory = false
             try {
                 withContext(Dispatchers.Default) {
                     val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                     composed = output
                     val canvas = Canvas(output)
                     val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    val missingTilePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.argb(64, 128, 128, 128)
+                    }
                     val rows = recommendationMosaicSegments(height, 3)
                     val cols = recommendationMosaicSegments(width, columns)
                     tiles.forEachIndexed { index, original ->
-                        val bitmap = checkNotNull(original)
-                        val software = if (bitmap.config == Bitmap.Config.HARDWARE)
-                            checkNotNull(bitmap.copy(Bitmap.Config.ARGB_8888, false)) else bitmap
+                        val row = rows[index / columns]
+                        val column = cols[index % columns]
+                        val destination = RectF(column.first.toFloat(), row.first.toFloat(),
+                            (column.last + 1).toFloat(), (row.last + 1).toFloat())
+                        if (original == null) {
+                            canvas.drawRect(destination, missingTilePaint)
+                            return@forEachIndexed
+                        }
+                        val software = if (original.config == Bitmap.Config.HARDWARE)
+                            checkNotNull(original.copy(Bitmap.Config.ARGB_8888, false)) else original
                         try {
-                            val row = rows[index / columns]
-                            val column = cols[index % columns]
-                            val destination = RectF(column.first.toFloat(), row.first.toFloat(),
-                                (column.last + 1).toFloat(), (row.last + 1).toFloat())
                             val scale = max(destination.width() / software.width, destination.height() / software.height)
                             canvas.save()
                             canvas.clipRect(destination)
@@ -152,7 +199,7 @@ internal object RecommendationMosaicCache {
                             canvas.drawBitmap(software, -software.width / 2f, -software.height / 2f, paint)
                             canvas.restore()
                         } finally {
-                            if (software !== bitmap) software.recycle()
+                            if (software !== original) software.recycle()
                         }
                     }
                 }
@@ -160,15 +207,22 @@ internal object RecommendationMosaicCache {
                 temporary.outputStream().use { check(checkNotNull(composed).compress(Bitmap.CompressFormat.PNG, 100, it)) }
                 currentCoroutineContext().ensureActive()
                 check(temporary.renameTo(target))
+                composed?.let {
+                    memoryBitmaps.put(key, it)
+                    keptInMemory = true
+                }
                 prune(target.parentFile!!, target)
                 target
             } finally {
-                composed?.recycle()
+                if (!keptInMemory) composed?.recycle()
                 temporary.delete()
             }
         } }
 
-    suspend fun invalidate(context: Context, key: String) = withContext(Dispatchers.IO) { file(context, key).delete() }
+    suspend fun invalidate(context: Context, key: String) = withContext(Dispatchers.IO) {
+        memoryBitmaps.remove(key)
+        file(context, key).delete()
+    }
 
     private fun prune(directory: File, keep: File) {
         val files = directory.listFiles().orEmpty().filter { it.isFile && fileName.matches(it.name) }

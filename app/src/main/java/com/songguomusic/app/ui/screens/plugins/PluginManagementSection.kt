@@ -52,6 +52,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.plugins.InstalledMusicPlugin
 import com.songguomusic.app.ui.components.ArtworkImage
@@ -95,11 +96,17 @@ internal fun PluginManagementSection(
     modifier: Modifier = Modifier,
     showDialogs: Boolean = true,
     sourceOnly: Boolean = false,
+    nestedInScrollContainer: Boolean = false,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val plugins by viewModel.plugins.collectAsStateWithLifecycle()
     val plugin = plugins.firstOrNull { it.manifest.id == state.pluginId }
     val page = state.page
+    var playbackOwner by remember { mutableStateOf<Any?>(null) }
+    LifecycleResumeEffect(viewModel, showDialogs) {
+        playbackOwner = if (showDialogs) Any() else null
+        onPauseOrDispose { playbackOwner = null }
+    }
     val rows = remember(page) { page?.let { pluginCatalogRows(it.payload, it.method) }.orEmpty() }
     val listState = rememberLazyListState()
     val busy = state.operation != null
@@ -122,10 +129,10 @@ internal fun PluginManagementSection(
         if (state.loading || visibleOperation != null) {
             LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 18.dp).testTag("plugin_management_progress"))
         }
-        LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), state = listState,
-            verticalArrangement = Arrangement.spacedBy(0.dp)) {
+        val sections = buildList<Pair<Any, @Composable () -> Unit>> {
+            fun add(key: Any, content: @Composable () -> Unit) { add(key to content) }
             if (state.error != null || state.notice != null || visibleOperation != null) {
-                item("status") {
+                add("status") {
                     Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp)) {
                         Text(state.error ?: visibleOperation ?: state.notice.orEmpty(),
                             color = if (state.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -135,7 +142,7 @@ internal fun PluginManagementSection(
                 }
             }
             if (plugin == null) {
-                item("import") {
+                add("import") {
                     Row(Modifier.fillMaxWidth().padding(18.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         PluginAction("导入 ZIP", {
                             if (!busy) importZip.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
@@ -145,21 +152,23 @@ internal fun PluginManagementSection(
                         }, Modifier.weight(1f), !showSwitchBusy)
                     }
                 }
-                items(plugins, key = { "plugin:${it.manifest.id}" }) { installed ->
-                    PluginManagerRow(installed, showSwitchBusy, { if (!busy) viewModel.select(installed.manifest.id) },
-                        { enabled -> if (!busy) viewModel.setEnabled(installed.manifest.id, enabled) })
-                    PluginDivider()
+                plugins.forEach { installed ->
+                    add("plugin:${installed.manifest.id}") {
+                        PluginManagerRow(installed, showSwitchBusy, { if (!busy) viewModel.select(installed.manifest.id) },
+                            { enabled -> if (!busy) viewModel.setEnabled(installed.manifest.id, enabled) })
+                        PluginDivider()
+                    }
                 }
-                if (plugins.isEmpty() && !busy) item("empty") {
+                if (plugins.isEmpty() && !busy) add("empty") {
                     PluginEmpty("还没有插件", "导入 MyGo 插件 ZIP，或填写插件的 GitHub 仓库地址。")
                 }
             } else if (page == null) {
-                if (!sourceOnly) item("source") {
+                if (!sourceOnly) add("source") {
                     PluginManagerRow(plugin, showSwitchBusy, null, { enabled -> if (!busy) viewModel.setEnabled(plugin.manifest.id, enabled) })
                 }
                 if (plugin.enabled) {
-                    if (!sourceOnly) item("account") { PluginAccount(state, viewModel, !busy) }
-                    if ("stream" in state.capabilities) item("quality") {
+                    if (!sourceOnly) add("account") { PluginAccount(state, viewModel, !busy) }
+                    if ("stream" in state.capabilities) add("quality") {
                         val quality = remember(plugin.manifest.id, state.settingsRevision) {
                             viewModel.repository.store.setting(plugin.manifest.id, "songPlaybackQuality").ifBlank { "high" }
                         }
@@ -177,62 +186,66 @@ internal fun PluginManagementSection(
                             }
                         }
                     }
-                    item("search") {
+                    add("search") {
                         if ("search" in state.capabilities) PluginSearch { query, kind ->
                             viewModel.open("搜索 · $query", "search", buildJsonObject { put("query", query); put("kind", kind); put("offset", 0) })
                         }
                     }
                     val navigation = pluginNavigation(plugin, state.capabilities)
-                    items(navigation, key = { "navigation:${it.second}:${it.third}" }) { (label, method, target) ->
-                        PluginNavigationRow(label, onClick = {
-                            viewModel.open(label, method, if (target.isNotBlank()) buildJsonObject { put("page", target) } else JsonObject(emptyMap()))
-                        })
+                    navigation.forEach { (label, method, target) ->
+                        add("navigation:$method:$target") {
+                            PluginNavigationRow(label, onClick = {
+                                viewModel.open(label, method, if (target.isNotBlank()) buildJsonObject { put("page", target) } else JsonObject(emptyMap()))
+                            })
+                        }
                     }
-                    if ("createPlaylist" in state.capabilities) item("new-playlist") {
+                    if ("createPlaylist" in state.capabilities) add("new-playlist") {
                         PluginNavigationRow("新建歌单", onClick = {
                             prompt = PluginTextPrompt("新建歌单", "歌单名称", confirm = { name ->
                                 viewModel.write("createPlaylist", buildJsonObject { put("name", name) }, "歌单已创建")
                             })
                         })
                     }
-                } else item("enable-hint") {
+                } else add("enable-hint") {
                     Text("启用后可打开此音源的功能。", Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                if (plugin.error != null) item("plugin-error") {
+                if (plugin.error != null) add("plugin-error") {
                     Text(plugin.error.orEmpty(), Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
-                if (plugin.manifest.id == "mygotify") item("actual-source") {
+                if (plugin.manifest.id == "mygotify") add("actual-source") {
                     Text("Spotify 目录 · YouTube Music 音频", Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (!sourceOnly) {
-                    if (plugin.manifest.settings.isNotEmpty()) item("settings-title") { PluginHeading("插件设置") }
-                    items(plugin.manifest.settings, key = { "setting:${it.key}" }) { setting ->
-                        val value = remember(plugin.manifest.id, setting.key, state.settingsRevision) {
-                            viewModel.repository.store.setting(plugin.manifest.id, setting.key)
-                        }
-                        val secret = isSecretSetting(setting.key)
-                        Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp)) {
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(setting.label, style = MaterialTheme.typography.bodyLarge)
-                                    Text(if (value.isBlank()) "未填写" else if (secret) "已填写" else value,
-                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                }
-                                TextButton(enabled = !busy, onClick = {
-                                    prompt = PluginTextPrompt("插件设置", setting.label, value, secret = secret, allowBlank = true,
-                                        confirm = { viewModel.saveSetting(plugin.manifest.id, setting.key, it) })
-                                }) { Text("编辑") }
+                    if (plugin.manifest.settings.isNotEmpty()) add("settings-title") { PluginHeading("插件设置") }
+                    plugin.manifest.settings.forEach { setting ->
+                        add("setting:${setting.key}") {
+                            val value = remember(plugin.manifest.id, setting.key, state.settingsRevision) {
+                                viewModel.repository.store.setting(plugin.manifest.id, setting.key)
                             }
-                            if (setting.help.isNotBlank()) Text(setting.help, style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            if (setting.link.isNotBlank()) PluginExternalLink(setting.link)
+                            val secret = isSecretSetting(setting.key)
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(setting.label, style = MaterialTheme.typography.bodyLarge)
+                                        Text(if (value.isBlank()) "未填写" else if (secret) "已填写" else value,
+                                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    TextButton(enabled = !busy, onClick = {
+                                        prompt = PluginTextPrompt("插件设置", setting.label, value, secret = secret, allowBlank = true,
+                                            confirm = { viewModel.saveSetting(plugin.manifest.id, setting.key, it) })
+                                    }) { Text("编辑") }
+                                }
+                                if (setting.help.isNotBlank()) Text(setting.help, style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (setting.link.isNotBlank()) PluginExternalLink(setting.link)
+                            }
                         }
                     }
-                    item("permissions") {
+                    add("permissions") {
                         PluginHeading("插件权限")
                         Text(plugin.manifest.permissions.network.joinToString("\n").ifBlank { "未声明网络域名" },
                             Modifier.padding(horizontal = 18.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall,
@@ -241,7 +254,7 @@ internal fun PluginManagementSection(
                             Modifier.padding(horizontal = 18.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    item("remove") {
+                    add("remove") {
                         TextButton(enabled = !busy, modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp), onClick = {
                             confirmation = PluginConfirmation("移除插件", "移除 ${plugin.manifest.name}？") {
                                 viewModel.remove(plugin.manifest.id)
@@ -250,7 +263,7 @@ internal fun PluginManagementSection(
                     }
                 }
             } else {
-                item("page-header") {
+                add("page-header") {
                     Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text(page.title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
@@ -266,35 +279,53 @@ internal fun PluginManagementSection(
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                item("page-actions") {
+                add("page-actions") {
                     PluginPageActions(page, state, viewModel,
                         requestText = { prompt = it }, requestConfirmation = { confirmation = it })
                 }
-                items(rows.size, key = { index -> "catalog:$index:${rows[index].kind}:${rows[index].value.pluginText("id")}" }) { index ->
-                    val row = rows[index]
-                    when (row.kind) {
-                        "heading" -> PluginHeading(row.title, row.subtitle)
-                        "empty" -> Text(row.title, Modifier.padding(18.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        "track" -> {
-                            val trackIndex = rows.take(index).count { it.kind == "track" }
-                            PluginTrackRow(row, state, !busy,
-                                onPlay = { viewModel.play(rows, trackIndex) },
-                                viewModel = viewModel, trackIndex = trackIndex)
+                rows.forEachIndexed { index, row ->
+                    add("catalog:$index:${row.kind}:${row.value.pluginText("id")}") {
+                        when (row.kind) {
+                            "heading" -> PluginHeading(row.title, row.subtitle)
+                            "empty" -> Text(row.title, Modifier.padding(18.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            "track" -> {
+                                val trackIndex = rows.take(index).count { it.kind == "track" }
+                                PluginTrackRow(row, state, !busy,
+                                    onPlay = {
+                                        val owner = playbackOwner
+                                        if (owner != null) viewModel.play(page, rows, trackIndex) { playbackOwner === owner }
+                                    },
+                                    viewModel = viewModel, trackIndex = trackIndex)
+                            }
+                            "comment" -> PluginCommentRow(row, state, viewModel)
+                            else -> PluginNavigationRow(row.title, row.subtitle, row.image,
+                                onClick = { openCatalogRow(row, viewModel) })
                         }
-                        "comment" -> PluginCommentRow(row, state, viewModel)
-                        else -> PluginNavigationRow(row.title, row.subtitle, row.image,
-                            onClick = { openCatalogRow(row, viewModel) })
                     }
                 }
                 val more = (page.payload as? JsonObject)?.pluginFlag("more") == true
-                if (more) item("more") {
+                if (more) add("more") {
                     PluginAction("下一页", viewModel::nextPage, Modifier.fillMaxWidth().padding(18.dp), !state.loading && !busy)
                 }
-                if (rows.isEmpty() && !state.loading && page.payload != JsonNull) item("no-content") {
+                if (rows.isEmpty() && !state.loading && page.payload != JsonNull) add("no-content") {
                     PluginEmpty("暂无内容", "此音源当前没有返回可显示的内容。")
                 }
             }
-            item("bottom-space") { Spacer(Modifier.height(16.dp)) }
+            add("bottom-space") { Spacer(Modifier.height(16.dp)) }
+        }
+        if (nestedInScrollContainer) {
+            Column(Modifier.fillMaxWidth()) {
+                sections.forEach { (itemKey, itemContent) ->
+                    androidx.compose.runtime.key(itemKey) { itemContent() }
+                }
+            }
+        } else {
+            LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), state = listState,
+                verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                sections.forEach { (itemKey, itemContent) ->
+                    item(key = itemKey) { itemContent() }
+                }
+            }
         }
     }
     if (showDialogs) {

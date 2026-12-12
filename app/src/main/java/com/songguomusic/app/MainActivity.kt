@@ -11,16 +11,21 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.core.content.ContextCompat
 import androidx.core.view.doOnPreDraw
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.prefs.AnimationSpeed
+import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
 import com.songguomusic.app.data.prefs.FontColorPreference
 import com.songguomusic.app.data.prefs.SettingsRepository
+import com.songguomusic.app.player.PlayerController
 import com.songguomusic.app.ui.AppRoot
 import com.songguomusic.app.ui.theme.MineradioTheme
+import dagger.Lazy
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 
@@ -28,6 +33,7 @@ import javax.inject.Inject
 class MainActivity : ComponentActivity() {
     @Inject lateinit var settingsRepository: SettingsRepository
     @Inject lateinit var mainActivityStartState: MainActivityStartState
+    @Inject lateinit var playerController: Lazy<PlayerController>
     private val refreshRateController by lazy { WindowRefreshRateController(window) }
     private var debugRoute by mutableStateOf<String?>(null)
     private var debugRouteToken by mutableIntStateOf(0)
@@ -69,17 +75,24 @@ class MainActivity : ComponentActivity() {
                 .collectAsStateWithLifecycle(initialValue = null)
             val fontColor: FontColorPreference? by settingsRepository.fontColor
                 .collectAsStateWithLifecycle(initialValue = null)
-            MineradioTheme(
-                animationSpeed = animationSpeed?.multiplier ?: 1f,
-                customFontColorArgb = fontColor?.argb,
-            ) {
-                AppRoot(
-                    measureHomeStartup = savedInstanceState == null,
-                    motionSettingsReady = animationSpeed != null && fontColor != null,
-                    debugRoute = if (BuildConfig.DEBUG) debugRoute else null,
-                    debugRouteToken = if (BuildConfig.DEBUG) debugRouteToken else 0,
-                    debugSkipOnboarding = BuildConfig.DEBUG && debugSkipOnboarding,
-                )
+            val displayRefreshRate: DisplayRefreshRatePreference by settingsRepository.displayRefreshRatePreference
+                .collectAsStateWithLifecycle(initialValue = DisplayRefreshRatePreference.FOLLOW_DISPLAY)
+            SideEffect {
+                DisplayRefreshRateRuntime.update(displayRefreshRate)
+            }
+            CompositionLocalProvider(LocalDisplayRefreshRatePreference provides displayRefreshRate) {
+                MineradioTheme(
+                    animationSpeed = animationSpeed?.multiplier ?: 1f,
+                    customFontColorArgb = fontColor?.argb,
+                ) {
+                    AppRoot(
+                        measureHomeStartup = savedInstanceState == null,
+                        motionSettingsReady = animationSpeed != null && fontColor != null,
+                        debugRoute = if (BuildConfig.DEBUG) debugRoute else null,
+                        debugRouteToken = if (BuildConfig.DEBUG) debugRouteToken else 0,
+                        debugSkipOnboarding = BuildConfig.DEBUG && debugSkipOnboarding,
+                    )
+                }
             }
         }
     }
@@ -104,6 +117,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         mainActivityStartState.setStarted(true)
+        playerController.get().onAppReturnedToForeground()
     }
 
     override fun onResume() {

@@ -20,7 +20,6 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.ui.platform.testTag
-import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.ui.components.GlassDropdownMenuItem as DropdownMenuItem
 import androidx.compose.material3.Icon
 import com.songguomusic.app.ui.components.GlassIconButton as IconButton
@@ -39,7 +38,9 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.ui.screens.catalog.CatalogSongMenuItems
 import com.songguomusic.app.ui.motion.rememberSongPlayerLaunch
 import com.songguomusic.app.ui.motion.rememberSurfaceVisual
@@ -47,7 +48,7 @@ import com.songguomusic.app.ui.motion.surfaceControlSource
 
 private val AccountPlaylistRowMoreId = AtomicLong(0L)
 
-/** Account playlist row shared by Netease, QQ and Kugou; intentionally has no numeric index. */
+/** Shared song row for account playlists and the local music library. */
 @Composable
 fun AccountPlaylistSongRow(
     song: Song,
@@ -63,9 +64,13 @@ fun AccountPlaylistSongRow(
     selectionMode: Boolean = false,
     onLongPress: (() -> Unit)? = null,
     canStartPlayback: () -> Boolean = { true },
+    favoriteStatusKnown: Boolean = true,
+    vipBadgeSong: Song = song,
 ) {
-    val unavailable = song.platformData["unplayable_reason"] != null
-    val playerOriginToken = remember(song.stableKey, song.albumArtUri) { Any() }
+    val qishui = song.source == MusicSource.QISHUI
+    val unavailableReason = song.platformData["unplayable_reason"]?.takeIf { song.source != MusicSource.QQ && !qishui }
+    val rowKey = remember(song) { song.platformRowKey() }
+    val playerOriginToken = remember(rowKey, song.albumArtUri) { Any() }
     val launchPlayer = rememberSongPlayerLaunch(song, onPlay, playerOriginToken)
     val haptic = LocalHapticFeedback.current
     val rowTapModifier = when {
@@ -105,7 +110,7 @@ fun AccountPlaylistSongRow(
             originInstance = playerOriginToken,
         )
         Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f).padding(end = 6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = song.title,
@@ -115,11 +120,11 @@ fun AccountPlaylistSongRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f).songMetadataMarquee(preserveLayoutDuringDecorativePause = true),
                 )
-                if (unavailable) {
+                if (unavailableReason != null) {
                     Spacer(Modifier.width(5.dp))
                     Icon(
                         Icons.Filled.Lock,
-                        contentDescription = "当前账号无播放权益",
+                        contentDescription = unavailableReason,
                         modifier = Modifier.size(15.dp),
                         tint = MaterialTheme.colorScheme.error,
                     )
@@ -134,16 +139,17 @@ fun AccountPlaylistSongRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false).songMetadataMarquee(preserveLayoutDuringDecorativePause = true),
                 )
-                if (song.requiresVipBadge()) {
+                if (vipBadgeSong.requiresVipBadge()) {
                     Spacer(Modifier.width(5.dp))
-                    SongVipBadge(song)
+                    SongVipBadge(vipBadgeSong)
                 }
             }
         }
         if (selectionMode) return@Row
-        val favoriteFeedback = rememberFavoriteCelebration(song.stableKey, isFavorite)
+        val knownFavorite = isFavorite.takeIf { favoriteStatusKnown }
+        val favoriteFeedback = rememberFavoriteCelebration(rowKey.takeIf { favoriteStatusKnown }, knownFavorite)
         IconButton(
-            onClick = { favoriteFeedback.toggle(isFavorite, onToggleFavorite) },
+            onClick = { favoriteFeedback.toggle(knownFavorite, onToggleFavorite) },
             elasticTap = true,
             enabled = !busy,
             modifier = Modifier.size(36.dp),
@@ -154,7 +160,11 @@ fun AccountPlaylistSongRow(
                 } else {
                     SoftLiquidGlyph.FAVORITE_OUTLINE
                 },
-                contentDescription = if (isFavorite) "取消红心" else "添加红心",
+                contentDescription = when {
+                    !favoriteStatusKnown -> "读取红心状态并切换"
+                    isFavorite -> "取消红心"
+                    else -> "添加红心"
+                },
                 modifier = Modifier.size(21.dp).favoriteCelebration(favoriteFeedback),
                 tint = if (isFavorite) {
                     SoftLiquidActiveTint
@@ -164,8 +174,8 @@ fun AccountPlaylistSongRow(
             )
         }
         Box {
-            var menuOpen by remember(song.stableKey) { mutableStateOf(false) }
-            val moreKey = remember(song.stableKey) { "account-playlist-row-more:${AccountPlaylistRowMoreId.incrementAndGet()}" }
+            var menuOpen by remember(rowKey) { mutableStateOf(false) }
+            val moreKey = remember(rowKey) { "account-playlist-row-more:${AccountPlaylistRowMoreId.incrementAndGet()}" }
             val moreKeys = remember(moreKey) { listOf(moreKey) }
             val moreVisual = rememberSurfaceVisual(recordOnDemand = true)
             SideEffect {
@@ -186,7 +196,7 @@ fun AccountPlaylistSongRow(
                 DropdownMenuItem(
                     text = { Text("下一首播放") },
                     leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
-                    enabled = !unavailable,
+                    enabled = unavailableReason == null,
                     executeImmediately = true,
                     onClick = onPlayNext,
                 )
@@ -215,6 +225,7 @@ fun AccountPlaylistSongRow(
                     )
                 }
                 CatalogSongMenuItems(song = song, onDismiss = { menuOpen = false })
+                OfficialTrackMenuItems(song, onDismiss = { menuOpen = false })
                 if (canRemoveFromCurrent) {
                     DropdownMenuItem(
                         text = { Text("从当前歌单删除") },

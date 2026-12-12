@@ -3,6 +3,7 @@ package com.songguomusic.app.ui.screens.player
 import com.songguomusic.app.ui.components.ProvideGlassArtworkBackdrop
 import com.songguomusic.app.ui.components.onboardingAnchor
 import com.songguomusic.app.ui.components.demoLiquidGlass
+import com.songguomusic.app.ui.QueueSongFavorite
 import com.songguomusic.app.ui.components.SoftLiquidFavoriteButton
 import com.songguomusic.app.ui.components.demoGlassForegroundColor
 import com.songguomusic.app.ui.glass.*
@@ -72,12 +73,15 @@ import androidx.compose.material3.MaterialTheme
 import com.songguomusic.app.ui.theme.SongText as Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -138,6 +142,7 @@ import com.songguomusic.app.R
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.model.hasPlaybackQualityAvailability
 import com.songguomusic.app.data.model.availablePlaybackQualities
 import com.songguomusic.app.data.model.playbackQualityCap
@@ -147,6 +152,7 @@ import com.songguomusic.app.data.model.unavailablePlaybackQualities
 import com.songguomusic.app.lyrics.LyricsStage
 import com.songguomusic.app.lyrics.LyricsStageHeaderHeight
 import com.songguomusic.app.lyrics.LyricsStageTopPadding
+import com.songguomusic.app.lyrics.SmoothLyricClock
 import com.songguomusic.app.player.PlayMode
 import com.songguomusic.app.ui.PlayerViewModel
 import com.songguomusic.app.ui.components.AddToPlaylistDialog
@@ -155,13 +161,11 @@ import com.songguomusic.app.ui.components.ImmersiveArtworkBackground
 import com.songguomusic.app.ui.components.LiquidGlassDropdownMenu
 import com.songguomusic.app.ui.components.LocalSongDownloadRequest
 import com.songguomusic.app.ui.components.PlayerMenuMaterialMode
-import com.songguomusic.app.ui.components.NeteaseAddToPlaylistDialog
 import com.songguomusic.app.ui.components.NeteaseCommentsSheet
 import com.songguomusic.app.data.remote.supportsSongComments
 import com.songguomusic.app.ui.components.PlaybackModeIcon
 import com.songguomusic.app.ui.components.PlaybackQualityChip
 import com.songguomusic.app.ui.components.PlaybackQualityMenu
-import com.songguomusic.app.ui.components.PlatformAddToPlaylistDialog
 import com.songguomusic.app.ui.components.QueueListIcon
 import com.songguomusic.app.ui.components.NowPlayingQueueStage
 import com.songguomusic.app.ui.components.QueuePlayerDragHorizontalOutset
@@ -179,6 +183,7 @@ import com.songguomusic.app.ui.components.songMetadataMarquee
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.LocalSurfaceOwner
 import com.songguomusic.app.ui.motion.LocalSurfaceSource
+import com.songguomusic.app.ui.motion.motionFrameRate
 import com.songguomusic.app.ui.components.LocalGlassBackgroundBackdrop
 import com.songguomusic.app.ui.components.LocalPopupCoverBackdrop
 import com.songguomusic.app.ui.motion.LocalPlayerCoverPresentation
@@ -188,6 +193,7 @@ import com.songguomusic.app.ui.motion.referenceCardSmoothPhase
 import com.songguomusic.app.ui.motion.surfaceControlSource
 import com.songguomusic.app.ui.motion.surfaceReturnTarget
 import com.songguomusic.app.ui.screens.catalog.catalogArtistLink
+import com.songguomusic.app.ui.components.OfficialTrackMenuItems
 import com.songguomusic.app.ui.screens.catalog.CatalogSongMenuItems
 import com.songguomusic.app.ui.theme.DeepBackground
 import com.songguomusic.app.ui.theme.NeonCyan
@@ -331,7 +337,8 @@ fun NowPlayingScreen(
     val durationMs by viewModel.durationMs.collectAsStateWithLifecycle()
     val playMode by viewModel.playMode.collectAsStateWithLifecycle()
     val sleepTimerState by viewModel.sleepTimerState.collectAsStateWithLifecycle()
-    val isFavorite by viewModel.isFavorite.collectAsStateWithLifecycle()
+    val displayedSong = song
+    val favorite = rememberPlayerSongFavorite(displayedSong, viewModel)
     val queueSource by viewModel.queueSource.collectAsStateWithLifecycle()
     val queuePlaylistKey by viewModel.queuePlaylistKey.collectAsStateWithLifecycle()
     val lyricsState by viewModel.lyricsState.collectAsStateWithLifecycle()
@@ -394,7 +401,7 @@ fun NowPlayingScreen(
     var qualityMenuOpen by remember { mutableStateOf(false) }
     var showTimerSheet by rememberSaveable { mutableStateOf(false) }
     var showCommentsSheet by rememberSaveable { mutableStateOf(false) }
-    var addTarget by remember { mutableStateOf<Song?>(null) }
+    var addTarget by remember(song?.platformRowKey()) { mutableStateOf<Song?>(null) }
     // NavHost can dispose the retained destination while its catalog child is open.
     // Keep the measured artwork anchor in the existing owner's saveable state so
     // returning to Full does not draw one frame with the fallback artwork layout.
@@ -479,28 +486,46 @@ fun NowPlayingScreen(
     val readLyricFrames = showLyrics && isPlaying && windowFocused && !showCommentsSheet &&
         hasWordTimedLyrics
     val lyricsLifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(viewModel, readLyricFrames) {
+        if (readLyricFrames) {
+            viewModel.acquireWordTimedLyricsClock()
+            onDispose { viewModel.releaseWordTimedLyricsClock() }
+        } else {
+            onDispose {}
+        }
+    }
     // Read current StateFlow value without subscribing NowPlayingScreen's root composition to positionMs ticks.
-    val lyricFramePosition = remember(lyricsSongKey, readLyricFrames) {
-        mutableLongStateOf(viewModel.positionMs.value)
+    val lyricClock = remember(lyricsSongKey, readLyricFrames) { SmoothLyricClock() }
+    val lyricFramePositionExact = remember(lyricsSongKey, readLyricFrames) {
+        mutableDoubleStateOf(viewModel.positionMs.value.toDouble())
     }
     LaunchedEffect(viewModel, lyricsLifecycle, lyricsSongKey, readLyricFrames) {
         if (readLyricFrames && lyricsSongKey != null) {
             lyricsLifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                lyricClock.reset()
                 while (true) {
-                    withFrameNanos {
-                        viewModel.currentLyricPlaybackPositionMs(lyricsSongKey)?.let { position ->
-                            lyricFramePosition.longValue = position
+                    withFrameNanos { frameNanos ->
+                        viewModel.currentLyricPlaybackClockSample(lyricsSongKey)?.let { sample ->
+                            lyricFramePositionExact.doubleValue = lyricClock.sample(
+                                frameNanos = frameNanos,
+                                rawPositionMs = sample.positionMs,
+                                isPlaying = sample.isActuallyPlaying,
+                                playbackSpeed = sample.playbackSpeed,
+                            )
                         }
                     }
                 }
             }
         }
     }
-    val lyricPositionMs = remember(readLyricFrames, lyricFramePosition, lyricOffsetMs, positionState) {
+    val lyricPositionExactMs = remember(readLyricFrames, lyricFramePositionExact, lyricOffsetMs, positionState) {
         {
-            val position = if (readLyricFrames) lyricFramePosition.longValue else positionState.value
-            (position + lyricOffsetMs).coerceAtLeast(0L)
+            val position = if (readLyricFrames) lyricFramePositionExact.doubleValue else positionState.value.toDouble()
+            (position + lyricOffsetMs.toDouble()).coerceAtLeast(0.0)
         }
+    }
+    val lyricPositionMs = remember(lyricPositionExactMs) {
+        { lyricPositionExactMs().toLong() }
     }
     val currentLyricIndex by remember(lyrics, lyricPositionMs) {
         derivedStateOf(structuralEqualityPolicy()) {
@@ -580,7 +605,33 @@ fun NowPlayingScreen(
             .onSizeChanged { playerRootHeightPx = it.height }
             .onGloballyPositioned { playerCoordinates[0] = it },
     ) {
-        Box(Modifier.fillMaxSize().then(artworkCapture)) {
+        val artworkSettledOffscreen = upperStage == PlayerUpperStage.ARTWORK &&
+            !upperStageTransition.isRunning &&
+            coverPresentation?.active?.value != true &&
+            homeBackgroundProgress.value <= 0.001f
+        Box(
+            Modifier
+                .fillMaxSize()
+                .drawWithContent {
+                    // Flatten static multi-layer artwork + mirrors + scrims into one GPU texture while settled.
+                    val layer = commentsBodyBackdrop?.layer
+                    if (layer != null && !layer.isReleased) {
+                        val w = size.width
+                        val h = size.height
+                        val bounded = w.isFinite() && h.isFinite() && w > 0f && h > 0f &&
+                            w <= 4096f && h <= 4096f &&
+                            kotlin.math.ceil(w.toDouble()).toLong() * kotlin.math.ceil(h.toDouble()).toLong() * 4L <= 20L * 1024L * 1024L
+                        val target = if (artworkSettledOffscreen && bounded) {
+                            androidx.compose.ui.graphics.layer.CompositingStrategy.Offscreen
+                        } else {
+                            androidx.compose.ui.graphics.layer.CompositingStrategy.Auto
+                        }
+                        if (layer.compositingStrategy != target) layer.compositingStrategy = target
+                    }
+                    drawContent()
+                }
+                .then(artworkCapture),
+        ) {
             if (upperStageTransition.currentState.usesHomeBackground || upperStage.usesHomeBackground) {
                 val customBackground = LocalCustomPageBackground.current
                 Box(Modifier.matchParentSize().pageSceneBackground(customBackground)
@@ -820,15 +871,17 @@ fun NowPlayingScreen(
                 when {
                     targetStage.isQueue -> {
                         val queue by viewModel.queue.collectAsStateWithLifecycle()
-                        val favoriteKeys by viewModel.favoriteKeys.collectAsStateWithLifecycle()
+                        val favoriteFrame = viewModel.favoriteFrame.collectAsStateWithLifecycle().value
+                        val currentIndex by viewModel.currentQueuePosition.collectAsStateWithLifecycle()
                         NowPlayingQueueStage(
                             queue = queue,
-                            currentSongKey = song?.stableKey,
+                            currentIndex = currentIndex,
                             isPlaying = isPlaying,
+                            playbackControlShowsPause = playbackControlShowsPause.value,
                             barColor = playerGlassColor,
-                            favoriteKeys = favoriteKeys,
+                            favoriteKeys = favoriteFrame.known,
                             onPauseToggle = viewModel::togglePlayAt,
-                            onToggleFavorite = viewModel::toggleFavorite,
+                            onToggleFavorite = { track -> favoriteFrame[track]?.let { viewModel.toggleQueueFavorite(track, it) } },
                             onRemove = { viewModel.removeAt(it) },
                             onMove = viewModel::moveAt,
                             onDismiss = {
@@ -856,7 +909,12 @@ fun NowPlayingScreen(
                                     }
                                 }
                             }
-                        Box(Modifier.fillMaxSize().then(lyricsCrop)) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .motionFrameRate { readLyricFrames || upperStageTransition.isRunning }
+                                .then(lyricsCrop),
+                        ) {
                             LyricsStage(
                                 song = song,
                                 document = lyrics,
@@ -880,6 +938,7 @@ fun NowPlayingScreen(
                                 },
                                 isPlaying = isPlaying,
                                 lyricPositionMs = lyricPositionMs,
+                                lyricPositionExactMs = lyricPositionExactMs,
                             )
                         }
                     }
@@ -942,15 +1001,15 @@ fun NowPlayingScreen(
                 CorePlaybackControls(
                     songAvailable = song != null,
                     isPlaying = playbackControlShowsPause.value,
-                    isFavorite = isFavorite,
+                    favorite = favorite,
                     playMode = playMode,
                     onCyclePlayMode = viewModel::cyclePlayMode,
                     onPrevious = viewModel::previous,
                     onTogglePlay = viewModel::togglePlay,
                     onNext = viewModel::next,
-                    onToggleFavorite = viewModel::toggleFavorite,
+                    onToggleFavorite = { displayedSong?.let { viewModel.togglePlayerFavorite(it, favorite) } },
                     observePrimaryGlyph = transportGlyphObserver,
-                    favoriteSongKey = song?.stableKey,
+                    favoriteSongKey = song?.platformRowKey(),
                 )
             }
             if (lyricsFooter == null) {
@@ -1001,14 +1060,7 @@ fun NowPlayingScreen(
                     if (it) qualityMenuOpen = false
                     menuOpen = it
                 },
-                onAddToPlaylist = {
-                    song?.let { current ->
-                        addTarget = current
-                        if (current.source !in setOf(MusicSource.LOCAL, MusicSource.NETEASE)) {
-                            viewModel.loadPlatformPlaylists(current)
-                        }
-                    }
-                },
+                onAddToPlaylist = { addTarget = displayedSong },
                 onToggleLyrics = {
                     upperStage = if (lyricsModeSelected) {
                         PlayerUpperStage.ARTWORK
@@ -1017,7 +1069,7 @@ fun NowPlayingScreen(
                     }
                 },
                 onRemoveCurrent = viewModel::removeCurrentSong,
-                onOpenComments = openCommentsFromMenu.takeIf { song?.supportsSongComments() == true },
+                onOpenComments = openCommentsFromMenu,
             )
             }
             }
@@ -1044,14 +1096,38 @@ fun NowPlayingScreen(
     }
 
     val commentsSong = song
-    if (showCommentsSheet && commentsSong?.source == MusicSource.KUGOU) {
+    if (showCommentsSheet && commentsSong?.source == MusicSource.QQ) {
+        QqSongCommentsSheet(
+            song = commentsSong,
+            glassColor = playerGlassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = { showCommentsSheet = false },
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
+        )
+    } else if (showCommentsSheet && commentsSong?.source == MusicSource.KUGOU) {
         KugouSongCommentsSheet(
             song = commentsSong,
             glassColor = playerGlassColor,
-            isFavorite = isFavorite,
+            isFavorite = favorite?.liked,
             onDismiss = { showCommentsSheet = false },
-            onToggleFavorite = viewModel::toggleFavorite,
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
             rasterizeRepliesBackdrop = true,
+        )
+    } else if (showCommentsSheet && commentsSong?.source == MusicSource.QISHUI) {
+        QishuiSongCommentsSheet(
+            song = commentsSong,
+            glassColor = playerGlassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = { showCommentsSheet = false },
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
+        )
+    } else if (showCommentsSheet && commentsSong?.source == MusicSource.BODIAN) {
+        BodianSongCommentsSheet(
+            song = commentsSong,
+            glassColor = playerGlassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = { showCommentsSheet = false },
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
         )
     } else if (showCommentsSheet && commentsSong?.source == MusicSource.NETEASE) {
         val commentsUiState = viewModel.commentsUiState.collectAsStateWithLifecycle()
@@ -1061,9 +1137,10 @@ fun NowPlayingScreen(
             viewModel = viewModel,
             commentState = commentsUiState,
             loginState = neteaseLoggedIn,
-            isFavorite = isFavorite,
+            isFavorite = favorite?.liked,
             glassColor = playerGlassColor,
             onDismiss = { showCommentsSheet = false },
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
         )
     }
 
@@ -1078,28 +1155,12 @@ fun NowPlayingScreen(
                 song = target,
                 glassColor = playerGlassColor,
             )
-        } else if (target.source == MusicSource.NETEASE) {
-            val neteasePlaylists by viewModel.neteasePlaylists.collectAsStateWithLifecycle()
-            NeteaseAddToPlaylistDialog(
-                playlists = neteasePlaylists,
-                onAddTo = { id -> viewModel.addNeteaseToPlaylist(id, target.id); addTarget = null },
-                onDismiss = { addTarget = null },
-                song = target,
-                glassColor = playerGlassColor,
-            )
         } else {
-            val platformPlaylists by viewModel.platformPlaylists.collectAsStateWithLifecycle()
-            val platformPlaylistsLoading by viewModel.platformPlaylistsLoading.collectAsStateWithLifecycle()
-            PlatformAddToPlaylistDialog(
-                source = target.source,
-                playlists = platformPlaylists.filter { it.source == target.source &&
-                    (target.source != MusicSource.PLUGIN || it.platformData["pluginId"] == target.pluginId) },
-                loading = platformPlaylistsLoading,
-                onAddTo = { playlist -> viewModel.addPlatformToPlaylist(playlist, target); addTarget = null },
-                onRefresh = { viewModel.loadPlatformPlaylists(target) },
-                onDismiss = { addTarget = null },
+            PlayerCloudPlaylistDialog(
                 song = target,
                 glassColor = playerGlassColor,
+                viewModel = viewModel,
+                onDismiss = { addTarget = null },
             )
         }
     }
@@ -1111,9 +1172,10 @@ private fun NowPlayingNeteaseCommentStateReader(
     viewModel: NowPlayingViewModel,
     commentState: State<NeteaseCommentsUiState>,
     loginState: State<Boolean>,
-    isFavorite: Boolean,
+    isFavorite: Boolean?,
     glassColor: Color,
     onDismiss: () -> Unit,
+    onToggleFavorite: () -> Unit,
 ) {
     val commentsUiState by commentState
     val neteaseLoggedIn by loginState
@@ -1155,7 +1217,7 @@ private fun NowPlayingNeteaseCommentStateReader(
         onLoadMoreReplies = { commentId ->
             viewModel.loadMoreCommentReplies(commentsSong, commentId)
         },
-        onToggleFavorite = viewModel::toggleFavorite,
+        onToggleFavorite = onToggleFavorite,
     )
 }
 
@@ -1291,6 +1353,7 @@ internal fun SongInformationRow(
                                         onClick = { onQualityMenuChange(true) },
                                         modifier = Modifier.testTag(if (compact) "immersive_playback_quality_chip" else "playback_quality_chip"),
                                         returnTargetKey = qualityMenuKey,
+                                        lightweightSurface = compact,
                                     )
                                 }
                                 PlaybackQualityMenu(
@@ -1320,16 +1383,13 @@ internal fun SongInformationRow(
                         }
                     }
                 }
-                if (showInlineActions) {
-                    val commentVisual = if (song?.supportsSongComments() == true) {
-                        rememberSurfaceVisual(commentGlyph = true)
-                    } else null
-                    IconButton(onClick = onOpenComments, modifier = Modifier.size(48.dp),
-                        trackSource = commentVisual == null) {
+                if (showInlineActions && song?.supportsSongComments() == true) {
+                    val commentVisual = rememberSurfaceVisual(commentGlyph = true)
+                    IconButton(onClick = onOpenComments, modifier = Modifier.size(48.dp), trackSource = false) {
                         Box(Modifier.size(PlayerControlGlyphSize).alignToPlayerEndEdge()) {
-                            val glyphModifier = if (commentVisual != null) Modifier.surfaceControlSource(
+                            val glyphModifier = Modifier.surfaceControlSource(
                                 commentVisual,
-                                listOf(commentsSourceKey ?: "comments:${song?.stableKey}"),
+                                listOf(commentsSourceKey ?: "comments:${song.stableKey}"),
                                 PlayerControlGlyphSize / 2,
                                 embeddedIcon = true,
                             ).graphicsLayer {
@@ -1338,7 +1398,7 @@ internal fun SongInformationRow(
                                 val scale = playerCommentGlyphScale(body)
                                 scaleX = scale
                                 scaleY = scale
-                            } else Modifier
+                            }
                             CommentListIcon(
                                 contentDescription = "评论区",
                                 tint = SoftLiquidPearlWhite.copy(alpha = 0.82f),
@@ -1346,6 +1406,8 @@ internal fun SongInformationRow(
                             )
                         }
                     }
+                } else if (showInlineActions) {
+                    Spacer(Modifier.size(48.dp))
                 }
             }
         }
@@ -1365,7 +1427,7 @@ internal fun playerCommentGlyphScale(bodyProgress: Float): Float {
 internal fun CorePlaybackControls(
     songAvailable: Boolean,
     isPlaying: Boolean,
-    isFavorite: Boolean,
+    favorite: QueueSongFavorite?,
     playMode: PlayMode,
     onCyclePlayMode: () -> Unit,
     onPrevious: () -> Unit,
@@ -1440,17 +1502,19 @@ internal fun CorePlaybackControls(
             )
         }
         PlayerEdgeActionSlot(if (compact) 40.dp else PlayerEdgeActionSlotSize) {
-            SoftLiquidFavoriteButton(
-                songKey = favoriteSongKey,
-                isFavorite = isFavorite,
-                enabled = songAvailable,
-                idleTint = controlInk.copy(alpha = if (songAvailable) .74f else .25f),
-                onToggleFavorite = onToggleFavorite,
-                modifier = Modifier.fillMaxSize(),
-                iconModifier = Modifier
-                    .size(if (compact) 22.dp else PlayerControlGlyphSize)
-                    .then(if (compact) Modifier.offset(x = 2.dp) else Modifier.alignToPlayerEndEdge()),
-            )
+            key(favorite?.owner, favorite?.credentialGeneration) {
+                SoftLiquidFavoriteButton(
+                    songKey = favoriteSongKey,
+                    isFavorite = favorite?.liked,
+                    enabled = songAvailable && favorite != null,
+                    idleTint = controlInk.copy(alpha = if (songAvailable) .74f else .25f),
+                    onToggleFavorite = onToggleFavorite,
+                    modifier = Modifier.fillMaxSize(),
+                    iconModifier = Modifier
+                        .size(if (compact) 22.dp else PlayerControlGlyphSize)
+                        .then(if (compact) Modifier.offset(x = 2.dp) else Modifier.alignToPlayerEndEdge()),
+                )
+            }
         }
     }
 }
@@ -1638,7 +1702,7 @@ internal fun PlayerMoreAction(
                         leadingIcon = { Icon(Icons.Filled.Timer, contentDescription = null) },
                         onClick = { openChild(timerKey, openTimer) })
                 }
-                onOpenComments?.let { openComments ->
+                onOpenComments?.takeIf { song?.supportsSongComments() == true }?.let { openComments ->
                     DropdownMenuItem(text = { Text("评论区") },
                         opensChildSurface = true,
                         childSurfaceKey = commentsKey,
@@ -1647,7 +1711,7 @@ internal fun PlayerMoreAction(
                 }
                 if (song != null) {
                     CatalogSongMenuItems(song = song, onDismiss = { onMenuChange(false) },
-                        includeComments = onOpenComments == null)
+                        includeComments = onOpenComments == null && song.supportsSongComments())
                     val downloadRequest = LocalSongDownloadRequest.current
                     if (song.source == MusicSource.NETEASE && downloadRequest != null) {
                         DropdownMenuItem(
@@ -1667,6 +1731,7 @@ internal fun PlayerMoreAction(
                         leadingIcon = { Icon(Icons.Filled.Add, contentDescription = null) },
                         onClick = { openChild(playlistKey, onAddToPlaylist) },
                     )
+                    OfficialTrackMenuItems(song, onDismiss = { onMenuChange(false) })
                 }
                 if (openPlayerAction) {
                     DropdownMenuItem(
@@ -1882,6 +1947,7 @@ private fun AppleMusicProgressBar(
                 var lastLogicalX = 0f
                 var previousDragTime = 0L
                 var wasAtEdge = false
+                var dragActive = false
                 fun valueAt(x: Float): Float {
                     val rawX = x - pointerToLogicalX
                     val clamped = rawX.coerceIn(0f, size.width.toFloat())
@@ -1897,43 +1963,54 @@ private fun AppleMusicProgressBar(
                     lastLogicalX = next / safeMax * size.width
                     return next
                 }
-                detectDragGestures(
-                    onDragStart = { offset ->
-                        slideSpeed = 0f
-                        boundaryPush = 0f
-                        wasAtEdge = false
-                        previousDragTime = 0L
-                        grabbedPointer = grab.pointerId
-                        pointerToLogicalX = if (grab.hasContact) grab.pointerToLogicalX else 0f
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        startDrag()
-                        changeValue(valueAt(offset.x))
-                    },
-                    onDragEnd = {
+                try {
+                    detectDragGestures(
+                        onDragStart = { offset ->
+                            dragActive = true
+                            slideSpeed = 0f
+                            boundaryPush = 0f
+                            wasAtEdge = false
+                            previousDragTime = 0L
+                            grabbedPointer = grab.pointerId
+                            pointerToLogicalX = if (grab.hasContact) grab.pointerToLogicalX else 0f
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            startDrag()
+                            changeValue(valueAt(offset.x))
+                        },
+                        onDragEnd = {
+                            dragActive = false
+                            slideSpeed = 0f; boundaryPush = 0f; wasAtEdge = false
+                            grabbedPointer = Long.MIN_VALUE; pointerToLogicalX = 0f; lastLogicalX = 0f
+                            commit()
+                        },
+                        onDragCancel = {
+                            dragActive = false
+                            slideSpeed = 0f; boundaryPush = 0f; wasAtEdge = false
+                            grabbedPointer = Long.MIN_VALUE; pointerToLogicalX = 0f; lastLogicalX = 0f
+                            cancel()
+                        },
+                    ) { change, _ ->
+                        if (previousDragTime > 0L) {
+                            val elapsed = (change.uptimeMillis - previousDragTime).coerceAtLeast(1L)
+                            val measured = (change.position.x - change.previousPosition.x) / sliderDensity.density * 1000f / elapsed
+                            slideSpeed += (measured - slideSpeed) * .36f
+                        }
+                        previousDragTime = change.uptimeMillis
+                        change.consume()
+                        if (grabbedPointer == Long.MIN_VALUE) {
+                            grabbedPointer = change.id.value
+                        } else if (change.id.value != grabbedPointer) {
+                            pointerToLogicalX = change.previousPosition.x - lastLogicalX
+                            grabbedPointer = change.id.value
+                        }
+                        changeValue(valueAt(change.position.x))
+                    }
+                } finally {
+                    if (dragActive) {
+                        dragActive = false
                         slideSpeed = 0f; boundaryPush = 0f; wasAtEdge = false
-                        grabbedPointer = Long.MIN_VALUE; pointerToLogicalX = 0f; lastLogicalX = 0f
-                        commit()
-                    },
-                    onDragCancel = {
-                        slideSpeed = 0f; boundaryPush = 0f; wasAtEdge = false
-                        grabbedPointer = Long.MIN_VALUE; pointerToLogicalX = 0f; lastLogicalX = 0f
                         cancel()
-                    },
-                ) { change, _ ->
-                    if (previousDragTime > 0L) {
-                        val elapsed = (change.uptimeMillis - previousDragTime).coerceAtLeast(1L)
-                        val measured = (change.position.x - change.previousPosition.x) / sliderDensity.density * 1000f / elapsed
-                        slideSpeed += (measured - slideSpeed) * .36f
                     }
-                    previousDragTime = change.uptimeMillis
-                    change.consume()
-                    if (grabbedPointer == Long.MIN_VALUE) {
-                        grabbedPointer = change.id.value
-                    } else if (change.id.value != grabbedPointer) {
-                        pointerToLogicalX = change.previousPosition.x - lastLogicalX
-                        grabbedPointer = change.id.value
-                    }
-                    changeValue(valueAt(change.position.x))
                 }
             },
         contentAlignment = Alignment.Center,
@@ -1953,9 +2030,9 @@ private fun AppleMusicProgressBar(
                 grab.paintedCenterX = grab.logicalX.coerceIn(grab.halfWidth, (size.width - grab.halfWidth).coerceAtLeast(grab.halfWidth))
             }
         }
-        if (stableLensParameters != null && slotWidth > 0) {
-            val visibleLift = handle.value
-            if (visibleLift > 0.002f) {
+        val showDroplet by remember { derivedStateOf { handle.value > 0.002f } }
+        if (stableLensParameters != null && slotWidth > 0 && showDroplet) {
+            if (true) {
                 CompositionLocalProvider(LocalGlassComponent provides GlassComponent.SLIDER) {
                     val dropletOverlayModifier = remember(progressHue, progressInk) {
                         Modifier.drawWithCache {
@@ -1986,7 +2063,7 @@ private fun AppleMusicProgressBar(
                                 // Magnified refracted track inside the liquid droplet lens.
                                 val lensTrackH = 10.5.dp.toPx() * (0.82f + 0.18f * clampedLift)
                                 val trackTop = (size.height - lensTrackH) * 0.5f
-                                val innerSplitX = ((slotWidth * fraction) - (grab.paintedCenterX - size.width * 0.5f))
+                                val innerSplitX = (grab.logicalX - (grab.paintedCenterX - size.width * 0.5f))
                                     .coerceIn(0f, size.width)
                                 clipRect(0f, 0f, size.width, size.height) {
                                     if (innerSplitX > 0.5f) {
@@ -2055,6 +2132,9 @@ private fun AppleMusicProgressBar(
                                 scaleX = sx
                                 scaleY = sy
                                 alpha = (clampedLift * 1.25f).coerceIn(0f, 1f)
+                            }
+                            .drawWithContent {
+                                if (handle.value > 0.001f) drawContent()
                             }
                             .demoLiquidGlass(CircleShape, stableLensParameters)
                             .then(dropletOverlayModifier),

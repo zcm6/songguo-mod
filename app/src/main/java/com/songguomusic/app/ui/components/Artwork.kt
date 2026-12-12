@@ -227,6 +227,10 @@ fun ArtworkImage(
         }
     }
     val clipShape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+    val pendingOpeningArtwork = openingArtworkPainter.takeIf { asyncLoadSuccessful != true }
+    val realPainter = if (usePreparedMiniPlayerThumbnail) displayedMiniPainter
+        else preparedPainter ?: heldPainter ?: pendingOpeningArtwork
+    val hasOpaqueArtwork = realPainter != null || asyncLoadSuccessful == true
     Box(
         modifier = modifier
             .then(if (originSong != null) Modifier.onGloballyPositioned { originCoordinates = it }
@@ -238,15 +242,12 @@ fun ArtworkImage(
                         uri != null && (prepared != null || loadedOriginIdentity == displayIdentity)
                 } else Modifier)
             .clip(clipShape)
-            .background(gradient.brush),
+            .then(if (hasOpaqueArtwork) Modifier else Modifier.background(gradient.brush)),
     ) {
-        if (displayedMiniPainter == null) FallbackNote(iconTint = gradient.iconTint, modifier = Modifier.align(Alignment.Center))
+        if (!hasOpaqueArtwork) FallbackNote(iconTint = gradient.iconTint, modifier = Modifier.align(Alignment.Center))
         // Playback chrome can be recreated while a catalog page covers the full player.
         // Draw its already-prepared current-song pixels on the first frame instead of starting
         // a new thumbnail request and briefly exposing the music-note placeholder.
-        val pendingOpeningArtwork = openingArtworkPainter.takeIf { asyncLoadSuccessful != true }
-        val realPainter = if (usePreparedMiniPlayerThumbnail) displayedMiniPainter
-            else preparedPainter ?: heldPainter ?: pendingOpeningArtwork
         if (realPainter != null) {
             Image(painter = realPainter, contentDescription = null,
                 contentScale = contentScale, modifier = Modifier.fillMaxSize())
@@ -1015,6 +1016,9 @@ private fun ImmersiveArtworkPainterLayer(
                 .graphicsLayer {
                     scaleX = 1.12f
                     scaleY = 1.12f
+                    if (backgroundBlurModifier !== Modifier) {
+                        compositingStrategy = CompositingStrategy.Offscreen
+                    }
                 }
                 .then(backgroundBlurModifier),
         )
@@ -2094,24 +2098,24 @@ internal fun rememberArtworkDiffusion(uri: Uri?): Bitmap? {
 internal fun Modifier.artworkDiffusion(opacity: Float = .90f): Modifier = composed {
     val diffuse = LocalArtworkDiffusion.current
     val ambient = LocalCoverAmbient.current ?: Color(0xFF44474C)
-    var origin by remember { mutableStateOf(Offset.Zero) }
-    var rootWidth by remember { mutableStateOf(1f) }
-    var rootHeight by remember { mutableStateOf(1f) }
+    val layoutHolder = remember { floatArrayOf(0f, 0f, 1f, 1f) }
     Modifier.onGloballyPositioned {
-        origin = it.positionInRoot()
-        rootWidth = it.findRootCoordinates().size.width.toFloat()
-        rootHeight = it.findRootCoordinates().size.height.toFloat()
+        val pos = it.positionInRoot()
+        val rootSize = it.findRootCoordinates().size
+        layoutHolder[0] = pos.x
+        layoutHolder[1] = pos.y
+        layoutHolder[2] = rootSize.width.toFloat().coerceAtLeast(1f)
+        layoutHolder[3] = rootSize.height.toFloat().coerceAtLeast(1f)
     }.drawWithCache {
         val bitmap = diffuse
-        val paint = bitmap?.let {
+        val shaderMatrix = android.graphics.Matrix()
+        val bitmapShader = bitmap?.let {
+            android.graphics.BitmapShader(it, android.graphics.Shader.TileMode.MIRROR,
+                android.graphics.Shader.TileMode.MIRROR)
+        }
+        val paint = bitmapShader?.let { shaderInstance ->
             Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                shader = android.graphics.BitmapShader(it, android.graphics.Shader.TileMode.MIRROR,
-                    android.graphics.Shader.TileMode.MIRROR).apply {
-                    setLocalMatrix(android.graphics.Matrix().apply {
-                        setScale(rootWidth * .94f / it.width, rootWidth * .94f / it.height)
-                        postTranslate(rootWidth * .03f - origin.x, rootHeight * .08f - origin.y)
-                    })
-                }
+                shader = shaderInstance
                 // Same artwork coordinates as the stage, with a neutral optical film above it.
                 colorFilter = android.graphics.ColorMatrixColorFilter(floatArrayOf(
                     .546f, 0f, 0f, 0f, ambient.red * 255f * .36f,
@@ -2122,9 +2126,21 @@ internal fun Modifier.artworkDiffusion(opacity: Float = .90f): Modifier = compos
                 alpha = (255 * opacity).roundToInt().coerceIn(0, 255)
             }
         }
-        onDrawBehind { if (paint != null) drawIntoCanvas {
-            it.nativeCanvas.drawRect(0f, 0f, size.width, size.height, paint)
-        } }
+        onDrawBehind {
+            if (paint != null && bitmap != null && bitmapShader != null) {
+                val originX = layoutHolder[0]
+                val originY = layoutHolder[1]
+                val rootWidth = layoutHolder[2]
+                val rootHeight = layoutHolder[3]
+                shaderMatrix.reset()
+                shaderMatrix.setScale(rootWidth * .94f / bitmap.width, rootWidth * .94f / bitmap.height)
+                shaderMatrix.postTranslate(rootWidth * .03f - originX, rootHeight * .08f - originY)
+                bitmapShader.setLocalMatrix(shaderMatrix)
+                drawIntoCanvas {
+                    it.nativeCanvas.drawRect(0f, 0f, size.width, size.height, paint)
+                }
+            }
+        }
     }
 }
 

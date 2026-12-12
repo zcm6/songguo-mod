@@ -21,6 +21,8 @@ internal class NeteaseFavoriteIndex {
     private val pending = mutableMapOf<Long, Mutation>()
     private val _likedIds = MutableStateFlow<Set<Long>>(emptySet())
     val likedIds = _likedIds.asStateFlow()
+    private val _favoriteRevision = MutableStateFlow(0L)
+    val favoriteRevision = _favoriteRevision.asStateFlow()
 
     @Synchronized
     fun selectAccount(userId: Long?): Account {
@@ -59,6 +61,12 @@ internal class NeteaseFavoriteIndex {
     @Synchronized
     fun lookup(songId: Long): Boolean? = pending[songId]?.liked
         ?: confirmed[songId] ?: if (complete) false else null
+
+    @Synchronized
+    fun confirmedLiked(songId: Long, expectedOwner: Long): Boolean? {
+        if (account.userId != expectedOwner) return null
+        return confirmed[songId] ?: false.takeIf { complete }
+    }
 
     @Synchronized
     fun beginRead(expected: Account): Read? =
@@ -150,5 +158,6 @@ internal class NeteaseFavoriteIndex {
         val ids = confirmed.filterValues { it }.keys.toMutableSet()
         pending.values.forEach { if (it.liked) ids.add(it.songId) else ids.remove(it.songId) }
         _likedIds.value = ids
+        _favoriteRevision.value += 1
     }
 }

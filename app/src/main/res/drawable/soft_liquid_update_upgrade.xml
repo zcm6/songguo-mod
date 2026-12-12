@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Sculpted Soft Liquid 3D squircle badge with transparent cut-out upward upgrade glyph. -->
+    <path
+        android:fillType="evenOdd"
+        android:pathData="M8.5,2.6H15.5C18.76,2.6 21.4,5.24 21.4,8.5V15.5C21.4,18.76 18.76,21.4 15.5,21.4H8.5C5.24,21.4 2.6,18.76 2.6,15.5V8.5C2.6,5.24 5.24,2.6 8.5,2.6ZM12.88,6.78C12.4,6.27 11.6,6.27 11.12,6.78L7.48,10.62C6.99,11.14 7.02,11.96 7.54,12.44C8.05,12.92 8.86,12.89 9.34,12.38L10.72,10.92V14.35C10.72,15.06 11.29,15.63 12,15.63C12.71,15.63 13.28,15.06 13.28,14.35V10.92L14.66,12.38C15.14,12.89 15.95,12.92 16.46,12.44C16.98,11.96 17.01,11.14 16.52,10.62L12.88,6.78ZM8.9,16.55C8.32,16.55 7.85,17.02 7.85,17.6C7.85,18.18 8.32,18.65 8.9,18.65H15.1C15.68,18.65 16.15,18.18 16.15,17.6C16.15,17.02 15.68,16.55 15.1,16.55H8.9Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="4"
+                android:startY="3"
+                android:endX="20"
+                android:endY="22"
+                android:startColor="#FFFFFFFF"
+                android:centerColor="#FFF6F1E6"
+                android:endColor="#FFB9A99B" />
+        </aapt:attr>
+    </path>
+    <path
+        android:pathData="M5.2,9.2C5.4,6.3 7.2,4.5 10.6,4.2"
+        android:fillColor="#00000000"
+        android:strokeWidth="0.7"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="5"
+                android:startY="4.5"
+                android:endX="10.8"
+                android:endY="8.8"
+                android:startColor="#D9FFFFFF"
+                android:endColor="#00FFFFFF" />
+        </aapt:attr>
+    </path>
+</vector>

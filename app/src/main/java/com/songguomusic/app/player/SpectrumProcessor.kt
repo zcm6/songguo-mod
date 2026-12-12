@@ -51,6 +51,8 @@ class SpectrumProcessor : BaseAudioProcessor() {
         }
     }
     @Volatile private var worker: AnalysisWorker? = null
+    private val mutableObserverActive = MutableStateFlow(false)
+    internal val observerActive: StateFlow<Boolean> = mutableObserverActive.asStateFlow()
     internal val hasActiveObserver: Boolean
         get() = worker != null || emilyPcm.hasConsumers
     private var streamBytePosition = 0L
@@ -96,13 +98,15 @@ class SpectrumProcessor : BaseAudioProcessor() {
     fun acquireEmilyPcm(): EmilyPcmBridge.Consumer = emilyPcm.acquire()
 
     private fun updateWorker() {
-        if (analysisRequested || emilyPcm.hasConsumers) {
+        val active = analysisRequested || emilyPcm.hasConsumers
+        if (active) {
             if (worker == null) worker = AnalysisWorker().also { it.start() }
         } else {
             worker?.stop()
             worker = null
             clearPublishedState()
         }
+        mutableObserverActive.value = active
     }
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat =
@@ -112,21 +116,75 @@ class SpectrumProcessor : BaseAudioProcessor() {
         val size = inputBuffer.remaining()
         if (size == 0) return
         val active = worker
-        val format = inputAudioFormat
-        val encoding = when (format.encoding) {
-            C.ENCODING_PCM_16BIT -> VisualPcmEncoding.PCM_16
-            C.ENCODING_PCM_FLOAT -> VisualPcmEncoding.PCM_FLOAT
-            else -> null
-        }
-        if (active != null && hasConsumers() && encoding != null &&
-            format.sampleRate > 0 && format.channelCount in 1..32
-        ) {
-            val timeUs = pcmTimeAtByte(inputTimeUs, inputTimeBytePosition, streamBytePosition,
-                encoding.bytesPerSample * format.channelCount, format.sampleRate)
-            active.offer(inputBuffer, streamBytePosition, generation.get(), format.sampleRate, format.channelCount, encoding, timeUs)
+        if (active != null && hasConsumers()) {
+            val format = inputAudioFormat
+            val encoding = when (format.encoding) {
+                C.ENCODING_PCM_16BIT -> VisualPcmEncoding.PCM_16
+                C.ENCODING_PCM_FLOAT -> VisualPcmEncoding.PCM_FLOAT
+                else -> null
+            }
+            if (encoding != null && format.sampleRate > 0 && format.channelCount in 1..32) {
+                val timeUs = pcmTimeAtByte(inputTimeUs, inputTimeBytePosition, streamBytePosition,
+                    encoding.bytesPerSample * format.channelCount, format.sampleRate)
+                active.offer(inputBuffer, streamBytePosition, generation.get(), format.sampleRate, format.channelCount, encoding, timeUs)
+            }
         }
         streamBytePosition += size
         passThrough.copyInput(inputBuffer)
+    }
+
+    /**
+     * Creates an independent per-deck [AudioProcessor] so two ExoPlayer decks during A/B crossfade
+     * never share a mutable [BaseAudioProcessor] output buffer, while only the primary deck feeds
+     * PCM samples to the live spectrum and Emily visual bridge.
+     */
+    internal fun createDeckProcessor(isActiveDeck: () -> Boolean): AudioProcessor =
+        DeckTapProcessor(isActiveDeck)
+
+    private inner class DeckTapProcessor(
+        private val isActiveDeck: () -> Boolean,
+    ) : BaseAudioProcessor() {
+        private val localPassThrough = PcmPassThroughBuffer { replaceOutputBuffer(it) }
+
+        override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat =
+            inputAudioFormat
+
+        override fun queueInput(inputBuffer: ByteBuffer) {
+            val size = inputBuffer.remaining()
+            if (size == 0) return
+            if (isActiveDeck()) {
+                val active = worker
+                if (active != null && hasConsumers()) {
+                    val format = inputAudioFormat
+                    val encoding = when (format.encoding) {
+                        C.ENCODING_PCM_16BIT -> VisualPcmEncoding.PCM_16
+                        C.ENCODING_PCM_FLOAT -> VisualPcmEncoding.PCM_FLOAT
+                        else -> null
+                    }
+                    if (encoding != null && format.sampleRate > 0 && format.channelCount in 1..32) {
+                        val timeUs = pcmTimeAtByte(
+                            inputTimeUs, inputTimeBytePosition, streamBytePosition,
+                            encoding.bytesPerSample * format.channelCount, format.sampleRate,
+                        )
+                        active.offer(
+                            inputBuffer, streamBytePosition, generation.get(),
+                            format.sampleRate, format.channelCount, encoding, timeUs,
+                        )
+                    }
+                }
+                streamBytePosition += size
+            }
+            localPassThrough.copyInput(inputBuffer)
+        }
+
+        override fun onFlush() {
+            if (isActiveDeck()) resetObservation()
+        }
+
+        override fun onReset() {
+            localPassThrough.reset()
+            if (isActiveDeck()) resetObservation()
+        }
     }
 
     // Preserve BaseAudioProcessor's isActive/isEnded/queueEndOfStream semantics.

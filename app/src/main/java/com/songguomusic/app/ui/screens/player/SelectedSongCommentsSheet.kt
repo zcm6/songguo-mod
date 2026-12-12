@@ -6,6 +6,8 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.data.remote.supportsSongComments
 import com.songguomusic.app.ui.components.NeteaseCommentsSheet
 
 /** Opens metadata for a list selection; never changes the current song or playback queue. */
@@ -16,22 +18,56 @@ internal fun SelectedSongCommentsSheet(
     onDismiss: () -> Unit,
     viewModel: NowPlayingViewModel = hiltViewModel(key = "list-song-comments"),
 ) {
+    if (!song.supportsSongComments()) return
+    val favorite = rememberPlayerSongFavorite(song, viewModel)
+    val actionScope = key(song.platformRowKey()) { rememberCoroutineScope() }
+    val toggleFavorite = { viewModel.togglePlayerFavorite(song, favorite, requirePlayingSong = false, scope = actionScope) }
+    if (song.source == MusicSource.QQ) {
+        QqSongCommentsSheet(
+            song = song,
+            glassColor = glassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = onDismiss,
+            onToggleFavorite = toggleFavorite,
+            viewModel = hiltViewModel(key = "catalog-qq-comments"),
+        )
+        return
+    }
     if (song.source == MusicSource.KUGOU) {
-        val favoriteKeys by viewModel.favoriteKeys.collectAsStateWithLifecycle()
         KugouSongCommentsSheet(
             song = song,
             glassColor = glassColor,
-            isFavorite = song.stableKey in favoriteKeys,
+            isFavorite = favorite?.liked,
             onDismiss = onDismiss,
-            onToggleFavorite = { viewModel.toggleFavorite(song) },
+            onToggleFavorite = toggleFavorite,
             viewModel = hiltViewModel(key = "catalog-kugou-comments"),
+        )
+        return
+    }
+    if (song.source == MusicSource.QISHUI) {
+        QishuiSongCommentsSheet(
+            song = song,
+            glassColor = glassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = onDismiss,
+            onToggleFavorite = toggleFavorite,
+            viewModel = hiltViewModel(key = "catalog-qishui-comments"),
+        )
+        return
+    }
+    if (song.source == MusicSource.BODIAN) {
+        BodianSongCommentsSheet(
+            song = song,
+            glassColor = glassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = onDismiss,
+            onToggleFavorite = toggleFavorite,
+            viewModel = hiltViewModel(key = "catalog-bodian-comments"),
         )
         return
     }
     val state by viewModel.commentsUiState.collectAsStateWithLifecycle()
     val loggedIn by viewModel.neteaseLoggedIn.collectAsStateWithLifecycle()
-    // A selected song need not be in the queue; IDs from other platforms must not collide.
-    val favoriteIds by viewModel.neteaseLikedSongIds.collectAsStateWithLifecycle()
     LaunchedEffect(song.stableKey) { viewModel.ensureComments(song) }
     val matches = state.songKey == song.stableKey
     NeteaseCommentsSheet(
@@ -48,7 +84,7 @@ internal fun SelectedSongCommentsSheet(
         paginationErrorMessage = state.paginationErrorMessage.takeIf { matches },
         replyThreads = if (matches) state.replyThreads else emptyMap(),
         isLoggedIn = loggedIn,
-        isFavorite = song.id in favoriteIds,
+        isFavorite = favorite?.liked,
         glassColor = glassColor,
         onDismiss = onDismiss,
         onSortSelected = { viewModel.selectCommentSort(song, it) },
@@ -61,6 +97,6 @@ internal fun SelectedSongCommentsSheet(
         },
         onLoadReplies = { viewModel.loadCommentReplies(song, it) },
         onLoadMoreReplies = { viewModel.loadMoreCommentReplies(song, it) },
-        onToggleFavorite = { viewModel.toggleFavorite(song) },
+        onToggleFavorite = toggleFavorite,
     )
 }

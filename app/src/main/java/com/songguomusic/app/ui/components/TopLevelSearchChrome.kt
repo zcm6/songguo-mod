@@ -85,6 +85,7 @@ import com.songguomusic.app.ui.components.chrome.ProvideSongChromePlaybackMateri
 import com.songguomusic.app.ui.components.chrome.songChromePlaybackMaterial
 import com.songguomusic.app.ui.screens.search.HomeSearchEvent
 import com.songguomusic.app.ui.screens.search.HomeSearchSurface
+import com.songguomusic.app.ui.screens.search.SearchDetailReturn
 import com.songguomusic.app.ui.screens.search.SearchGlassOverlay
 import com.songguomusic.app.ui.screens.search.SearchOverlayReopenController
 import com.songguomusic.app.ui.screens.search.SearchViewModel
@@ -123,6 +124,7 @@ internal fun TopLevelSearchChrome(
     var searchSurface by rememberSaveable { mutableStateOf(HomeSearchSurface.NONE) }
     var searchReturningToBrowse by remember { mutableStateOf(false) }
     var searchReopenRequest by remember { mutableIntStateOf(0) }
+    var restoredSearch by remember { mutableStateOf<SearchDetailReturn?>(null) }
     val searchReopenController = remember { SearchOverlayReopenController() }
     val sourceOwner = LocalSurfaceOwner.current
     val searchSourceKey = remember(sourceOwner, testTagPrefix) { "search-field:$sourceOwner:$testTagPrefix" }
@@ -168,8 +170,16 @@ internal fun TopLevelSearchChrome(
     LaunchedEffect(searchOwnsInput) {
         currentVisibilityChanged(isPageActive && searchSurface == HomeSearchSurface.SEARCH && !searchReturningToBrowse)
     }
-    LaunchedEffect(isPageActive) {
-        if (!isPageActive && !searchReturningToBrowse) {
+    LaunchedEffect(isPageActive, searchSourceKey) {
+        if (isPageActive) {
+            searchViewModel.takeCatalogReturn(searchSourceKey)?.let { origin ->
+                restoredSearch = origin
+                searchSurface = HomeSearchSurface.SEARCH
+                searchReturningToBrowse = false
+                searchReopenRequest = 0
+                currentVisibilityChanged(true)
+            }
+        } else if (!searchReturningToBrowse) {
             searchSurface = HomeSearchSurface.NONE
             searchReturningToBrowse = false
             searchReopenRequest = 0
@@ -224,6 +234,10 @@ internal fun TopLevelSearchChrome(
                             // Cancel the old exit completion in this input callback, before
                             // its final animation frame can remove the same retiring instance.
                             if (!reopening || searchReopenController.reopen()) {
+                                if (!reopening) {
+                                    restoredSearch = null
+                                    searchViewModel.beginNewSearch()
+                                }
                                 searchSurface = reduceHomeSearchSurface(searchSurface, HomeSearchEvent.SEARCH_FIELD_TAPPED)
                                 searchReturningToBrowse = false
                                 if (reopening) searchReopenRequest++
@@ -299,6 +313,7 @@ internal fun TopLevelSearchChrome(
                         currentVisibilityChanged(false)
                     },
                     onOpenPlayer = onOpenPlayer,
+                    onOpenPublicPlaylist = com.songguomusic.app.ui.screens.catalog.rememberSourceCatalogNavigation().openPublicPlaylist,
                     viewModel = searchViewModel,
                     searchFieldSideInset = sideInset,
                     searchFieldStartInset = sideInset,
@@ -315,6 +330,7 @@ internal fun TopLevelSearchChrome(
                     reopenRequest = searchReopenRequest,
                     reopenController = searchReopenController,
                     sourceKey = searchSourceKey,
+                    restoredSearch = restoredSearch,
                 )
             }
         }

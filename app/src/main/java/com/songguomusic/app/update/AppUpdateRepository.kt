@@ -24,6 +24,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Call
 import okhttp3.Request
 
@@ -36,6 +40,8 @@ sealed interface UpdateCheckResult {
 
 internal interface UpdateGateway {
     suspend fun check(manual: Boolean): UpdateCheckResult
+    suspend fun verifiedDownloadOrNull(release: UpdateManifest): File?
+    suspend fun fetchReleaseNotesBody(versionName: String): String?
     suspend fun download(release: UpdateManifest, onProgress: (Int) -> Unit): File
     fun cancelDownload()
     suspend fun installIntent(file: File, release: UpdateManifest): Intent
@@ -100,6 +106,7 @@ class AppUpdateRepository @Inject constructor(
         if (destination.exists()) {
             try {
                 verifyFile(destination, release)
+                cleanupStaleApks(folder, destination)
                 return destination
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -143,13 +150,7 @@ class AppUpdateRepository @Inject constructor(
             currentCoroutineContext().ensureActive()
             check(temporary.renameTo(destination)) { "无法保存安装包，请检查剩余空间" }
             currentCoroutineContext().ensureActive()
-            runCatching { folder.listFiles() }.getOrNull()?.forEach { cached ->
-                val name = cached.name
-                if (name != destination.name && name.startsWith("SONG-") && name.endsWith(".apk")) {
-                    currentCoroutineContext().ensureActive()
-                    runCatching { if (cached.isFile) cached.delete() }
-                }
-            }
+            cleanupStaleApks(folder, destination)
             return destination
         } finally {
             call.cancel()
@@ -158,7 +159,57 @@ class AppUpdateRepository @Inject constructor(
         }
     }
 
+    private suspend fun cleanupStaleApks(folder: File, destination: File) {
+        runCatching { folder.listFiles() }.getOrNull()?.forEach { cached ->
+            val name = cached.name
+            if (name != destination.name && name.startsWith("SONG-") && name.endsWith(".apk")) {
+                currentCoroutineContext().ensureActive()
+                runCatching { if (cached.isFile) cached.delete() }
+            }
+        }
+    }
+
     override fun cancelDownload() { downloadCall?.cancel() }
+
+    /** Returns an already-downloaded and fully verified APK for [release], or null if missing/invalid. */
+    override suspend fun verifiedDownloadOrNull(release: UpdateManifest): File? = withContext(Dispatchers.IO) {
+        downloadMutex.withLock {
+            val file = File(context.filesDir, "updates/SONG-${release.versionCode}.apk")
+            if (!file.isFile) return@withLock null
+            try {
+                verifyFile(file, release)
+                file
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    /** Best-effort GitHub release body. The manifest summary remains available offline. */
+    override suspend fun fetchReleaseNotesBody(versionName: String): String? = withContext(Dispatchers.IO) {
+        val url = UpdatePolicy.releaseNotesApiUrl(versionName) ?: return@withContext null
+        try {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "SongguoSONG/${BuildConfig.VERSION_NAME}")
+                .header("Accept", "application/vnd.github+json")
+                .build()
+            val call = client.newCall(req).apply { timeout().timeout(8, TimeUnit.SECONDS) }
+            call.execute().use { response ->
+                if (!response.isSuccessful || !response.request.url.isHttps) return@use null
+                val bytes = response.body?.byteStream()?.use { it.readBytesBounded(64 * 1024) } ?: return@use null
+                currentCoroutineContext().ensureActive()
+                val obj = Json.parseToJsonElement(bytes.toString(Charsets.UTF_8)).jsonObject
+                obj["body"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     override suspend fun installIntent(file: File, release: UpdateManifest): Intent = withContext(Dispatchers.IO) {
         // Recheck immediately before handing the file to Android; never install arbitrary paths.

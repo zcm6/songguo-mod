@@ -19,6 +19,36 @@ import com.songguomusic.app.visual.immersive.StagePipelineDiagnostics.RevisionRe
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+internal data class ImmersiveViewportSize(val width: Int, val height: Int)
+
+/**
+ * Android's TextureView resets SurfaceTexture.setDefaultBufferSize(viewWidth, viewHeight)
+ * whenever its hardware TextureLayer is destroyed and recreated across app switches.
+ * Always size glViewport to the real EGL surface buffer dimensions for the active draw,
+ * falling back to the desired target size only when EGL does not report valid bounds.
+ */
+internal fun resolveImmersiveViewportSize(
+    eglWidth: Int,
+    eglHeight: Int,
+    desiredWidth: Int,
+    desiredHeight: Int,
+): ImmersiveViewportSize = if (eglWidth > 0 && eglHeight > 0) {
+    ImmersiveViewportSize(eglWidth, eglHeight)
+} else {
+    ImmersiveViewportSize(desiredWidth.coerceAtLeast(1), desiredHeight.coerceAtLeast(1))
+}
+
+internal fun shouldReapplyImmersiveBufferSize(
+    eglWidth: Int,
+    eglHeight: Int,
+    desiredWidth: Int,
+    desiredHeight: Int,
+    attemptsUsed: Int,
+    maxAttempts: Int = 3,
+): Boolean = eglWidth > 0 && eglHeight > 0 &&
+    (eglWidth != desiredWidth || eglHeight != desiredHeight) &&
+    attemptsUsed < maxAttempts
+
 /**
  * A composited GPU surface: unlike SurfaceView it follows Pager clipping and transforms.
  * All EGL/GL work and owned GPU resources stay on one render thread. The caller owns bitmaps.
@@ -159,9 +189,22 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
         if (windowActive == active) return
         consumedAudioAtBoundary = audio.get()
         windowActive = active
+        if (active) renderThread?.onSurfaceMayHaveReset()
         inputRevision.incrementAndGet()
         StagePipelineDiagnostics.revision(PipelineRevisionReason.WINDOW)
         renderThread?.wakeUp()
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus && windowActive && !released) {
+            // Returning from another app recreates TextureView's hardware TextureLayer, which resets
+            // SurfaceTexture's default buffer size back to full view dimensions on the UI draw pass.
+            renderThread?.onSurfaceMayHaveReset()
+            inputRevision.incrementAndGet()
+            StagePipelineDiagnostics.revision(PipelineRevisionReason.WINDOW)
+            renderThread?.wakeUp()
+        }
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
@@ -209,6 +252,8 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
         private var finished = false
         @Volatile private var surfaceWidth = initialWidth
         @Volatile private var surfaceHeight = initialHeight
+        @Volatile private var bufferResizeAttempts = 0
+        private val eglQueryScratch = IntArray(1)
         private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
         private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
         private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
@@ -216,6 +261,10 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
         private val framePacer = StageFramePacer()
         private val backgroundIdle = StageBackgroundIdlePolicy()
         private val canAwaitDisplayFrame = { !stopped && requestedActive && windowActive }
+
+        fun onSurfaceMayHaveReset() {
+            bufferResizeAttempts = 0
+        }
 
         fun wakeUp() {
             StagePipelineDiagnostics.record(PipelineEvent.WAKE_CALL)
@@ -226,6 +275,7 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
         fun resize(width: Int, height: Int) {
             surfaceWidth = width
             surfaceHeight = height
+            bufferResizeAttempts = 0
             inputRevision.incrementAndGet()
             StagePipelineDiagnostics.revision(PipelineRevisionReason.RESIZE)
             wakeUp()
@@ -267,9 +317,14 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
                     }
                     if (stopped) break
                     if (renderer == null) {
-                        createEgl()
                         val initial = input.get()
-                        renderer = ImmersiveRenderer(backgroundOnly = !initial.renderMusicStage && initial.shelfCards.isEmpty())
+                        val initBgOnly = !initial.renderMusicStage && initial.shelfCards.isEmpty()
+                        val initW = if (initBgOnly) (surfaceWidth / 4).coerceAtLeast(180) else surfaceWidth.coerceAtLeast(1)
+                        val initH = if (initBgOnly) (surfaceHeight / 4).coerceAtLeast(320) else surfaceHeight.coerceAtLeast(1)
+                        surface.setDefaultBufferSize(initW, initH)
+                        bufferResizeAttempts = 0
+                        createEgl()
+                        renderer = ImmersiveRenderer(backgroundOnly = initBgOnly)
                         backgroundIdle.reset()
                         seenCover = -1L
                         seenInput = -1L
@@ -310,6 +365,30 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
                         continue
                     }
                     val frameTimeNanos = if (requestedActive) {
+                        // Sleep off-main-thread between 30fps ambient background frames instead of
+                        // waking the UI thread's Choreographer at 120Hz only to discard 3 of 4 ticks.
+                        if (backgroundOnly && frame.playing && !frame.reducedMotion &&
+                            renderer?.backgroundOnly == true && lastFrameTimeNanos != 0L &&
+                            warmRevision.get() == seenWarm && revision == seenInput &&
+                            coverRevision.get() == seenCover
+                        ) {
+                            val remainingNs = (lastFrameTimeNanos + BACKGROUND_PLAYING_FRAME_INTERVAL_NANOS - 4_000_000L) - System.nanoTime()
+                            if (remainingNs > 2_000_000L) {
+                                synchronized(gate) {
+                                    if (!stopped && windowActive && requestedActive &&
+                                        warmRevision.get() == seenWarm &&
+                                        inputRevision.get() == seenInput &&
+                                        coverRevision.get() == seenCover
+                                    ) {
+                                        try {
+                                            gate.wait(remainingNs / 1_000_000L, (remainingNs % 1_000_000L).toInt())
+                                        } catch (_: InterruptedException) {
+                                        }
+                                    }
+                                }
+                                if (stopped || !windowActive) continue
+                            }
+                        }
                         val diagnostics = StagePipelineDiagnostics.begin(PipelineEvent.FRAME_WAIT)
                         val displayTime = try {
                             framePacer.awaitFrame(canAwaitDisplayFrame)
@@ -345,6 +424,7 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
                         renderer?.release()
                         renderer = ImmersiveRenderer(latestBackgroundOnly)
                         backgroundIdle.reset()
+                        bufferResizeAttempts = 0
                         seenCover = -1L
                         lastFrameTimeNanos = 0L
                     }
@@ -361,11 +441,16 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
                         else ((frameTimeNanos - lastFrameTimeNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
                     lastFrameTimeNanos = frameTimeNanos
                     val targetRenderer = renderer
+                    val desiredW = if (latestBackgroundOnly) (surfaceWidth / 4).coerceAtLeast(180) else surfaceWidth.coerceAtLeast(1)
+                    val desiredH = if (latestBackgroundOnly) (surfaceHeight / 4).coerceAtLeast(320) else surfaceHeight.coerceAtLeast(1)
+                    val eglW = queryEglSurfaceDim(EGL14.EGL_WIDTH)
+                    val eglH = queryEglSurfaceDim(EGL14.EGL_HEIGHT)
+                    val viewport = resolveImmersiveViewportSize(eglW, eglH, desiredW, desiredH)
                     val renderDiagnostics = if (targetRenderer != null)
                         StagePipelineDiagnostics.begin(PipelineEvent.RENDER, frame) else 0L
                     var renderCompleted = false
                     try {
-                        targetRenderer?.render(frame, surfaceWidth.coerceAtLeast(1), surfaceHeight.coerceAtLeast(1), delta,
+                        targetRenderer?.render(frame, viewport.width, viewport.height, delta,
                             snapLyrics = !requestedActive || resuming)
                         renderCompleted = targetRenderer != null
                     } finally {
@@ -393,10 +478,24 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
                         }
                         check(stopped) { "Unable to present the immersive scene (EGL $error)" }
                     }
+                    val reapplyBuffer = shouldReapplyImmersiveBufferSize(
+                        eglW, eglH, desiredW, desiredH, bufferResizeAttempts,
+                    )
+                    if (reapplyBuffer) {
+                        // Re-apply low-power 1/4 buffer size after presenting a full-viewport frame,
+                        // so the next buffer dequeue seamlessly returns to 1/4 resolution without any clipped frame.
+                        surface.setDefaultBufferSize(desiredW, desiredH)
+                        bufferResizeAttempts++
+                        settleUntil = maxOf(settleUntil, SystemClock.uptimeMillis() + 300L)
+                    } else if (eglW == desiredW && eglH == desiredH) {
+                        bufferResizeAttempts = 0
+                    }
                     renderedFrames.incrementAndGet()
-                    backgroundIdle.recordPresented(renderer?.backgroundDrawState, revision,
-                        eligible = !frame.renderMusicStage && frame.shelfCards.isEmpty() && (!frame.playing || frame.reducedMotion),
-                        hasPendingMotion = frame.hasPendingSpatialTransition() || renderer?.hasPendingSpatialMotion == true)
+                    if (!reapplyBuffer) {
+                        backgroundIdle.recordPresented(renderer?.backgroundDrawState, revision,
+                            eligible = !frame.renderMusicStage && frame.shelfCards.isEmpty() && (!frame.playing || frame.reducedMotion),
+                            hasPendingMotion = frame.hasPendingSpatialTransition() || renderer?.hasPendingSpatialMotion == true)
+                    }
                 }
             } catch (error: Throwable) {
                 if (!stopped && !released) {
@@ -411,6 +510,13 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
                     if (ownsSurface) surface.release()
                 }
             }
+        }
+
+        private fun queryEglSurfaceDim(attribute: Int): Int {
+            if (display == EGL14.EGL_NO_DISPLAY || eglSurface == EGL14.EGL_NO_SURFACE) return 0
+            return if (EGL14.eglQuerySurface(display, eglSurface, attribute, eglQueryScratch, 0)) {
+                eglQueryScratch[0]
+            } else 0
         }
 
         // Called only while this render thread already holds gate, exactly as the original waits.
@@ -468,7 +574,7 @@ class ImmersiveSceneView(context: Context) : TextureView(context), TextureView.S
     }
 
     companion object {
-        private const val BACKGROUND_PLAYING_FRAME_INTERVAL_NANOS = 30_000_000L
+        private const val BACKGROUND_PLAYING_FRAME_INTERVAL_NANOS = 48_000_000L
     }
 }
 

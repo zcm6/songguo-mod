@@ -148,6 +148,7 @@ internal fun PlatformQrLoginContent(
     status: String,
     onRefresh: () -> Unit,
     onDismiss: () -> Unit,
+    retryRequired: Boolean = false,
 ) {
     val title = when (type) {
         PlatformQrLoginType.QQ -> "QQ 扫码登录"
@@ -155,11 +156,13 @@ internal fun PlatformQrLoginContent(
         PlatformQrLoginType.KUGOU -> "酷狗音乐扫码登录"
         PlatformQrLoginType.KUGOU_CONCEPT -> "酷狗概念版扫码登录"
         PlatformQrLoginType.QISHUI -> "汽水音乐扫码登录"
+        PlatformQrLoginType.BODIAN -> "波点音乐扫码登录"
     }
     val source = when (type) {
         PlatformQrLoginType.QQ, PlatformQrLoginType.QQ_WECHAT -> MusicSource.QQ
         PlatformQrLoginType.KUGOU, PlatformQrLoginType.KUGOU_CONCEPT -> MusicSource.KUGOU
         PlatformQrLoginType.QISHUI -> MusicSource.QISHUI
+        PlatformQrLoginType.BODIAN -> MusicSource.BODIAN
     }
     val accent = platformVisualStyle(source).accentColor
     AccountLoginContent(
@@ -175,6 +178,9 @@ internal fun PlatformQrLoginContent(
         ) {
             PlatformQrGlassPane(accent = accent) {
                 when {
+                    retryRequired -> AccountActionCapsule(
+                        "重新获取二维码", "qishui_qr_retry", onClick = onRefresh,
+                    )
                     ticket == null -> CircularProgressIndicator(
                         modifier = Modifier.size(34.dp),
                         color = accent,

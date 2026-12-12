@@ -53,6 +53,10 @@ fun platformVisualStyle(source: MusicSource): PlatformVisualStyle = when (source
         source, "汽水音乐", Color(0xFF5F807E), Color(0xFFE3ECE9), Color(0xFFE1E8E4),
         R.drawable.qishui_music_app_icon,
     )
+    MusicSource.BODIAN -> PlatformVisualStyle(
+        source, "波点音乐", Color(0xFF3E8490), Color(0xFFE1EEF1), Color(0xFFD9EAEB),
+        R.drawable.bodian_music_app_icon,
+    )
     MusicSource.SPOTIFY -> PlatformVisualStyle(
         source, "Spotify", Color(0xFF5F7E65), Color(0xFFE5ECE1), Color(0xFFDDE7DA),
         R.drawable.spotify_music_logo, circularIcon = true,

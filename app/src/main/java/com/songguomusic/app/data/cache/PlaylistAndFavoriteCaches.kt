@@ -362,11 +362,17 @@ internal class FavoriteStateLedger {
     }
     data class Mutation(val read: ReadToken, val key: String, val revision: Long, val target: Boolean)
 
+    private data class Pending(val mutation: Mutation, var key: String, val showPending: Boolean)
+    private data class ConfirmedChange(val revision: Long, val liked: Boolean)
+
     private var accountId = ""
     private var epoch = 0L
     private var revision = 0L
+    private var lastCompleteRead = 0L
     private val readRevisions = ActiveReadRevisions<String>()
-    private val pending = mutableMapOf<String, Mutation>()
+    private val confirmedChanges = mutableMapOf<String, ConfirmedChange>()
+    private val pending = LinkedHashMap<Long, Pending>()
+    private var visible: FavoriteSnapshot? = null
     var confirmed: FavoriteSnapshot? = null
         private set
 
@@ -375,9 +381,12 @@ internal class FavoriteStateLedger {
         accountId = account
         epoch++
         revision = 0L
+        lastCompleteRead = 0L
         readRevisions.clear()
+        confirmedChanges.clear()
         pending.clear()
         confirmed = null
+        visible = null
         return true
     }
 
@@ -385,77 +394,191 @@ internal class FavoriteStateLedger {
     fun isCurrent(token: ReadToken) = token.accountId == accountId && token.epoch == epoch
     fun isCurrent(read: ReadLease) = isCurrent(read.token) && readRevisions.contains(read.lease)
 
-    fun beginRead() = ReadLease(token(), readRevisions.begin(revision))
+    fun beginRead(): ReadLease {
+        revision++
+        return ReadLease(token(), readRevisions.begin(revision))
+    }
 
     fun endRead(read: ReadLease) {
         readRevisions.end(read.lease)
+        if (readRevisions.changedKeyCount == 0) confirmedChanges.clear()
+        else confirmedChanges.keys.removeAll { readRevisions.revisionAt(it) == 0L }
     }
 
     internal val retainedChangeCount: Int get() = readRevisions.changedKeyCount
 
-    private fun markChanged(key: String) {
-        revision++
-        readRevisions.change(key, revision)
+    private fun noteChange(key: String, at: Long, liked: Boolean? = null) {
+        if (readRevisions.revisionAt(key) < at) readRevisions.change(key, at)
+        if (liked != null && readRevisions.revisionAt(key) != 0L &&
+            (confirmedChanges[key]?.revision ?: 0L) < at) confirmedChanges[key] = ConfirmedChange(at, liked)
     }
 
     fun restore(snapshot: FavoriteSnapshot?) {
-        if (confirmed == null) confirmed = snapshot
+        if (confirmed == null) {
+            confirmed = snapshot
+            visible = null
+        }
     }
 
-    fun lookup(key: String): Boolean? = pending[key]?.target ?: confirmed?.lookup(key)
+    private fun bridges(incoming: Iterable<String>, changes: Set<String> = emptySet()) =
+        FavoriteIdentityBridges().apply {
+            confirmed?.known?.keys?.forEach(::observe)
+            pending.values.forEach { observe(it.key) }
+            changes.forEach(::observe)
+            incoming.forEach(::observe)
+        }
+
+    /** A read can return a pair for an outstanding numeric-only write. Retain that identity
+     * even when the read's membership value is stale. The pending value stays out of disk. */
+    private fun refinePending(bridges: FavoriteIdentityBridges) {
+        for (entry in pending.values) {
+            val resolved = bridges.key(entry.key)
+            if (resolved == entry.key) continue
+            noteChange(resolved, entry.mutation.revision)
+            entry.key = resolved
+            visible = null
+        }
+    }
+
+    private fun copyWithUpdates(
+        previous: Map<String, Boolean>, updates: Map<String, Boolean>, bridges: FavoriteIdentityBridges,
+    ): MutableMap<String, Boolean> {
+        val result = previous.toMutableMap()
+        if (updates.isEmpty()) return result
+        // An accepted pair supersedes its former short spelling, including zero-padded v1 IDs.
+        result.keys.removeAll { it !in updates && bridges.key(it) in updates }
+        result.putAll(updates)
+        return result
+    }
+
+    /** Both identifiers come from the song itself. A failed write rolls back membership while
+     * preserving that verified link to a previously confirmed short record. */
+    private fun learnPair(key: String, bridges: FavoriteIdentityBridges) {
+        if (!key.startsWith("QQ:") || '|' !in key) return
+        val previous = confirmed ?: return
+        val value = previous.lookup(key) ?: return
+        if (previous.known.keys.none { it != key && bridges.key(it) == key }) return
+        confirmed = previous.copy(known = copyWithUpdates(previous.known, mapOf(key to value), bridges))
+        visible = null
+    }
+
+    fun lookup(key: String): Boolean? = visibleSnapshot().lookup(key)
 
     fun visibleSnapshot(): FavoriteSnapshot {
-        val values = confirmed?.known.orEmpty().toMutableMap()
-        pending.forEach { (key, mutation) -> values[key] = mutation.target }
-        return FavoriteSnapshot(values, confirmed?.complete ?: false, confirmed?.updatedAtMs ?: 0L)
+        visible?.let { return it }
+        val base = confirmed ?: FavoriteSnapshot(emptyMap())
+        val visibleWrites = pending.values.filter(Pending::showPending)
+        if (visibleWrites.isEmpty()) return base
+        val bridges = bridges(emptyList())
+        val updates = visibleWrites.associate { bridges.key(it.key) to it.mutation.target }
+        return base.copy(known = copyWithUpdates(base.known, updates, bridges)).also { visible = it }
     }
 
-    fun likedKeys(): Set<String> = visibleSnapshot().known.filterValues { it }.keys
+    fun likedKeys(): Set<String> = visibleSnapshot().publishedLikedKeys()
 
     fun acceptRead(read: ReadLease, key: String, liked: Boolean, now: Long): Boolean {
-        if (!isCurrent(read) || pending.containsKey(key) ||
-            readRevisions.revisionAt(key) > read.lease.revision) return false
-        confirmed = FavoriteSnapshot(confirmed?.known.orEmpty() + (key to liked), confirmed?.complete ?: false, now)
-        markChanged(key)
-        return true
-    }
-
-    fun acceptList(read: ReadLease, keys: Set<String>, complete: Boolean, now: Long): Boolean {
-        if (!isCurrent(read)) return false
+        val start = read.lease.revision
+        if (!isCurrent(read) || start < lastCompleteRead) return false
+        val changes = readRevisions.keysChangedAfter(start)
+        val bridges = bridges(listOf(key), changes)
+        val resolved = bridges.key(key)
+        if (resolved == UNKNOWN_QQ_FAVORITE) return false
+        refinePending(bridges)
+        if (pending.values.any { favoriteKeysMatch(it.key, resolved) } ||
+            changes.any { favoriteKeysMatch(bridges.key(it), resolved) }) return false
         val previous = confirmed
-        val values = if (complete) keys.associateWith { true }.toMutableMap()
-            else previous?.known.orEmpty().toMutableMap().apply {
-                keys.filter { previous?.lookup(it) == null }.forEach { put(it, true) }
-            }
-        val protected = readRevisions.keysChangedAfter(read.lease.revision) + pending.keys
-        var fullyKnown = complete || previous?.complete == true
-        protected.forEach { key ->
-            val value = previous?.lookup(key)
-            if (value == null) {
-                values.remove(key)
-                // An unknown pending mutation must not become an implicit confirmed false.
-                fullyKnown = false
-            } else values[key] = value
-        }
-        confirmed = FavoriteSnapshot(values, fullyKnown, now)
+        val values = copyWithUpdates(previous?.known.orEmpty(), mapOf(resolved to liked), bridges)
+        confirmed = FavoriteSnapshot(values, previous?.complete == true, now)
+        visible = null
+        noteChange(resolved, start, liked)
         return true
     }
 
-    fun beginMutation(key: String, target: Boolean): Mutation {
-        markChanged(key)
-        return Mutation(token(), key, revision, target).also { pending[key] = it }
+    fun acceptList(read: ReadLease, keys: Set<String>, complete: Boolean, now: Long, currentMembers: Boolean = false): Boolean {
+        val start = read.lease.revision
+        if (!isCurrent(read) || start < lastCompleteRead) return false
+        val previous = confirmed
+        val changes = readRevisions.keysChangedAfter(start)
+        val bridges = bridges(keys, changes)
+        refinePending(bridges)
+        val protected = changes.mapTo(mutableSetOf(), bridges::key)
+        pending.values.mapTo(protected) { it.key }
+        val guard = FavoriteKeyMembership(protected)
+        // The list may be the first evidence linking two contrary v1 entries. Keep the actual
+        // confirmed response received since this list started, independent of map iteration order.
+        val recent = mutableMapOf<String, ConfirmedChange>()
+        for (raw in changes) {
+            val receipt = confirmedChanges[raw] ?: continue
+            val key = bridges.key(raw)
+            if (receipt.revision > start && receipt.revision > (recent[key]?.revision ?: 0L)) recent[key] = receipt
+        }
+        val updates = mutableMapOf<String, Boolean>()
+        for (raw in keys) {
+            val key = bridges.key(raw)
+            if (guard.matches(key)) continue
+            // A verified current member of a partial account list supersedes an older observation.
+            // Other partial sources supply hints and keep the last confirmed value.
+            if (complete || currentMembers) updates[key] = true
+            else if (key.startsWith("QQ:")) updates[key] = previous?.lookup(key) ?: true
+            else if (previous?.lookup(key) == null) updates[key] = true
+            if (!complete) updates[key]?.let { noteChange(key, start, it) }
+        }
+        val values = if (complete) updates else copyWithUpdates(previous?.known.orEmpty(), updates, bridges)
+        var fullyKnown = complete || !currentMembers && previous?.complete == true
+        // Retain original records when their values still disagree. Until a newer confirmation
+        // resolves the pair, a conflicting short observation must remain unknown.
+        if (protected.isNotEmpty()) {
+            for ((raw, value) in previous?.known.orEmpty()) {
+                if (guard.matches(bridges.key(raw))) values[raw] = value
+            }
+        }
+        val preserved = mutableMapOf<String, Boolean>()
+        for (key in protected) {
+            val value = recent[key]?.liked ?: previous?.lookup(key)
+            if (value == null) fullyKnown = false else preserved[key] = value
+        }
+        for (raw in changes) noteChange(bridges.key(raw), readRevisions.revisionAt(raw))
+        recent.forEach { (key, receipt) -> noteChange(key, receipt.revision, receipt.liked) }
+        if (complete) lastCompleteRead = start
+        val merged = if (preserved.isEmpty()) values else copyWithUpdates(values, preserved, bridges)
+        confirmed = FavoriteSnapshot(merged, fullyKnown, now)
+        visible = null
+        return true
+    }
+
+    fun beginMutation(key: String, target: Boolean, showPending: Boolean = true): Mutation {
+        val bridges = bridges(listOf(key))
+        val resolved = bridges.key(key)
+        require(resolved != UNKNOWN_QQ_FAVORITE) { "歌曲缺少可核对的 QQ 音乐标识" }
+        learnPair(resolved, bridges)
+        refinePending(bridges)
+        revision++
+        noteChange(resolved, revision)
+        val mutation = Mutation(token(), resolved, revision, target)
+        pending[revision] = Pending(mutation, resolved, showPending)
+        visible = null
+        return mutation
     }
 
     fun finishMutation(mutation: Mutation, success: Boolean, now: Long): Boolean {
         if (!isCurrent(mutation.read)) return false
-        markChanged(mutation.key)
+        val entry = pending[mutation.revision]?.takeIf { it.mutation === mutation } ?: return false
+        val bridges = bridges(listOf(entry.key))
+        val key = bridges.key(entry.key)
+        revision++
+        noteChange(key, revision, if (success) mutation.target else null)
         if (success) {
-            // Writes for a key are serialized by the repository. A newer optimistic value
-            // remains visible while the earlier confirmed result is retained for rollback.
-            confirmed = FavoriteSnapshot(confirmed?.known.orEmpty() + (mutation.key to mutation.target),
-                confirmed?.complete ?: false, now)
+            val previous = confirmed
+            val values = copyWithUpdates(previous?.known.orEmpty(), mapOf(key to mutation.target), bridges)
+            confirmed = FavoriteSnapshot(values, previous?.complete == true, now)
+            // An older success can be the rollback baseline of a newer pending action. Once the
+            // newer success is confirmed, older responses cannot write that baseline again.
+            pending.entries.removeAll { (order, older) ->
+                order < mutation.revision && favoriteKeysMatch(bridges.key(older.key), key)
+            }
         }
-        if (pending[mutation.key] == mutation) pending.remove(mutation.key)
+        pending.remove(mutation.revision)
+        visible = null
         return true
     }
 }

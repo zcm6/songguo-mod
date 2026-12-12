@@ -15,6 +15,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.draw.drawWithContent
+import kotlin.math.abs
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -22,6 +23,16 @@ private class ImmersiveReturnAnchor {
     var resolved = false
     var footprint: SurfaceAnchor? = null
     var previewed = false
+}
+
+private class PagerReturnInterruptLatch {
+    var latched = false
+}
+
+/** Pure policy: fade out a retiring overlay rapidly as its origin tab moves out of place. */
+internal fun pagerInterruptedReturnAlpha(baseAlpha: Float, pagerShiftPages: Float): Float {
+    val shift = if (pagerShiftPages.isFinite()) abs(pagerShiftPages) else 0f
+    return (baseAlpha * (1f - shift * 2.8f).coerceIn(0f, 1f)).coerceIn(0f, 1f)
 }
 
 /** One opaque scene, including its controls, expands from the opener. Native back seeks
@@ -42,12 +53,14 @@ internal fun AnimatedVisibilityScope.immersivePageMotion(
     entryReady: Boolean = true,
     returnSourceDrawn: (() -> Boolean)? = null,
     backPreviewAllowed: Boolean = true,
+    returnPagerShift: (() -> Float)? = null,
     returnTarget: () -> SurfaceAnchor?,
 ): Modifier {
     val motion = LocalSongMotion.current
     val screenCorners = rememberSystemScreenCorners()
     val currentTarget by rememberUpdatedState(returnTarget)
     val currentReturning by rememberUpdatedState(returning)
+    val currentPagerShift by rememberUpdatedState(returnPagerShift)
     // Navigation disposes a covered destination's composition, then recreates it as PreEnter
     // on pop. Its saved entry has already arrived: it is an underlay, not a fresh source launch.
     var hasBeenPresented by rememberSaveable { mutableStateOf(false) }
@@ -81,6 +94,17 @@ internal fun AnimatedVisibilityScope.immersivePageMotion(
     ) { if (it == EnterExitState.PreEnter || (it == EnterExitState.Visible && preparing)) 0f else 1f }
     val gesture = LocalPageBackGesture.current
     val previewAllowed by rememberUpdatedState(backPreviewAllowed)
+    val entryInFlight = !restoringPresentedPage && motion.animationsEnabled && previewAllowed &&
+        transition.currentState == EnterExitState.PreEnter &&
+        transition.targetState == EnterExitState.Visible
+    DisposableEffect(gesture, entryInFlight) {
+        if (entryInFlight) {
+            gesture.entryInFlightCount++
+            onDispose { gesture.entryInFlightCount = (gesture.entryInFlightCount - 1).coerceAtLeast(0) }
+        } else {
+            onDispose { }
+        }
+    }
     fun previewDragging(): Boolean = previewAllowed && gesture.dragging
     val liveSourceDrawn by rememberUpdatedState(returnSourceDrawn)
     var previewedReturn by remember(transition) { mutableStateOf(false) }
@@ -124,6 +148,17 @@ internal fun AnimatedVisibilityScope.immersivePageMotion(
         label = "immersiveReturn",
     ) { if (it == EnterExitState.PostExit && !holdReturn) 1f else 0f }
     val anchor = remember { ImmersiveReturnAnchor() }
+    val pagerInterruptLatch = remember(transition) { PagerReturnInterruptLatch() }
+    fun livePagerShift(): Float = currentPagerShift?.invoke() ?: 0f
+    fun isPagerInterrupted(): Boolean {
+        if (pagerInterruptLatch.latched) return true
+        val committed = currentReturning && transition.targetState == EnterExitState.PostExit && !previewDragging()
+        if (committed && abs(livePagerShift()) > 0.002f) {
+            pagerInterruptLatch.latched = true
+            return true
+        }
+        return false
+    }
     val currentSpatialMotion by rememberUpdatedState(motion.spatialMotionEnabled)
     var enteredWithoutMotion by remember(transition) { mutableStateOf(false) }
     var exitedWithoutMotion by remember(transition) { mutableStateOf(false) }
@@ -149,6 +184,7 @@ internal fun AnimatedVisibilityScope.immersivePageMotion(
     } }
     SideEffect {
         artworkEntry?.progress = if (playlistEntry != null) ({ playlistFrame.progress }) else ::entryProgress
+        artworkEntry?.abortedByPager = ::isPagerInterrupted
         playlistEntry?.suppressPlaylistWall = { playlistFrame.reversing }
         playlistEntry?.onPlaylistWallDrawn = { flight.wallWasDrawn = true }
     }
@@ -158,7 +194,21 @@ internal fun AnimatedVisibilityScope.immersivePageMotion(
             // A same-target Transition keeps its old spec. Render/notify the logical endpoint now
             // and latch it, so re-enabling motion cannot reveal that unfinished clock again.
             PageReturnFrame(if (transition.targetState == EnterExitState.PostExit && !previewDragging()) 1f else 0f, 1f)
-        } else returnMotion.frame(closing, previewDragging(), transition.targetState == EnterExitState.PostExit, currentReturning)
+        } else {
+            val exiting = transition.targetState == EnterExitState.PostExit
+            if (exiting && !previewDragging()) {
+                val deferred = gesture.consumeDeferredCommitPreviewClock()
+                if (deferred > 0f) returnMotion.seedPreviewClock(deferred)
+            }
+            val localPreview = if (previewAllowed && gesture.localPreviewActive) gesture.localPreviewProgress else 0f
+            returnMotion.frame(
+                clock = closing,
+                dragging = previewDragging(),
+                exiting = exiting,
+                returning = currentReturning || localPreview > 0f,
+                localPreview = localPreview,
+            )
+        }
     } }
     val surfaceProgressState = remember { PageSurfaceProgress() }
     val currentMotion by rememberUpdatedState(motion)
@@ -197,20 +247,22 @@ internal fun AnimatedVisibilityScope.immersivePageMotion(
     DisposableEffect(Unit) { onDispose { currentPresenceCallback(0f) } }
     return Modifier.motionFrameRate {
         currentSpatialMotion && !preparing && (transition.isRunning ||
-            transition.currentState != transition.targetState || previewDragging())
+            transition.currentState != transition.targetState || previewDragging() || gesture.localPreviewActive)
     }.onGloballyPositioned { windowOrigin = it.localToScreen(Offset.Zero) }
         .drawWithContent { drawContent(); drawStart.markDrawn() }.graphicsLayer {
         val enter = entryProgress()
         val coherentProgress = surfaceProgress
         val departure = returnFrame.departure
+        val pagerInterrupted = isPagerInterrupted()
+        val pagerShift = if (pagerInterrupted) livePagerShift() else 0f
         if (playlistEntry != null && playlistFrame.reversing) {
             // Before the wallpaper has shown, only the cover owns destination pixels.
             // Reverse it in screen coordinates instead of scaling the whole page too.
             scaleX = 1f
             scaleY = 1f
-            translationX = 0f
+            translationX = if (pagerInterrupted) pagerShift * size.width else 0f
             translationY = 0f
-            alpha = 1f
+            alpha = if (pagerInterrupted) 0f else 1f
             shape = screenCorners
             clip = true
             anchor.resolved = false
@@ -260,9 +312,9 @@ internal fun AnimatedVisibilityScope.immersivePageMotion(
             // controls stay at their native size; the existing seekable Back path below remains.
             scaleX = preview
             scaleY = preview
-            translationX = previewOffset.x
+            translationX = previewOffset.x + if (pagerInterrupted) pagerShift * size.width else 0f
             translationY = previewOffset.y
-            alpha = 1f
+            alpha = if (pagerInterrupted) pagerInterruptedReturnAlpha(1f, pagerShift) else 1f
             return@graphicsLayer
         }
         val footprint = if (departure > 0f) anchor.footprint else entryAnchor
@@ -272,19 +324,23 @@ internal fun AnimatedVisibilityScope.immersivePageMotion(
             val targetRadius = screenCorners.topStart.toPx(size, this)
             val frame = if (liquidCardGeometry) liquidCardPageFrame(footprint, full, p, targetRadius)
                 else surfaceFrame(footprint, full, p, targetRadius)
-            val previewFactor = if (departure > 0f) preview else 1f
-            scaleX = frame.scale * previewFactor
+            // Keep predictive-back scale active even while the card is still mid-opening.
+            scaleX = frame.scale * preview
             scaleY = scaleX
             translationX = frame.bounds.center.x - full.center.x + previewOffset.x
             translationY = frame.bounds.center.y - full.center.y + previewOffset.y
             shape = if (liquidCardGeometry && interpolateDisplayCorners)
                 ListeningCardPageShape(frame.localClip, footprint.radius, screenCorners, p)
             else SurfaceFrameShape(frame)
-            if (footprint.visual?.available == true && !footprint.embeddedIcon) alpha = 1f
+            if (footprint.visual?.available == true && !footprint.embeddedIcon && !pagerInterrupted) alpha = 1f
             else if (footprint.embeddedIcon && departure > 0f) {
                 val t = ((1f - departure - .025f) / .16f).coerceIn(0f, 1f)
                 alpha = t * t * (3f - 2f * t)
             }
+        }
+        if (pagerInterrupted) {
+            translationX += pagerShift * size.width
+            alpha = pagerInterruptedReturnAlpha(alpha, pagerShift)
         }
         // A completed Off return must also remove its retained source pixels while Navigation
         // finishes bookkeeping for a previously running clock.
@@ -292,7 +348,8 @@ internal fun AnimatedVisibilityScope.immersivePageMotion(
             transition.targetState == EnterExitState.PostExit && !previewDragging()) alpha = 0f
     }.surfaceIdentity(progress = { surfaceProgress },
         anchor = {
-            if (playlistEntry != null && playlistFrame.reversing) null
+            if (isPagerInterrupted()) null
+            else if (playlistEntry != null && playlistFrame.reversing) null
             else if (returnFrame.departure > 0f) anchor.footprint?.takeUnless { it.embeddedIcon }
             else entryAnchor?.takeUnless { it.embeddedIcon }?.takeIf { artworkEntry == null }
         }, drawStart = drawStart,

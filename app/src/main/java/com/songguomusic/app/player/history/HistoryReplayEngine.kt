@@ -3,7 +3,10 @@ package com.songguomusic.app.player.history
 import com.songguomusic.app.data.listening.ListeningTrackMetadata
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.isQishuiCatalogId
+import com.songguomusic.app.data.remote.QishuiSongProvider
 import com.songguomusic.app.player.listening.TrackIdentity
+import com.songguomusic.app.player.qqQueueTrackIndex
 import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -223,7 +226,7 @@ class HistoryReplayEngine(
             // without remoteId. Other sources may use a UI hash as Song.id and cannot recover it.
             if (source == null || (identity.isFallback && source != MusicSource.NETEASE) || !validReplayId(source, identity.id)) {
                 HistoryResourceResolution(message = "记录缺少可核验的原平台歌曲标识，无法安全回听", failure = HistoryResourceFailure.INVALID_ID)
-            } else if (source == MusicSource.SPOTIFY || source == MusicSource.QISHUI) {
+            } else if (source == MusicSource.SPOTIFY) {
                 HistoryResourceResolution(message = "${source.displayName}目前不能在松果 SONG 内回听，请在原平台查找", failure = HistoryResourceFailure.UNSUPPORTED)
             } else HistoryResourceResolution(Song(
                 id = identity.id.toLongOrNull() ?: identity.id.hashCode().toLong(),
@@ -253,10 +256,11 @@ class HistoryReplayEngine(
 }
 
 private fun validReplayId(source: MusicSource, id: String): Boolean = when (source) {
-    MusicSource.NETEASE -> id.all(Char::isDigit) && (id.toLongOrNull() ?: 0) > 0
+    MusicSource.NETEASE, MusicSource.BODIAN -> id.all(Char::isDigit) && (id.toLongOrNull() ?: 0) > 0
     MusicSource.QQ -> id.length in 1..64 && id.all { it.code < 128 && it.isLetterOrDigit() }
     MusicSource.KUGOU -> id.length == 32 && id.all { it in '0'..'9' || it.lowercaseChar() in 'a'..'f' }
-    MusicSource.SPOTIFY, MusicSource.QISHUI, MusicSource.PLUGIN -> id.length in 1..512 && id.isNotBlank()
+    MusicSource.QISHUI -> isQishuiCatalogId(id)
+    MusicSource.SPOTIFY, MusicSource.PLUGIN -> id.length in 1..512 && id.isNotBlank()
     else -> false
 }
 
@@ -264,9 +268,14 @@ data class HistorySingleQueuePlan(val songs: List<Song>, val startIndex: Int)
 
 /** Explicit single replay reuses an exact existing entry, preserving all other queue items. */
 fun planHistorySingleReplay(queue: List<Song>, currentIndex: Int, song: Song): HistorySingleQueuePlan {
-    val existing = if (queue.getOrNull(currentIndex)?.stableKey == song.stableKey) currentIndex
-        else queue.indexOfFirst { it.stableKey == song.stableKey }
-    if (existing >= 0) return HistorySingleQueuePlan(queue.toMutableList().also { it[existing] = song }, existing)
+    if (song.source == MusicSource.QQ) {
+        val existing = qqQueueTrackIndex(queue, song, currentIndex)
+        if (existing >= 0) return HistorySingleQueuePlan(queue.toList(), existing)
+    } else {
+        val existing = if (queue.getOrNull(currentIndex)?.stableKey == song.stableKey) currentIndex
+            else queue.indexOfFirst { it.stableKey == song.stableKey }
+        if (existing >= 0) return HistorySingleQueuePlan(queue.toMutableList().also { it[existing] = song }, existing)
+    }
     val insert = if (queue.isEmpty()) 0 else (currentIndex + 1).coerceIn(0, queue.size)
     return HistorySingleQueuePlan(queue.toMutableList().also { it.add(insert, song) }, insert)
 }

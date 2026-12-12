@@ -81,6 +81,7 @@ import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.ui.components.SoftLiquidNavigationSelection
 import androidx.compose.ui.text.font.FontWeight
 import com.songguomusic.app.ui.components.SoftLiquidGlyph
@@ -112,16 +113,18 @@ private class SearchTypeMetrics {
     var inset = 0f
 }
 
-private val SearchResultKind.label: String get() = when (this) {
-    SearchResultKind.SONGS -> "歌曲"
+internal fun SearchResultKind.label(source: MusicSource): String = when (this) {
+    SearchResultKind.SONGS -> if (source == MusicSource.QISHUI) "单曲" else "歌曲"
     SearchResultKind.ARTISTS -> "歌手"
     SearchResultKind.ALBUMS -> "专辑"
+    SearchResultKind.PLAYLISTS -> "歌单"
 }
 private val SearchResultKind.glyph: SoftLiquidGlyph
     get() = when (this) {
         SearchResultKind.SONGS -> SoftLiquidGlyph.LIBRARY
         SearchResultKind.ARTISTS -> SoftLiquidGlyph.USER
         SearchResultKind.ALBUMS -> SoftLiquidGlyph.ALBUM
+        SearchResultKind.PLAYLISTS -> SoftLiquidGlyph.QUEUE
     }
 
 /** The real dock's two-stage optical navigation, scoped to this source's search kinds. */
@@ -129,9 +132,10 @@ private val SearchResultKind.glyph: SoftLiquidGlyph
 internal fun SearchFloatingTypeNavigation(
     selected: SearchResultKind,
     onSelect: (SearchResultKind) -> Unit,
+    source: MusicSource,
     modifier: Modifier = Modifier,
-    inputAllowed: () -> Boolean = { true },
-    kinds: List<SearchResultKind> = SearchResultKind.entries,
+    inputAllowed: () -> Boolean,
+    kinds: List<SearchResultKind>,
 ) {
     val policy = LocalSongMotion.current
     val material = rememberSongChromeNavigationMaterial()
@@ -191,7 +195,7 @@ internal fun SearchFloatingTypeNavigation(
             .onGloballyPositioned { ownerCoordinates = it }.selectableGroup()
             .then(if (!acceptsInput) Modifier.clearAndSetSemantics { } else Modifier.semantics {
                 contentDescription = "搜索类型"
-                stateDescription = kinds[currentSelection].label
+                stateDescription = kinds[currentSelection].label(source)
                 customActions = listOf(
                     CustomAccessibilityAction("上一个搜索类型") { activate((currentSelection - 1).coerceAtLeast(0)); true },
                     CustomAccessibilityAction("下一个搜索类型") { activate((currentSelection + 1).coerceAtMost(kinds.lastIndex)); true },
@@ -296,11 +300,11 @@ internal fun SearchFloatingTypeNavigation(
                         thickness = { 1f + .13f * motion.pressProgress.coerceIn(0f, 1f) })
                     else Modifier.clearLiquidGlass(SearchTypeCapsule, role = GlassRenderRole.CONTROL))
                     .clip(SearchTypeCapsule))
-                SearchTypeItems(kinds, selected, motion, replica = false,
+                SearchTypeItems(kinds, selected, source, motion, replica = false,
                     enabled = acceptsInput, showDirectSelection = !recordSelection,
                     inputAllowed = { currentInputAllowed() }, onActivate = ::activate)
                 if (recordSelection && material != null) {
-                    SearchTypeItems(kinds, selected, motion, replica = true, enabled = false, showDirectSelection = false,
+                    SearchTypeItems(kinds, selected, source, motion, replica = true, enabled = false, showDirectSelection = false,
                         inputAllowed = { false }, onActivate = { },
                         modifier = Modifier.alpha(0f).layerBackdrop(tabsBackdrop)
                             .readySearchNavigationSource(material.source)
@@ -359,12 +363,23 @@ internal fun SearchFloatingTypeNavigation(
                     (height - 2f * inset).roundToInt().coerceAtLeast(1)))
                 val light = children.last().measure(Constraints.fixed(width, height))
                 layout(width, height) {
-                    val lensLeft = (inset + motion.value * cell).roundToInt()
+                    val lensLeft = inset + motion.value * cell
+                    val lensLeftInt = lensLeft.roundToInt()
+                    val lensTopInt = inset.roundToInt()
+                    val dx = lensLeft - lensLeftInt
+                    val dy = inset - lensTopInt
+                    fun placeLens() {
+                        if (dx == 0f && dy == 0f) lens.placeRelative(lensLeftInt, lensTopInt)
+                        else lens.placeRelativeWithLayer(lensLeftInt, lensTopInt) {
+                            translationX = if (isLtr) dx else -dx
+                            translationY = dy
+                        }
+                    }
                     surface.place(0, 0)
-                    if (!recordSelection) lens.placeRelative(lensLeft, inset.roundToInt())
+                    if (!recordSelection) placeLens()
                     foreground.place(0, 0)
                     replica?.place(0, 0)
-                    if (recordSelection) lens.placeRelative(lensLeft, inset.roundToInt())
+                    if (recordSelection) placeLens()
                     light.place(0, 0)
                 }
             }
@@ -384,6 +399,7 @@ private fun Modifier.readySearchNavigationSource(source: Backdrop): Modifier = c
 private fun SearchTypeItems(
     kinds: List<SearchResultKind>,
     selection: SearchResultKind,
+    source: MusicSource,
     motion: SongChromeNavigationMotion,
     replica: Boolean,
     enabled: Boolean,
@@ -396,6 +412,7 @@ private fun SearchTypeItems(
     Layout(modifier = modifier.fillMaxSize().then(if (replica) Modifier.clearAndSetSemantics { } else Modifier), content = {
         kinds.forEachIndexed { index, kind ->
             val chosen = selection == kind
+            val label = kind.label(source)
             var focused by remember { mutableStateOf(false) }
             val highlight = replica || (showDirectSelection && chosen)
             val tint = if (highlight) SoftLiquidNavigationSelection.icon else SoftLiquidPearlWhite
@@ -407,10 +424,10 @@ private fun SearchTypeItems(
             }.then(if (!replica && enabled) Modifier
                 .testTag("search_floating_tab_${kind.name.lowercase()}")
                 .semantics(mergeDescendants = true) {
-                    contentDescription = kind.label
+                    contentDescription = label
                     role = Role.Tab
                     selected = chosen
-                    onClick("切换到${kind.label}") {
+                    onClick("切换到$label") {
                         if (inputAllowed()) { onActivate(index); true } else false
                     }
                 }.onFocusChanged { focused = it.isFocused }
@@ -435,7 +452,7 @@ private fun SearchTypeItems(
                         cornerRadius = CornerRadius(size.height / 2f), style = Stroke(2.dp.toPx()))
                 }, verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
                 SoftLiquidIcon(kind.glyph, tint = tint, modifier = Modifier.size(25.dp))
-                SongText(kind.label, fontSize = 10.sp, lineHeight = 14.sp,
+                SongText(label, fontSize = 10.sp, lineHeight = 14.sp,
                     color = if (highlight) SoftLiquidNavigationSelection.label else SoftLiquidPearlWhite,
                     fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)

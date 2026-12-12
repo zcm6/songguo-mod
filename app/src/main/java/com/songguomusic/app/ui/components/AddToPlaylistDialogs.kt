@@ -1,6 +1,8 @@
 package com.songguomusic.app.ui.components
 
 import android.net.Uri
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -11,15 +13,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.R
 import com.songguomusic.app.data.db.PlaylistEntity
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.RemotePlaylist
 import com.songguomusic.app.data.repository.FAVORITES_PLAYLIST_ID
+import com.songguomusic.app.ui.theme.SongText as Text
 
 /** Local playlist writes remain in the caller; shares the cloud picker and creation material. */
 @Composable
@@ -75,11 +84,18 @@ fun NeteaseAddToPlaylistDialog(
     song: Song? = null,
     glassColor: Color = LocalLiquidGlassColor.current,
     onRefresh: (() -> Unit)? = null,
+    errorMessage: String? = null,
+    allowCreate: Boolean = true,
+    expectedOwner: String? = null,
 ) {
-    var creating by rememberSaveable(song?.stableKey) { mutableStateOf(false) }
-    var draftName by rememberSaveable(song?.stableKey) { mutableStateOf("") }
-    var editorBusy by rememberSaveable { mutableStateOf(false) }
-    val items = playlists.map { playlist ->
+    val songKey = song?.platformRowKey()
+    val actionsActive = remember(songKey, expectedOwner) { mutableStateOf(true) }
+    var creating by key(songKey, expectedOwner) { rememberSaveable { mutableStateOf(false) } }
+    var draftName by key(songKey, expectedOwner) { rememberSaveable { mutableStateOf("") } }
+    var editorBusy by remember(songKey, expectedOwner) { mutableStateOf(false) }
+    val candidates = playlists.filter(RemotePlaylist::owned)
+    val currentCandidates by rememberUpdatedState(candidates)
+    val items = candidates.map { playlist ->
         PlaylistPickerItem(
             key = "netease:${playlist.id}",
             title = playlist.name,
@@ -91,23 +107,55 @@ fun NeteaseAddToPlaylistDialog(
 
     LiquidGlassPlaylistPickerDialog(
         title = "收藏到歌单",
-        sourceMark = { CatalogCollectionSourceMark(MusicSource.NETEASE, Modifier.testTag("collect_playlist_source_mark")) },
+        sourceMark = {
+            CatalogCollectionSourceMark(MusicSource.NETEASE, Modifier.testTag("collect_playlist_source_mark"))
+            PlaylistRefreshError(errorMessage, items.isNotEmpty(), loading)
+        },
         song = song,
         glassColor = glassColor,
         items = items,
         loading = loading,
-        emptyMessage = "没有可编辑的云端歌单",
-        onItemClick = { item -> item.key.substringAfter("netease:").toLongOrNull()?.let(onAddTo) },
+        emptyMessage = errorMessage ?: "没有可编辑的云端歌单",
+        onItemClick = { item ->
+            if (actionsActive.value) {
+                val id = item.key.substringAfter("netease:").toLongOrNull()
+                val match = currentCandidates.firstOrNull { it.id == id }
+                if (match != null) onAddTo(match.id) else onDismiss()
+            }
+        },
         onDismiss = onDismiss,
         editorTitle = "新建歌单", editorBusy = editorBusy,
         onEditorBack = { if (!editorBusy) { creating = false; onRefresh?.invoke() } },
-        editor = if (creating && song != null) ({
+        editor = if (creating && allowCreate && song != null && !expectedOwner.isNullOrBlank()) ({
             CloudPlaylistCreationEditor(song, draftName, { draftName = it }, onBack = { creating = false; onRefresh?.invoke() },
-                onComplete = { onRefresh?.invoke(); onDismiss() }, onBusyChange = { editorBusy = it })
+                onComplete = {
+                    if (actionsActive.value) {
+                        onRefresh?.invoke()
+                        onDismiss()
+                    }
+                },
+                onBusyChange = { editorBusy = it }, expectedOwner = expectedOwner)
         }) else null,
-        onCreate = if (song != null && song.source == MusicSource.NETEASE) ({ creating = true }) else null,
+        onCreate = if (allowCreate && !expectedOwner.isNullOrBlank() && song?.source == MusicSource.NETEASE) ({ creating = true }) else null,
         onRefresh = onRefresh,
     )
+    RetirePlaylistActionsOnDispose(actionsActive)
+}
+
+@Composable
+private fun RetirePlaylistActionsOnDispose(active: MutableState<Boolean>) {
+    // The glass frame delivers pending actions on disposal. This trailing effect retires its owner first.
+    DisposableEffect(active) { onDispose { active.value = false } }
+}
+
+@Composable
+private fun PlaylistRefreshError(message: String?, hasRows: Boolean, loading: Boolean) {
+    if (message == null || !hasRows || loading) return
+    Text("刷新失败", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error,
+        maxLines = 1, modifier = Modifier.padding(start = 4.dp).semantics {
+            contentDescription = message
+            liveRegion = LiveRegionMode.Polite
+        })
 }
 
 @Composable
@@ -116,16 +164,22 @@ fun PlatformAddToPlaylistDialog(
     playlists: List<PlatformPlaylist>,
     loading: Boolean,
     onAddTo: (PlatformPlaylist) -> Unit,
-    onRefresh: () -> Unit,
+    onRefresh: (() -> Unit)?,
     onDismiss: () -> Unit,
     song: Song? = null,
     glassColor: Color = LocalLiquidGlassColor.current,
     creationViewModel: CloudPlaylistCreationViewModel = hiltViewModel(),
+    errorMessage: String? = null,
+    emptyMessage: String = "没有可写入的歌单，请确认账号已登录并刷新",
+    allowCreate: Boolean = true,
+    expectedOwner: String? = null,
 ) {
     val pluginAccess by creationViewModel.pluginAccess.collectAsStateWithLifecycle()
-    var creating by rememberSaveable(song?.stableKey) { mutableStateOf(false) }
-    var draftName by rememberSaveable(song?.stableKey) { mutableStateOf("") }
-    var editorBusy by rememberSaveable { mutableStateOf(false) }
+    val songKey = song?.platformRowKey()
+    val actionsActive = remember(songKey, expectedOwner) { mutableStateOf(true) }
+    var creating by key(songKey, expectedOwner) { rememberSaveable { mutableStateOf(false) } }
+    var draftName by key(songKey, expectedOwner) { rememberSaveable { mutableStateOf("") } }
+    var editorBusy by remember(songKey, expectedOwner) { mutableStateOf(false) }
     val candidates = playlists.filter { playlist ->
         playlist.writable && playlist.source == source && (source != MusicSource.PLUGIN ||
             playlist.platformData["pluginId"]?.let { pluginId ->
@@ -133,6 +187,7 @@ fun PlatformAddToPlaylistDialog(
                     (song == null || song.pluginId == pluginId)
             } == true)
     }
+    val currentCandidates by rememberUpdatedState(candidates)
     val items = candidates.map { playlist ->
         val artworkUri = playlist.artworkUrl.takeIf(String::isNotBlank)?.let(Uri::parse)
         PlaylistPickerItem(
@@ -159,24 +214,35 @@ fun PlatformAddToPlaylistDialog(
         title = "收藏到歌单",
         sourceMark = {
             CatalogCollectionSourceMark(source, Modifier.testTag("collect_playlist_source_mark"), sourceSelection, sourceLabel)
+            PlaylistRefreshError(errorMessage, items.isNotEmpty(), loading)
         },
         song = song,
         glassColor = glassColor,
         items = items,
         loading = loading,
-        emptyMessage = "没有可写入的歌单，请确认账号已登录并刷新",
+        emptyMessage = errorMessage ?: emptyMessage,
         onRefresh = onRefresh,
         onItemClick = { selected ->
-            candidates.firstOrNull { "${it.source.name}:${it.id}" == selected.key }?.let(onAddTo)
+            if (actionsActive.value) {
+                val match = currentCandidates.firstOrNull { "${it.source.name}:${it.id}" == selected.key }
+                if (match != null) onAddTo(match) else onDismiss()
+            }
         },
         onDismiss = onDismiss,
         editorTitle = "新建歌单", editorBusy = editorBusy,
-        onEditorBack = { if (!editorBusy) { creating = false; onRefresh() } },
-        editor = if (creating && song != null) ({
-            CloudPlaylistCreationEditor(song, draftName, { draftName = it }, onBack = { creating = false; onRefresh() },
-                onComplete = { onRefresh(); onDismiss() }, onBusyChange = { editorBusy = it })
+        onEditorBack = { if (!editorBusy) { creating = false; onRefresh?.invoke() } },
+        editor = if (creating && allowCreate && song != null && !expectedOwner.isNullOrBlank()) ({
+            CloudPlaylistCreationEditor(song, draftName, { draftName = it }, onBack = { creating = false; onRefresh?.invoke() },
+                onComplete = {
+                    if (actionsActive.value) {
+                        onRefresh?.invoke()
+                        onDismiss()
+                    }
+                },
+                onBusyChange = { editorBusy = it }, expectedOwner = expectedOwner)
         }) else null,
-        onCreate = if (song != null && song.source == source && canCreateCloudPlaylist(source) &&
+        onCreate = if (allowCreate && !expectedOwner.isNullOrBlank() && song != null && song.source == source && canCreateCloudPlaylist(source) &&
             (source != MusicSource.PLUGIN || song.pluginId?.let { pluginAccess[it]?.canCreate } == true)) ({ creating = true }) else null,
     )
+    RetirePlaylistActionsOnDispose(actionsActive)
 }

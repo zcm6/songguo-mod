@@ -16,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.platform.LocalView
@@ -24,8 +25,10 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
 import java.util.WeakHashMap
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 internal data class DisplayRefreshMode(
     val id: Int,
@@ -37,27 +40,81 @@ internal data class DisplayRefreshMode(
 internal fun selectDisplayRefreshMode(
     current: DisplayRefreshMode,
     supportedModes: List<DisplayRefreshMode>,
+): DisplayRefreshMode = selectDisplayRefreshMode(current, supportedModes, Float.POSITIVE_INFINITY)
+
+internal fun selectDisplayRefreshMode(
+    current: DisplayRefreshMode,
+    supportedModes: List<DisplayRefreshMode>,
+    maxRefreshRateHz: Float,
 ): DisplayRefreshMode {
-    var selected = current
+    val cap = if (maxRefreshRateHz.isFinite() && maxRefreshRateHz > 0f) maxRefreshRateHz else Float.POSITIVE_INFINITY
+    var selected: DisplayRefreshMode? = null
     for (mode in supportedModes) {
         if (mode.width == current.width && mode.height == current.height &&
             mode.refreshRate.isFinite() && mode.refreshRate > 0f &&
-            (!selected.refreshRate.isFinite() || selected.refreshRate <= 0f ||
-                mode.refreshRate > selected.refreshRate)) {
+            mode.refreshRate <= cap + 0.5f &&
+            (selected == null || mode.refreshRate > selected.refreshRate)) {
             selected = mode
         }
     }
-    return selected
+    if (selected != null) return selected
+    var fallback = current
+    for (mode in supportedModes) {
+        if (mode.width == current.width && mode.height == current.height &&
+            mode.refreshRate.isFinite() && mode.refreshRate > 0f &&
+            (!fallback.refreshRate.isFinite() || fallback.refreshRate <= 0f ||
+                mode.refreshRate < fallback.refreshRate)) {
+            fallback = mode
+        }
+    }
+    return fallback
 }
 
-private fun Display.highestRefreshMode(): DisplayRefreshMode {
+private fun Display.highestRefreshMode(maxRefreshRateHz: Float = Float.POSITIVE_INFINITY): DisplayRefreshMode {
     val current = mode
     return selectDisplayRefreshMode(
         DisplayRefreshMode(current.modeId, current.physicalWidth, current.physicalHeight, current.refreshRate),
         supportedModes.map { mode ->
             DisplayRefreshMode(mode.modeId, mode.physicalWidth, mode.physicalHeight, mode.refreshRate)
         },
+        maxRefreshRateHz,
     )
+}
+
+internal val LocalDisplayRefreshRatePreference =
+    staticCompositionLocalOf { DisplayRefreshRatePreference.FOLLOW_DISPLAY }
+
+internal object DisplayRefreshRateRuntime {
+    @Volatile
+    var mode: DisplayRefreshRatePreference = DisplayRefreshRatePreference.FOLLOW_DISPLAY
+        private set
+    private val controllers = mutableSetOf<WindowRefreshRateController>()
+    private val listeners = LinkedHashSet<(DisplayRefreshRatePreference) -> Unit>()
+
+    fun register(controller: WindowRefreshRateController) { controllers.add(controller) }
+    fun unregister(controller: WindowRefreshRateController) { controllers.remove(controller) }
+
+    fun addListener(listener: (DisplayRefreshRatePreference) -> Unit) {
+        listeners.add(listener)
+    }
+
+    fun removeListener(listener: (DisplayRefreshRatePreference) -> Unit) {
+        listeners.remove(listener)
+    }
+
+    fun update(next: DisplayRefreshRatePreference) {
+        if (mode == next) return
+        mode = next
+        controllers.toList().forEach { it.refresh() }
+        listeners.toList().forEach { it(next) }
+    }
+}
+
+internal fun displayMaxRefreshRateHz(view: View): Int {
+    val targetDisplay = view.display ?: view.context.getSystemService(DisplayManager::class.java)
+        ?.getDisplay(Display.DEFAULT_DISPLAY) ?: return 60
+    val hz = targetDisplay.highestRefreshMode().refreshRate
+    return if (hz.isFinite() && hz > 0f) hz.roundToInt().coerceAtLeast(60) else 60
 }
 
 /** Active motion leases belong to their real drawing View and its native children. */
@@ -153,6 +210,7 @@ internal class WindowRefreshRateController private constructor(
         originalWindowRate = attributes.preferredRefreshRate
         originalWindowMode = attributes.preferredDisplayModeId
         MotionRefreshRateRequests.register(this)
+        DisplayRefreshRateRuntime.register(this)
         displayManager?.registerDisplayListener(displayListener, handler)
         decor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
         decor.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
@@ -165,6 +223,7 @@ internal class WindowRefreshRateController private constructor(
         viewRateRefreshPosted = false
         handler.removeCallbacks(applyPostedViewRates)
         MotionRefreshRateRequests.unregister(this)
+        DisplayRefreshRateRuntime.unregister(this)
         displayManager?.unregisterDisplayListener(displayListener)
         decor.viewTreeObserver.takeIf { it.isAlive }?.apply {
             removeOnGlobalLayoutListener(layoutListener)
@@ -211,13 +270,29 @@ internal class WindowRefreshRateController private constructor(
         @Suppress("DEPRECATION")
         val display = decor.display ?: windowManager.defaultDisplay
         displayId = display.displayId
-        val selected = display.highestRefreshMode()
-        if (!selected.refreshRate.isFinite() || selected.refreshRate <= 0f) return
-        // API 34+ treats this as a refresh-only, seamless Surface frame-rate vote.
-        // Earlier versions apply preferredRefreshRate to the default resolution, so
-        // select a supported mode with the current physical dimensions on those OSes.
-        appliedWindowRate = selected.refreshRate
-        appliedWindowMode = if (Build.VERSION.SDK_INT >= 34) 0 else selected.id
+        val pref = DisplayRefreshRateRuntime.mode
+        val desiredRate: Float
+        val desiredMode: Int
+        if (Build.VERSION.SDK_INT >= 35) {
+            // Android 15+ ARR: FOLLOW_DISPLAY / LOCKED_HIGH drive refresh via View votes
+            // (so touch/scroll/motion/immersive run at native display rate, while idle can LTPO downclock in FOLLOW_DISPLAY);
+            // POWER_SAVING_60 caps the window cleanly at 60Hz.
+            desiredRate = if (pref == DisplayRefreshRatePreference.POWER_SAVING_60) 60f else 0f
+            desiredMode = 0
+        } else {
+            val selected = if (pref == DisplayRefreshRatePreference.POWER_SAVING_60) {
+                display.highestRefreshMode(60f)
+            } else {
+                display.highestRefreshMode()
+            }
+            if (!selected.refreshRate.isFinite() || selected.refreshRate <= 0f) return
+            desiredRate = if (pref == DisplayRefreshRatePreference.POWER_SAVING_60 && Build.VERSION.SDK_INT >= 34) {
+                minOf(selected.refreshRate, 60f)
+            } else selected.refreshRate
+            desiredMode = if (Build.VERSION.SDK_INT >= 34) 0 else selected.id
+        }
+        appliedWindowRate = desiredRate
+        appliedWindowMode = desiredMode
         val attributes = windowAttributes() ?: return
         if (attributes.preferredDisplayModeId != appliedWindowMode ||
             abs(attributes.preferredRefreshRate - appliedWindowRate) >= .01f) {
@@ -236,21 +311,30 @@ internal class WindowRefreshRateController private constructor(
     }
 
     private fun updateViewRates(view: View, movingParent: Boolean = MotionRefreshRateRequests.contains(view)) {
-        if (Build.VERSION.SDK_INT < 35 || appliedWindowRate <= 0f) return
-        // ARR votes belong to the Views that draw. A ViewGroup's vote does not
-        // propagate to Compose, WebView or TextureView children added later.
+        if (Build.VERSION.SDK_INT < 35) return
+        val pref = DisplayRefreshRateRuntime.mode
         val previous = view.requestedFrameRate
         val moving = movingParent || MotionRefreshRateRequests.owns(view)
-        val requested = if (moving) View.REQUESTED_FRAME_RATE_CATEGORY_HIGH else appliedWindowRate
+        val requested = when (pref) {
+            DisplayRefreshRatePreference.LOCKED_HIGH -> View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
+            DisplayRefreshRatePreference.POWER_SAVING_60 -> 60f
+            DisplayRefreshRatePreference.FOLLOW_DISPLAY ->
+                if (moving) View.REQUESTED_FRAME_RATE_CATEGORY_HIGH else View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT
+        }
         val renderer = view as? RendererWebView
-        val webViewRate = renderer?.let { if (moving) 0f else appliedWindowRate }
+        val webViewRate = renderer?.let {
+            when (pref) {
+                DisplayRefreshRatePreference.POWER_SAVING_60 -> 60f
+                DisplayRefreshRatePreference.LOCKED_HIGH -> it.highestRefreshRate()
+                DisplayRefreshRatePreference.FOLLOW_DISPLAY -> if (moving) it.highestRefreshRate() else 0f
+            }
+        }
         val rates = originalViewRates.getOrPut(view) {
             ViewRateOverride(previous, renderer?.highRefreshRateOverride, requested, webViewRate)
         }
         rates.appliedRate = requested
         rates.appliedWebViewRate = webViewRate
         if (view is RendererWebView) {
-            // Chromium's own High vote stays a category for this motion lease.
             view.highRefreshRateOverride = webViewRate ?: 0f
         }
         if (!previous.isFinite() || abs(previous - requested) >= .01f) {
@@ -262,46 +346,8 @@ internal class WindowRefreshRateController private constructor(
     }
 }
 
-/** Compose aggregates these votes while drawing, then resets them for the next frame. */
-internal fun Modifier.followDisplayRefreshRate(): Modifier {
-    if (Build.VERSION.SDK_INT < 35) return this
-    return composed {
-        val view = LocalView.current
-        var refreshRate by remember(view) { mutableFloatStateOf(view.highestRefreshRate()) }
-        DisposableEffect(view) {
-            val displayManager = view.context.getSystemService(DisplayManager::class.java)
-            var displayId = view.display?.displayId ?: Display.DEFAULT_DISPLAY
-            fun update() {
-                displayId = view.display?.displayId ?: Display.DEFAULT_DISPLAY
-                refreshRate = view.highestRefreshRate()
-            }
-            val displayListener = object : DisplayManager.DisplayListener {
-                override fun onDisplayAdded(displayId: Int) = update()
-                override fun onDisplayRemoved(displayId: Int) = update()
-                override fun onDisplayChanged(displayId: Int) {
-                    if (displayId == (view.display?.displayId ?: Display.DEFAULT_DISPLAY)) update()
-                }
-            }
-            val attachment = object : View.OnAttachStateChangeListener {
-                override fun onViewAttachedToWindow(view: View) = update()
-                override fun onViewDetachedFromWindow(view: View) = Unit
-            }
-            val layoutListener = ViewTreeObserver.OnGlobalLayoutListener {
-                if ((view.display?.displayId ?: Display.DEFAULT_DISPLAY) != displayId) update()
-            }
-            displayManager?.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
-            view.addOnAttachStateChangeListener(attachment)
-            view.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
-            update()
-            onDispose {
-                view.viewTreeObserver.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(layoutListener)
-                view.removeOnAttachStateChangeListener(attachment)
-                displayManager?.unregisterDisplayListener(displayListener)
-            }
-        }
-        Modifier.preferredFrameRate(refreshRate)
-    }
-}
+/** On API 35+ ARR, active touch/motion leases drive 120Hz via motionFrameRate without pinning idle frames. */
+internal fun Modifier.followDisplayRefreshRate(): Modifier = this
 
 private fun View.highestRefreshRate(): Float {
     val targetDisplay = display ?: context.getSystemService(DisplayManager::class.java)

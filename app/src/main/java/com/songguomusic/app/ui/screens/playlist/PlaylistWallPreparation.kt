@@ -26,24 +26,39 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import coil3.BitmapImage
 import coil3.compose.AsyncImagePainter
+import coil3.compose.asPainter
 import coil3.compose.rememberAsyncImagePainter
 import coil3.imageLoader
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
+import coil3.request.SuccessResult
 import coil3.request.crossfade
 import coil3.size.Precision
 import coil3.size.Scale
+import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.util.ArtworkDisplaySourceUriKey
 import com.songguomusic.app.util.ArtworkRequest
 import com.songguomusic.app.util.artworkDisplayIdentity
 import com.songguomusic.app.util.artworkMemoryMatchIdentity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlin.math.roundToInt
 
 // Align collage tiles with the song-row artwork sizing bucket (<=300px) so the background
 // collage shares the exact same HTTP request, disk cache, and Coil memory bitmap as the song list.
 private const val PLAYLIST_WALL_MAX_IMAGE_SIDE_PX = 300
 internal const val PLAYLIST_WALL_MAX_UNIQUE_COVERS = 17
+private const val LOCAL_WALL_DECODE_BATCH = 4
+private const val LOCAL_ALBUM_ART_PREFIX = "${Song.ARTWORK_URI_BASE}/"
 private const val WALL_COALESCE_BUDGET_MS = 160L
 private const val WALL_EMPTY_SONGS_COALESCE_MS = 220L
 private const val WALL_ENTRANCE_BASE_DURATION_MS = 430f
@@ -103,7 +118,12 @@ private fun memoryCachedWallCovers(
 
 /** Match the Crop painter's effective request, including its inexact decode precision. */
 internal fun playlistWallArtworkRequest(context: Context, uri: Uri, sizePx: Int): ImageRequest =
-    ImageRequest.Builder(context).data(ArtworkRequest(uri))
+    ImageRequest.Builder(context).apply {
+        if (uri.scheme == "content") {
+            data(uri)
+            networkCachePolicy(CachePolicy.DISABLED)
+        } else data(ArtworkRequest(uri))
+    }
         .apply { extras[ArtworkDisplaySourceUriKey] = uri.toString() }
         .size(sizePx.coerceAtLeast(1))
         .scale(Scale.FILL)
@@ -117,6 +137,9 @@ internal class PreparedPlaylistWall(
     val rearEntrance: State<Float> = opacity,
     val stableSlots: List<String>? = null,
     val suppressTileCrossfade: () -> Boolean = { false },
+    val localCoverIdentities: Set<String>? = null,
+    val localFrontIdentity: String? = null,
+    val awaitingLocalSource: Boolean = false,
 )
 
 internal class PreparedPlaylistWallCover(
@@ -141,40 +164,143 @@ internal fun isPlaylistWallCoalesceReady(
     return readyDistinctCount >= target
 }
 
-/**
- * Single unified, identity-keyed cover-collage preparation used identically across ALL song
- * collection pages (local/Netease/QQ/Kugou/plugin playlists, Daily Recommendation, Private Radar,
- * Artist, and Album).
- *
- * Key guarantees:
- * 1. Prepares up to 17 distinct canonical cover identities (9 upper + up to 8 lower tiles) so
- *    collections with enough tracks display non-repeating artwork across the entire viewport.
- * 2. Entrance animation state (`hasCompletedEntrance` / `hasCompletedRearEntrance`) is decoupled
- *    from cache hits via `rememberSaveable`: every fresh page entry plays the unified staggered
- *    collage reveal even when 100% memory-cached, while in-page refreshes and back-stack returns
- *    never replay or jump.
- * 3. Size-bucket-insensitive memory matching + short coalescing prevents 1-cover-replicated-17x
- *    placeholder walls and eliminates partial per-tile flicker after landing.
- */
-@Composable
-internal fun rememberPreparedPlaylistWall(
-    uris: List<Uri>,
-    sizePx: Int,
-    foregroundUri: Uri? = null,
-    sourcePreview: Painter? = null,
-    artworkDataReady: Boolean = true,
-    entranceDelayMs: Long = 0L,
-): PreparedPlaylistWall {
-    val context = LocalContext.current
-    val motion = LocalSongMotion.current
-    val currentMotion by rememberUpdatedState(motion)
-    val opaque = remember { mutableFloatStateOf(1f) }
+private class PlaylistWallImages(
+    val candidates: List<String>,
+    val covers: Map<String, PreparedPlaylistWallCover>,
+    val candidateCount: Int,
+    val retainedCovers: Map<String, PreparedPlaylistWallCover> = covers,
+    val awaitingLocalSource: Boolean = false,
+)
 
+private fun mediaStoreArtworkId(uri: String): Long? {
+    if (!uri.startsWith(LOCAL_ALBUM_ART_PREFIX)) return null
+    val id = uri.substring(LOCAL_ALBUM_ART_PREFIX.length).toLongOrNull() ?: return null
+    return id.takeIf { it > 0 && uri == "$LOCAL_ALBUM_ART_PREFIX$it" }
+}
+
+private fun Song.localWallAlbumId(): Long? {
+    if (!isLocal) return null
+    return if (remoteArtworkUrl == null) albumId.takeIf { it > 0 } else mediaStoreArtworkId(remoteArtworkUrl)
+}
+
+internal fun localPlaylistWallContainsArtwork(songs: List<Song>, sourceUri: String): Boolean {
+    val albumId = mediaStoreArtworkId(sourceUri) ?: return false
+    return songs.any { it.localWallAlbumId() == albumId }
+}
+
+/** A bounded first pass across the collection; later decoding can visit every remaining album once. */
+internal fun localPlaylistWallSample(songs: List<Song>, foreground: String? = null): List<Song> {
+    val count = minOf(songs.size, PLAYLIST_WALL_MAX_UNIQUE_COVERS)
+    if (count == 0) return emptyList()
+    val preferredId = foreground?.let(::mediaStoreArtworkId)
+    val seen = HashSet<Long>()
+    return buildList {
+        if (preferredId != null) songs.firstOrNull { it.localWallAlbumId() == preferredId }?.let {
+            add(it)
+            seen.add(preferredId)
+        }
+        for (index in 0 until count) {
+            if (size >= PLAYLIST_WALL_MAX_UNIQUE_COVERS) break
+            val position = (index.toLong() * songs.lastIndex / (count - 1).coerceAtLeast(1)).toInt()
+            val song = songs[position]
+            if (song.localWallAlbumId()?.let(seen::add) == true) add(song)
+        }
+    }
+}
+
+internal fun <T : Any> loadLocalPlaylistWallCovers(
+    songs: List<Song>, sample: List<Song>, load: suspend (Song) -> T?,
+): Flow<List<T>> = flow {
+    val seen = HashSet<Long>()
+    val candidates = (sample.asSequence() + songs.asSequence()).iterator()
+    var remaining = PLAYLIST_WALL_MAX_UNIQUE_COVERS
+    var firstBatch = true
+    while (remaining > 0 && candidates.hasNext()) {
+        val batch = ArrayList<Song>(LOCAL_WALL_DECODE_BATCH)
+        while (candidates.hasNext() && batch.size < minOf(remaining, LOCAL_WALL_DECODE_BATCH)) {
+            currentCoroutineContext().ensureActive()
+            val song = candidates.next()
+            if (song.localWallAlbumId()?.let(seen::add) == true) batch += song
+        }
+        val ready = coroutineScope { batch.map { song -> async { load(song) } }.awaitAll().filterNotNull() }
+        remaining -= ready.size
+        // The first batch contains the entry album. Its failure also releases the travelling source.
+        if (firstBatch || ready.isNotEmpty()) emit(ready)
+        firstBatch = false
+    }
+}
+
+/** Only verified identities in the current collection may fill a tile or become the saved cover. */
+internal fun localPlaylistWallSlots(ready: Collection<String>, foreground: String?, complete: Boolean): List<String> {
+    if (ready.isEmpty()) return emptyList()
+    val ordered = if (foreground != null && foreground in ready) {
+        listOf(foreground) + ready.filter { it != foreground }
+    } else ready.toList()
+    // 等待其余专辑的真实封面。确认可用封面不足时才复用已有图填满共享歌单布局。
+    if (!complete || ordered.size == PLAYLIST_WALL_MAX_UNIQUE_COVERS) return ordered
+    return List(PLAYLIST_WALL_MAX_UNIQUE_COVERS) { ordered[it % ordered.size] }
+}
+
+private class LocalPlaylistWallLoad(seed: MemoryWallCoverSeed, complete: Boolean, awaitingSource: Boolean) {
+    var covers by mutableStateOf(seed.covers)
+    var complete by mutableStateOf(complete)
+    var awaitingSource by mutableStateOf(awaitingSource)
+}
+
+@Composable
+private fun rememberLocalPlaylistWallImages(
+    songs: List<Song>, sizePx: Int, foreground: String?, sourcePreview: Painter?, opaque: State<Float>,
+): PlaylistWallImages {
+    val context = LocalContext.current
+    val loader = context.imageLoader
+    val sample = remember(songs, foreground) { localPlaylistWallSample(songs, foreground) }
+    val seed = remember(context, sample, sizePx, foreground, sourcePreview) {
+        val identities = sample.mapTo(LinkedHashSet()) { it.albumArtUri.toString() }
+        val cached = memoryCachedWallCovers(context, identities, sizePx, opaque)
+        val orderedCovers = buildMap {
+            for (identity in identities) {
+                val cover = cached.covers[identity] ?: sourcePreview?.takeIf { identity == foreground }
+                    ?.let { PreparedPlaylistWallCover(it, opaque, failed = false) }
+                if (cover != null) put(identity, cover)
+            }
+        }
+        cached.copy(covers = orderedCovers)
+    }
+    // Reset synchronously when membership changes, keeping only confirmed hits in the new sample.
+    val load = remember(songs, foreground, sizePx, seed, loader) {
+        val awaitingSource = foreground != null && foreground !in seed.covers && sample.firstOrNull()?.albumArtUri?.toString() == foreground
+        LocalPlaylistWallLoad(seed, complete = songs.isEmpty(), awaitingSource = awaitingSource)
+    }
+    LaunchedEffect(load) {
+        loadLocalPlaylistWallCovers(songs, sample) { song ->
+            val uri = song.albumArtUri
+            val identity = uri.toString()
+            val cached = seed.covers[identity]
+            val cover = if (identity in seed.fullResolutionIdentities) cached else {
+                val result = loader.execute(playlistWallArtworkRequest(context, uri, sizePx)) as? SuccessResult
+                result?.let { PreparedPlaylistWallCover(it.image.asPainter(context), opaque, false) } ?: cached
+            }
+            cover?.let { identity to it }
+        }.flowOn(Dispatchers.Default).collect { batch ->
+            if (batch.isNotEmpty()) load.covers = load.covers + batch
+            load.awaitingSource = false
+        }
+        load.complete = true
+    }
+    val slots = remember(load.covers.keys, foreground, load.complete) {
+        localPlaylistWallSlots(load.covers.keys, foreground, load.complete)
+    }
+    return PlaylistWallImages(slots, load.covers, if (load.complete) load.covers.size else PLAYLIST_WALL_MAX_UNIQUE_COVERS,
+        awaitingLocalSource = load.awaitingSource)
+}
+
+@Composable
+private fun rememberRequestedPlaylistWallImages(
+    uris: List<Uri>, sizePx: Int, foregroundIdentity: String?, sourcePreview: Painter?, opaque: State<Float>,
+): PlaylistWallImages {
+    val context = LocalContext.current
     val candidateIdentities = remember(uris) {
         uris.map { artworkDisplayIdentity(it.toString()) }
-    }
-    val foregroundIdentity = remember(foregroundUri) {
-        foregroundUri?.let { artworkDisplayIdentity(it.toString()) }
     }
     val distinctEntries = remember(uris, candidateIdentities) {
         val seen = LinkedHashMap<String, Uri>(PLAYLIST_WALL_MAX_UNIQUE_COVERS)
@@ -239,18 +365,6 @@ internal fun rememberPreparedPlaylistWall(
         key(identity, sizePx) { painter.state.collectAsState().value }
     }
 
-    // Decoupled per-entry entrance completion flags saved across back-stack navigation so:
-    // - Fresh page entry ALWAYS plays the unified collage reveal (even with 100% cache hits).
-    // - In-page refreshes and returning from child routes NEVER replay or jump.
-    var hasCompletedEntrance by rememberSaveable { mutableStateOf(false) }
-    var hasCompletedRearEntrance by rememberSaveable { mutableStateOf(false) }
-    val entranceAnimatable = remember {
-        Animatable(if (hasCompletedEntrance || !motion.animationsEnabled) 1f else 0f)
-    }
-    val rearEntranceAnimatable = remember {
-        Animatable(if (hasCompletedRearEntrance || !motion.animationsEnabled) 1f else 0f)
-    }
-
     // Build live identity -> cover map without ever downgrading a ready cover back to empty/alpha=0.
     val liveCovers = buildMap<String, PreparedPlaylistWallCover>(distinctEntries.size + 2) {
         for (identity in distinctEntries.keys) {
@@ -270,14 +384,47 @@ internal fun rememberPreparedPlaylistWall(
         }
     }
 
+    return PlaylistWallImages(candidateIdentities, liveCovers, distinctEntries.size, stickyCovers)
+}
+
+/** All collection types feed their verified images into the same coalescing and staggered entrance. */
+@Composable
+internal fun rememberPreparedPlaylistWall(
+    uris: List<Uri>,
+    sizePx: Int,
+    foregroundUri: Uri? = null,
+    sourcePreview: Painter? = null,
+    artworkDataReady: Boolean = true,
+    entranceDelayMs: Long = 0L,
+    localSongs: List<Song>? = null,
+): PreparedPlaylistWall {
+    val motion = LocalSongMotion.current
+    val currentMotion by rememberUpdatedState(motion)
+    val opaque = remember { mutableFloatStateOf(1f) }
+    val foregroundIdentity = remember(foregroundUri) { foregroundUri?.toString()?.let(::artworkDisplayIdentity) }
+    val images = if (localSongs != null) {
+        rememberLocalPlaylistWallImages(localSongs, sizePx, foregroundIdentity, sourcePreview, opaque)
+    } else rememberRequestedPlaylistWallImages(uris, sizePx, foregroundIdentity, sourcePreview, opaque)
+    val candidateIdentities = images.candidates
+    val liveCovers = images.covers
+
+    // Fresh visits animate even on a full cache hit. Refreshes and returns retain their entrance clock.
+    var hasCompletedEntrance by rememberSaveable { mutableStateOf(false) }
+    var hasCompletedRearEntrance by rememberSaveable { mutableStateOf(false) }
+    val entranceAnimatable = remember {
+        Animatable(if (hasCompletedEntrance || !motion.animationsEnabled) 1f else 0f)
+    }
+    val rearEntranceAnimatable = remember {
+        Animatable(if (hasCompletedRearEntrance || !motion.animationsEnabled) 1f else 0f)
+    }
     val hasAnyRealCover = liveCovers.isNotEmpty()
     val hasRearCandidates = candidateIdentities.size > 1
-    val readyDistinctCount = remember(distinctEntries.keys, liveCovers.keys) {
-        distinctEntries.keys.count { it in liveCovers }
+    val readyDistinctCount = remember(candidateIdentities, liveCovers.keys) {
+        candidateIdentities.toSet().count { it in liveCovers }
     }
     val coalesceReady = isPlaylistWallCoalesceReady(
         artworkDataReady = artworkDataReady,
-        distinctCandidateCount = distinctEntries.size,
+        distinctCandidateCount = images.candidateCount,
         readyDistinctCount = readyDistinctCount,
         hasRearCandidates = hasRearCandidates,
     )
@@ -298,45 +445,26 @@ internal fun rememberPreparedPlaylistWall(
 
     val canRevealWall = hasCompletedEntrance || coalesceReady || (coalesceTimedOut && hasAnyRealCover)
 
-    var displayedSlots by remember(sizePx) {
-        mutableStateOf(
-            if (canRevealWall && candidateIdentities.isNotEmpty() && hasAnyRealCover) {
-                selectStablePlaylistWallSlots(candidateIdentities, liveCovers.keys, foregroundIdentity)
-                    .takeIf { it.isNotEmpty() }
-            } else null,
-        )
-    }
-
-    // Reconcile slots strictly by canonical identity:
-    // - Before and during the unified entrance, adopt newly decoded covers immediately so they
-    //   ride the single wave without triggering separate partial tile crossfades.
-    // - After entrance settles, only fill genuinely missing/changed slots without reshuffling.
-    if (canRevealWall && candidateIdentities.isNotEmpty() && hasAnyRealCover) {
-        val current = displayedSlots
-        val next = if (current == null || current.isEmpty()) {
-            selectStablePlaylistWallSlots(candidateIdentities, liveCovers.keys, foregroundIdentity)
-        } else if (current.size == 1 && candidateIdentities.size > 1) {
-            // Transitioning from hero-only fallback to the full multi-cover collage.
-            selectStablePlaylistWallSlots(candidateIdentities, liveCovers.keys, foregroundIdentity)
-        } else {
-            val stitched = selectArtistWallSlots(candidateIdentities, liveCovers.keys, current)
-            if (stitched == current) current else stitched
-        }
-        if (next.isNotEmpty() && next != current) {
-            displayedSlots = next
-        }
-    }
-
-    // Preserve covers referenced by currently displayed slots even during transient list refreshes.
-    val resolvedCovers = if (displayedSlots.isNullOrEmpty()) {
-        liveCovers
+    val displayedSlots = if (localSongs != null) {
+        candidateIdentities.takeIf { canRevealWall && it.isNotEmpty() }
     } else {
-        buildMap(liveCovers.size + displayedSlots!!.size) {
+        var previous by remember(sizePx) { mutableStateOf<List<String>?>(null) }
+        if (canRevealWall && candidateIdentities.isNotEmpty() && hasAnyRealCover) {
+            val current = previous.orEmpty()
+            val next = if (current.isEmpty() || (current.size == 1 && candidateIdentities.size > 1)) {
+                selectStablePlaylistWallSlots(candidateIdentities, liveCovers.keys, foregroundIdentity)
+            } else selectArtistWallSlots(candidateIdentities, liveCovers.keys, current)
+            if (next.isNotEmpty() && next != current) previous = next
+        }
+        previous
+    }
+
+    // Online refreshes retain already-visible tiles during revalidation. Local membership is authoritative.
+    val resolvedCovers = if (localSongs != null || displayedSlots.isNullOrEmpty()) liveCovers else {
+        buildMap(liveCovers.size + displayedSlots.size) {
             putAll(liveCovers)
-            for (identity in displayedSlots!!) {
-                if (identity !in this) {
-                    stickyCovers[identity]?.let { put(identity, it) }
-                }
+            for (identity in displayedSlots) {
+                if (identity !in this) images.retainedCovers[identity]?.let { put(identity, it) }
             }
         }
     }
@@ -387,5 +515,8 @@ internal fun rememberPreparedPlaylistWall(
         rearEntrance = rearEntranceAnimatable.asState(),
         stableSlots = displayedSlots,
         suppressTileCrossfade = suppressCrossfade,
+        localCoverIdentities = if (localSongs != null) liveCovers.keys else null,
+        localFrontIdentity = if (localSongs != null) candidateIdentities.firstOrNull() else null,
+        awaitingLocalSource = images.awaitingLocalSource,
     )
 }

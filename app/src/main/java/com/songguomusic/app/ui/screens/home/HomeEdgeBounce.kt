@@ -260,6 +260,24 @@ internal fun HomeEdgeBounceColumn(
     LaunchedEffect(bounce, enabled, motion.value.spatialMotionEnabled) {
         if (!enabled || !motion.value.spatialMotionEnabled) { cancelJob(); bounce.reset() }
     }
+    val rootBodyActivity = com.songguomusic.app.ui.components.LocalRootBodyActivityTracker.current
+    val homeRim = com.songguomusic.app.ui.components.chrome.LocalRootArchiveSelectedRim.current
+    val immersiveOverlay = LocalRootImmersiveEntryOverlay.current
+    val bounceActive by remember(bounce) {
+        androidx.compose.runtime.derivedStateOf { bounce.displacementPx != 0f || bounce.isReturning }
+    }
+    DisposableEffect(rootBodyActivity, bounce) {
+        val unregister = rootBodyActivity?.registerBusySource { bounceActive }
+        onDispose { unregister?.invoke() }
+    }
+    DisposableEffect(bounceActive, homeRim, immersiveOverlay) {
+        homeRim?.setBounceActive(bounceActive)
+        immersiveOverlay?.setBounceActive(bounceActive)
+        onDispose {
+            homeRim?.setBounceActive(false)
+            immersiveOverlay?.setBounceActive(false)
+        }
+    }
     DisposableEffect(bounce) {
         onDispose { jobs.job?.cancel(); jobs.job = null; bounce.reset() }
     }

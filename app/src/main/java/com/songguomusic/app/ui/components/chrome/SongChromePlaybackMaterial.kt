@@ -11,6 +11,7 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.Paint
@@ -61,7 +62,7 @@ private class ChromeMappedSource(
     private val sceneRevision: State<Long>?,
     private val archiveRimSampling: RootArchiveSelectedRim? = null,
     reuseReadyMapping: Boolean = false,
-) : Backdrop, ChromeReadySource {
+) : Backdrop, ChromeReadySource, ChromeBackdropRecordingCache {
     /** Lives only inside one synchronous eligibility check and drawContent call. */
     private class DrawMapping {
         var affine: MenuBackdropAffine? = null
@@ -82,13 +83,24 @@ private class ChromeMappedSource(
 
     fun forArchiveRimConsumer(role: ArchiveRimConsumer): Backdrop =
         if (archiveRimSampling == null) this else consumerSources.getOrPut(role) {
-            object : Backdrop, ChromeReadySource {
+            object : Backdrop, ChromeReadySource, ChromeBackdropRecordingCache {
                 override val isCoordinatesDependent: Boolean = true
                 override fun isReady(coordinates: LayoutCoordinates?): Boolean = this@ChromeMappedSource.isReady(coordinates)
 
                 override fun DrawScope.drawBackdrop(density: Density, coordinates: LayoutCoordinates?,
                     layerBlock: (GraphicsLayerScope.() -> Unit)?) {
                     with(this@ChromeMappedSource) { drawMapped(density, coordinates, role) }
+                }
+
+                override fun DrawScope.canReuseRecordedBackdrop(
+                    state: ChromeBackdropRecordingState,
+                    coordinates: LayoutCoordinates?,
+                    bufferSize: IntSize,
+                    opticalScale: Float,
+                    contentSize: Size,
+                    apronPadding: Float,
+                ): Boolean = with(this@ChromeMappedSource) {
+                    canReuseMapped(state, coordinates, bufferSize, opticalScale, contentSize, apronPadding, role)
                 }
             }
         }
@@ -158,6 +170,68 @@ private class ChromeMappedSource(
     override fun DrawScope.drawBackdrop(density: Density, coordinates: LayoutCoordinates?,
         layerBlock: (GraphicsLayerScope.() -> Unit)?) = drawMapped(density, coordinates, null)
 
+    override fun DrawScope.canReuseRecordedBackdrop(
+        state: ChromeBackdropRecordingState,
+        coordinates: LayoutCoordinates?,
+        bufferSize: IntSize,
+        opticalScale: Float,
+        contentSize: Size,
+        apronPadding: Float,
+    ): Boolean = canReuseMapped(state, coordinates, bufferSize, opticalScale, contentSize, apronPadding, null)
+
+    private fun DrawScope.canReuseMapped(
+        state: ChromeBackdropRecordingState,
+        coordinates: LayoutCoordinates?,
+        bufferSize: IntSize,
+        opticalScale: Float,
+        contentSize: Size,
+        apronPadding: Float,
+        role: ArchiveRimConsumer?,
+    ): Boolean {
+        val affine = readyMapping(coordinates, sample = true)
+        if (affine == null) {
+            archiveRimSampling?.noteGlassSample(role, coordinates, Rect.Zero)
+            state.reset()
+            return false
+        }
+        val record = source.contentSignal
+        val motion = sceneRevision?.value ?: 0L
+        if (seenRecord != record || seenMotion != motion) {
+            seenRecord = record
+            seenMotion = motion
+            clock?.notifyContentChanged()
+        }
+        val apron = if (apronPadding.isFinite() && apronPadding >= 0f) kotlin.math.ceil(apronPadding) else 0f
+        archiveRimSampling?.noteGlassSample(
+            role,
+            coordinates,
+            Rect(-apron, -apron, kotlin.math.ceil(contentSize.width + apron), kotlin.math.ceil(contentSize.height + apron)),
+        )
+        // Live TextureView/WebView immersive stages update asynchronously on GPU surfaces;
+        // always re-record those while still benefiting from reduced opticalScale.
+        val diagRole = source.diagnosticRole
+        if (diagRole == com.songguomusic.app.diagnostics.RenderPipelineDiagnostics.ProducerRole.IMMERSIVE_OUTER ||
+            diagRole == com.songguomusic.app.diagnostics.RenderPipelineDiagnostics.ProducerRole.IMMERSIVE_INNER
+        ) {
+            state.reset()
+            return false
+        }
+        val reused = state.matchesSingle(
+            layer = source.layer,
+            affine = affine,
+            buffer = bufferSize,
+            scale = opticalScale,
+            external = external.value,
+            contentSignal = record,
+            sceneRev = motion,
+        )
+        if (reused) {
+            // Keep Android display-list recovery alive on cache hit without re-recording the consumer FBO.
+            clipRect(0f, 0f, 0f, 0f) { drawLayer(source.layer) }
+        }
+        return reused
+    }
+
     private fun DrawScope.drawMapped(density: Density, coordinates: LayoutCoordinates?, role: ArchiveRimConsumer?) {
         val affine = readyMapping(coordinates, sample = true)
         if (affine == null) {
@@ -175,8 +249,9 @@ private class ChromeMappedSource(
         // Keep unrelated page overflow out of its command stream while retaining the
         // complete sampling apron. Palette and other non-effect callers keep their scope.
         val effectScope = density as? BackdropEffectScope
-        val extent = effectScope?.size
-        val padding = effectScope?.padding
+        val clippedScope = density as? ChromeClippedBackdropScope
+        val extent = effectScope?.size ?: clippedScope?.contentSize
+        val padding = effectScope?.padding ?: clippedScope?.apronPadding
         if (extent != null && padding != null && extent.width.isFinite() &&
             extent.height.isFinite() && extent.width > 0f && extent.height > 0f &&
             padding.isFinite() && padding >= 0f) {
@@ -212,10 +287,29 @@ private class ChromeMixedBackdrop(
     private val resting: ChromeMappedSource,
     private val expanded: ChromeMappedSource,
     private val expandedWeight: () -> Float,
-) : Backdrop, ChromeReadySource {
+) : Backdrop, ChromeReadySource, ChromeBackdropRecordingCache {
     private val groupPaint = Paint()
     private val weightPaint = Paint()
     override val isCoordinatesDependent = true
+
+    override fun DrawScope.canReuseRecordedBackdrop(
+        state: ChromeBackdropRecordingState,
+        coordinates: LayoutCoordinates?,
+        bufferSize: IntSize,
+        opticalScale: Float,
+        contentSize: Size,
+        apronPadding: Float,
+    ): Boolean {
+        val amount = expandedWeight()
+        return when {
+            amount <= 0f -> with(resting) { canReuseRecordedBackdrop(state, coordinates, bufferSize, opticalScale, contentSize, apronPadding) }
+            amount >= 1f -> with(expanded) { canReuseRecordedBackdrop(state, coordinates, bufferSize, opticalScale, contentSize, apronPadding) }
+            else -> {
+                state.reset()
+                false
+            }
+        }
+    }
 
     override fun isReady(coordinates: LayoutCoordinates?): Boolean = when (expandedWeight()) {
         0f -> resting.isReady(coordinates)
@@ -235,8 +329,9 @@ private class ChromeMixedBackdrop(
             return
         }
         val scope = density as? BackdropEffectScope
-        val sampleSize = scope?.size ?: size
-        val apron = kotlin.math.ceil(scope?.padding ?: 0f)
+        val clipped = density as? ChromeClippedBackdropScope
+        val sampleSize = scope?.size ?: clipped?.contentSize ?: size
+        val apron = kotlin.math.ceil(scope?.padding ?: clipped?.apronPadding ?: 0f)
         val bounds = Rect(-apron, -apron, kotlin.math.ceil(sampleSize.width + apron),
             kotlin.math.ceil(sampleSize.height + apron))
         val canvas = drawContext.canvas
@@ -376,7 +471,7 @@ internal fun Modifier.songChromePlaybackMaterial(
     val direction = LocalLayoutDirection.current
     val corners = remember(shape, direction, opticalCorners) { opticalCorners ?: chromeCorners(shape, direction) }
     val clock = LocalChromeSceneClock.current
-    val geometry = remember(source, clock) {
+    val geometry = remember(clock) {
         GlassGeometryObservation { _, _ -> clock?.notifyContentChanged() }
     }
     this.observeGlassGeometry(geometry)

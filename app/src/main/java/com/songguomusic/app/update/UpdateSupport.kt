@@ -58,9 +58,16 @@ internal const val UPDATE_BACKUP_SHARE_URL = "https://wwbaj.lanzouw.com/b01jtmjx
 internal const val UPDATE_BACKUP_EXTRACTION_CODE = "ljhzcm999"
 internal const val UPDATE_BACKUP_SHARE_TEXT = "$UPDATE_BACKUP_SHARE_URL\n提取码：$UPDATE_BACKUP_EXTRACTION_CODE"
 
+internal enum class LanzouOpenResult {
+    OPENED_AND_COPIED,
+    OPENED_ONLY,
+    COPIED_FALLBACK,
+    UNAVAILABLE,
+}
+
 internal object UpdateBackupPolicy {
     fun isOfficialShareUrl(value: String): Boolean =
-        value == "https://wwbaj.lanzouw.com/b01jtmjx0f"
+        value == UPDATE_BACKUP_SHARE_URL
 
     fun open(openExternal: (String) -> Unit, copyLink: (String) -> Unit): BackupActionResult =
         openWithExtractionCode(openExternal, copyLink, copyExtractionCode = null).result
@@ -79,6 +86,16 @@ internal object UpdateBackupPolicy {
         } catch (_: Exception) {
             val result = copy(copyLink)
             BackupOpenOutcome(result, extractionCodeCopied = result == BackupActionResult.COPIED)
+        }
+    }
+
+    fun openAndCopyCode(openExternal: (String) -> Unit, copyText: (String) -> Unit): LanzouOpenResult {
+        val outcome = openWithExtractionCode(openExternal, copyLink = copyText, copyExtractionCode = copyText)
+        return when (outcome.result) {
+            BackupActionResult.OPENED ->
+                if (outcome.extractionCodeCopied) LanzouOpenResult.OPENED_AND_COPIED else LanzouOpenResult.OPENED_ONLY
+            BackupActionResult.COPIED -> LanzouOpenResult.COPIED_FALLBACK
+            BackupActionResult.UNAVAILABLE -> LanzouOpenResult.UNAVAILABLE
         }
     }
 
@@ -102,9 +119,77 @@ internal data class BackupOpenOutcome(
 
 internal const val RELEASES_URL = "https://github.com/zcm6/songguo-mod/releases"
 internal const val UPDATE_MANIFEST_URL = "$RELEASES_URL/latest/download/update-songguomusic.json"
+internal const val GITHUB_RELEASE_TAG_API_PREFIX = "https://api.github.com/repos/zcm6/songguo-mod/releases/tags/v"
 internal const val RELEASE_CERTIFICATE_SHA256 = "f7a8c42013ba1842c62be99b605bc409aaaecd1d57c79608e8ef7822d49dcb29"
 internal const val MAX_APK_BYTES = 200L * 1024 * 1024
 internal const val AUTO_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
+
+internal sealed interface ReleaseNotesBlock {
+    data class Heading(val text: String) : ReleaseNotesBlock
+    data class Bullet(val lead: String?, val body: String) : ReleaseNotesBlock
+    data class Paragraph(val text: String) : ReleaseNotesBlock
+}
+
+/**
+ * Converts GitHub Release Markdown or plain release summaries into structured display blocks
+ * without dropping or truncating any user-visible content.
+ */
+internal fun parseReleaseNotesBlocks(raw: String): List<ReleaseNotesBlock> {
+    val normalized = raw.replace("\r\n", "\n").trim()
+    if (normalized.isEmpty()) return emptyList()
+    val blocks = mutableListOf<ReleaseNotesBlock>()
+    val paragraphLines = mutableListOf<String>()
+
+    fun flushParagraph() {
+        if (paragraphLines.isNotEmpty()) {
+            blocks += ReleaseNotesBlock.Paragraph(stripInlineMarkdown(paragraphLines.joinToString("\n")))
+            paragraphLines.clear()
+        }
+    }
+
+    for (rawLine in normalized.lines()) {
+        val line = rawLine.trim()
+        if (line.isEmpty()) {
+            flushParagraph()
+            continue
+        }
+        val heading = Regex("^#{1,6}\\s+(.+)$").matchEntire(line)
+        if (heading != null) {
+            flushParagraph()
+            blocks += ReleaseNotesBlock.Heading(stripInlineMarkdown(heading.groupValues[1].trim()))
+            continue
+        }
+        val bullet = Regex("^[-*•]\\s+(.+)$").matchEntire(line)
+        if (bullet != null) {
+            flushParagraph()
+            val content = bullet.groupValues[1].trim()
+            val boldLead = Regex("^\\*\\*(.+?)\\*\\*[：:　\\s]*(.*)$").matchEntire(content)
+            if (boldLead != null && boldLead.groupValues[2].isNotBlank()) {
+                blocks += ReleaseNotesBlock.Bullet(
+                    lead = stripInlineMarkdown(boldLead.groupValues[1].trim()),
+                    body = stripInlineMarkdown(boldLead.groupValues[2].trim()),
+                )
+            } else {
+                blocks += ReleaseNotesBlock.Bullet(lead = null, body = stripInlineMarkdown(content))
+            }
+            continue
+        }
+        paragraphLines += line
+    }
+    flushParagraph()
+    return blocks
+}
+
+private fun stripInlineMarkdown(text: String): String = text
+    .replace(Regex("\\*\\*(.+?)\\*\\*"), "$1")
+    .replace(Regex("`([^`]+)`"), "$1")
+    .replace(Regex("\\[([^\\]]+)]\\(([^)]+)\\)"), "$1")
+
+internal fun formatUpdateSize(bytes: Long): String {
+    if (bytes <= 0L) return ""
+    val mb = bytes / (1024.0 * 1024.0)
+    return String.format(java.util.Locale.US, "%.1f MB", mb)
+}
 
 @Serializable
 data class UpdateManifest(
@@ -125,6 +210,14 @@ data class UpdateManifest(
 internal object UpdatePolicy {
     private val json = Json { ignoreUnknownKeys = true }
 
+    private val versionPattern = Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z]+(?:\\.[0-9A-Za-z]+)*)?")
+
+    private fun isValidVersionName(version: String): Boolean =
+        version.length <= 32 && version.matches(versionPattern)
+
+    fun releaseNotesApiUrl(versionName: String): String? =
+        if (isValidVersionName(versionName)) "$GITHUB_RELEASE_TAG_API_PREFIX$versionName" else null
+
     fun parse(text: String): UpdateManifest {
         require(text.length <= 64 * 1024) { "更新说明过大" }
         val manifest = json.decodeFromString<UpdateManifest>(text)
@@ -132,10 +225,7 @@ internal object UpdatePolicy {
         require(manifest.packageName == BuildConfig.APPLICATION_ID) { "安装包不属于当前松果SONG应用" }
         require(manifest.versionCode > 0 && manifest.minSdk >= 26) { "更新版本信息无效" }
         val version = manifest.versionName
-        require(version.length <= 32 &&
-            version.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z]+(?:\\.[0-9A-Za-z]+)*)?"))) {
-            "更新版本号无效"
-        }
+        require(isValidVersionName(version)) { "更新版本号无效" }
         require(manifest.sizeBytes in 1..MAX_APK_BYTES) { "安装包大小无效" }
         require(manifest.sha256.matches(Regex("[a-fA-F0-9]{64}"))) { "缺少安装包校验信息" }
         require(manifest.signingCertificateSha256.equals(RELEASE_CERTIFICATE_SHA256, true)) { "更新签名信息不匹配" }

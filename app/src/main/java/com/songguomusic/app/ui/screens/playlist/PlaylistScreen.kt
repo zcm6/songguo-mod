@@ -1,15 +1,15 @@
 package com.songguomusic.app.ui.screens.playlist
 
+import android.net.Uri
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import com.songguomusic.app.ui.components.GlassIconButton as IconButton
 import androidx.compose.material3.MaterialTheme
@@ -20,6 +20,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
@@ -35,6 +36,7 @@ import com.songguomusic.app.ui.components.PageCardMetrics
 import com.songguomusic.app.ui.components.LiquidGlassConfirmDialog
 import com.songguomusic.app.ui.components.SongRow
 import com.songguomusic.app.ui.components.onboardingAnchor
+import com.songguomusic.app.ui.screens.catalog.CatalogSourceMetadata
 import com.songguomusic.app.ui.screens.home.animateListeningCardPalette
 import com.songguomusic.app.ui.screens.home.deriveAmbientCollectionPalette
 
@@ -46,7 +48,8 @@ fun PlaylistScreen(
     viewModel: PlaylistViewModel = hiltViewModel(),
 ) {
     val playlist by viewModel.playlist.collectAsStateWithLifecycle()
-    val songs by viewModel.songs.collectAsStateWithLifecycle()
+    val resolvedSongs by viewModel.songs.collectAsStateWithLifecycle()
+    val songs = resolvedSongs.orEmpty()
     val loading by viewModel.loading.collectAsStateWithLifecycle()
     val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
     val favoriteIdsState = viewModel.favoriteIds.collectAsStateWithLifecycle()
@@ -62,7 +65,7 @@ fun PlaylistScreen(
 
     val batchBusy by viewModel.batchBusy.collectAsStateWithLifecycle()
     val selection = rememberPlaylistBatchSelection(songs, viewModel.playlistId)
-    val refreshEnabled = refreshing || (!loading && !selection.active && !batchBusy && !deletingPlaylist)
+    val refreshEnabled = refreshing || (resolvedSongs != null && !loading && !selection.active && !batchBusy && !deletingPlaylist)
     var batchAddTarget by remember { mutableStateOf<List<Song>?>(null) }
     var batchUnfavoriteTarget by remember { mutableStateOf<List<Song>?>(null) }
     var addTarget by remember { mutableStateOf<Song?>(null) }
@@ -70,18 +73,26 @@ fun PlaylistScreen(
     var searchActive by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     val visibleSongs = remember(songs, searchQuery) { playlistVisibleSongs(songs, searchQuery) }
+    val listState = rememberPlaylistSearchListState(searchQuery)
+    var heroCoverUri by remember(viewModel.playlistId) { mutableStateOf<Uri?>(null) }
 
-    PlaylistDetailScene(songs, palette, selectionActive = selection.active, playlistArrival = true,
-        artworkDataReady = !loading || refreshing,
-        refresh = SongCollectionRefresh(refreshing, refreshEnabled, viewModel::refresh)) {
-    val heroCoverUri = songs.firstOrNull()?.albumArtUri
-    val coverSave = rememberCoverSaveController(
-        coverUri = heroCoverUri,
-        title = title,
-        category = com.songguomusic.app.util.CoverSaveCategory.PLAYLIST,
+    PlaylistDetailScaffold(
+        songs = songs,
         palette = palette,
-    )
-    Column(Modifier.weight(1f).fillMaxWidth().statusBarsPadding()) {
+        selectionActive = selection.active,
+        backdropOwner = "LOCAL:${viewModel.playlistId}",
+        localArtworkOnly = true,
+        onLocalArtworkChange = { heroCoverUri = it },
+        artworkDataReady = resolvedSongs != null,
+        searching = searchQuery.isNotBlank(),
+        refresh = SongCollectionRefresh(refreshing, refreshEnabled, viewModel::refresh),
+    ) {
+        val coverSave = rememberCoverSaveController(
+            coverUri = heroCoverUri,
+            title = title,
+            category = com.songguomusic.app.util.CoverSaveCategory.PLAYLIST,
+            palette = palette,
+        )
         PlaylistDetailTopBar(
             searchActive = searchActive,
             searchQuery = searchQuery,
@@ -121,19 +132,15 @@ fun PlaylistScreen(
         )
 
         PlaylistDetailHero(
-            songs = songs,
-            artworkUri = heroCoverUri,
-            fallbackSeed = "local:${viewModel.playlistId}",
             title = title,
-            source = MusicSource.LOCAL,
-            accountAvatarUri = null,
-            creatorLabel = if (isFavorites) "我的收藏" else "",
-            metadataLabel = stringResource(R.string.playlist_count, songs.size),
-            canPlay = songs.isNotEmpty(),
-            onPlayAll = { viewModel.playAll() },
-            onShuffle = { viewModel.playAll(true) },
             onLongPressCover = if (heroCoverUri != null && !selection.active) coverSave.requestConfirm else null,
-        )
+        ) {
+            CatalogSourceMetadata(
+                source = MusicSource.LOCAL,
+                text = if (isFavorites) "我的收藏" else "",
+                modifier = Modifier.padding(horizontal = PageCardMetrics.HorizontalPadding).padding(top = 4.dp, bottom = 6.dp),
+            )
+        }
 
         PlaylistBatchBar(selection, visibleSongs, "${songs.size} 首", songs.isNotEmpty(),
             { viewModel.playAll() }, busy = batchBusy, canRemove = true,
@@ -158,10 +165,14 @@ fun PlaylistScreen(
                 .padding(start = PageCardMetrics.HorizontalPadding, end = PageCardMetrics.HorizontalPadding),
         ) {
             when {
+                resolvedSongs == null || (loading && !refreshing && songs.isEmpty()) -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
                 songs.isEmpty() -> PlaylistListEmptyState(stringResource(R.string.empty_playlist))
                 visibleSongs.isEmpty() -> PlaylistListEmptyState("没有找到匹配的歌曲")
                 else -> PlaylistGlassLazyColumn(
                     modifier = Modifier.fillMaxSize(),
+                    state = listState,
                     contentPadding = PaddingValues(bottom = 132.dp),
                 ) {
                     itemsIndexed(
@@ -185,7 +196,7 @@ fun PlaylistScreen(
                                 if (!batchBusy) selection.startWith(originalIndex, song)
                             },
                             onPlay = {
-                                viewModel.playAt(originalIndex)
+                                viewModel.playAt(songs, originalIndex)
                                 onOpenPlayer()
                             },
                             onToggleFavorite = { viewModel.toggleFavorite(song.id) },
@@ -214,7 +225,6 @@ fun PlaylistScreen(
                 }
             }
         }
-    }
     }
 
     addTarget?.let { song ->

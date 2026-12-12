@@ -4,10 +4,7 @@ import com.songguomusic.app.ui.glass.GlassRenderRole
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -15,13 +12,12 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.songguomusic.app.ui.components.PageCardMetrics
 import com.songguomusic.app.ui.components.LocalDemoGlassBackgroundCoverage
@@ -54,7 +50,7 @@ internal fun UnifiedPlaylistGlassGroup(
         (2f * (parameters?.cornerRadiusDp ?: 24f) + (parameters?.edgeDepthDp ?: 20f) + 2f).dp.toPx()
     }
     val groupKeys = remember(playlistKeys) { playlistKeys.toSet() + PlaylistGroupHeaderKey + PlaylistGroupEmptyKey }
-    val bounds by remember(state, groupKeys, edgeMargin) { derivedStateOf {
+    val boundsState = remember(state, groupKeys, edgeMargin) { derivedStateOf {
         val layout = state.layoutInfo
         val visible = layout.visibleItemsInfo.filter { it.key in groupKeys }
         if (visible.isEmpty() || layout.viewportSize.height <= 0) null else {
@@ -71,6 +67,7 @@ internal fun UnifiedPlaylistGlassGroup(
                 .takeIf { it.bottom > it.top }
         }
     } }
+    val hasBounds by remember(boundsState) { derivedStateOf { boundsState.value != null } }
     Box(modifier.fillMaxSize().graphicsLayer {
         // Reuse the existing viewport clip layer; only its raster strategy changes.
         clip = true
@@ -84,12 +81,25 @@ internal fun UnifiedPlaylistGlassGroup(
         compositingStrategy = if (android.os.Build.VERSION.SDK_INT >= 33 && bounded)
             CompositingStrategy.Offscreen else CompositingStrategy.Auto
     }) {
-        bounds?.let { rectangle ->
-            PlaylistGroupBackgroundCarrier(Modifier.fillMaxWidth().padding(horizontal = PageCardMetrics.HorizontalPadding)
-                .offset { IntOffset(0, rectangle.top.roundToInt()) }
-                .wrapContentHeight(align = Alignment.Top, unbounded = true)
-                .height(with(density) { (rectangle.bottom - rectangle.top).toDp() })
-                .testTag("library_playlist_glass_group"), palette)
+        if (hasBounds) {
+            PlaylistGroupBackgroundCarrier(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = PageCardMetrics.HorizontalPadding)
+                    .layout { measurable, constraints ->
+                        val rect = boundsState.value
+                        val h = rect?.let { (it.bottom - it.top).roundToInt().coerceAtLeast(0) } ?: 0
+                        val y = rect?.top?.roundToInt() ?: 0
+                        val placeable = measurable.measure(
+                            constraints.copy(minHeight = h, maxHeight = h),
+                        )
+                        layout(placeable.width, h.coerceIn(constraints.minHeight, constraints.maxHeight)) {
+                            placeable.place(0, y)
+                        }
+                    }
+                    .testTag("library_playlist_glass_group"),
+                palette,
+            )
         }
     }
 }

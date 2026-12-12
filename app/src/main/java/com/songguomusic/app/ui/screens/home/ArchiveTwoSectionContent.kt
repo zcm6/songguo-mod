@@ -61,6 +61,7 @@ internal fun ArchiveRecordsContent(
     glassColor: androidx.compose.ui.graphics.Color,
     isPageActive: Boolean,
     contentBottomPadding: Dp,
+    browseBottomPadding: (() -> Dp)? = null,
     onScrollAtTopChanged: (Boolean) -> Unit,
     ownsBack: Boolean,
     listeningWallViewModel: HomeListeningWallViewModel,
@@ -84,6 +85,13 @@ internal fun ArchiveRecordsContent(
     val date = runCatching { LocalDate.parse(dateText) }.getOrDefault(state.today)
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     val searchMotion = remember { ArchiveSearchMotion(if (searchOpen) 1f else 0f) }
+    val rootBodyActivity = com.songguomusic.app.ui.components.LocalRootBodyActivityTracker.current
+    DisposableEffect(rootBodyActivity, recordsScroll, searchScroll, searchMotion) {
+        val unregister = rootBodyActivity?.registerBusySource {
+            recordsScroll.isScrollInProgress || searchScroll.isScrollInProgress || searchMotion.progress.isRunning
+        }
+        onDispose { unregister?.invoke() }
+    }
     val searchReveal = remember { { referenceCardContentAlpha(searchMotion.progress.value) } }
     val retainSearchScene by remember { derivedStateOf {
         searchOpen || searchMotion.progress.isRunning || searchMotion.progress.value > 0f
@@ -344,7 +352,7 @@ internal fun ArchiveRecordsContent(
                         },
                         registerArchiveReadiness = true,
                     )
-                    Box(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp)
+                    Box(Modifier.fillMaxWidth().padding(start = 24.dp, top = 12.dp, end = 24.dp, bottom = 4.dp)
                         .onboardingAnchor("archive_curve", enabled = sceneEnabled)) {
                         ArchiveListeningCurve(
                             state.curveMonth, state.today, date, state.calendarDays, metric, metricMix,
@@ -416,13 +424,21 @@ internal fun ArchiveRecordsContent(
                     animation = searchMotion,
                 )
                 Box(Modifier.weight(1f).fillMaxWidth().imePadding()) {
+                    val listContentPadding = remember(contentBottomPadding, browseBottomPadding) {
+                        val base = PaddingValues(bottom = contentBottomPadding)
+                        browseBottomPadding?.let { bottom ->
+                            object : PaddingValues by base {
+                                override fun calculateBottomPadding(): Dp = bottom()
+                            }
+                        } ?: base
+                    }
                     listOf(false, true).filter { !it || retainSearchScene }.forEach { searchMode -> key(searchMode) {
                         val sceneEnabled = isPageActive && !hasDetails && searchOpen == searchMode
                         LazyColumn(state = if (searchMode) searchScroll else recordsScroll,
                             modifier = Modifier.paintOnlyRetiringScene { !isPageActive || details.owner != null || searchOpen != searchMode }.fillMaxSize()
                                 .graphicsLayer { alpha = if (searchMode) searchReveal() else 1f - searchReveal() }
                                 .testTag(if (searchMode) "archive_search_records" else "archive_records"),
-                            contentPadding = PaddingValues(bottom = contentBottomPadding), userScrollEnabled = sceneEnabled) {
+                            contentPadding = listContentPadding, userScrollEnabled = sceneEnabled) {
                             archiveItems(searchMode, sceneEnabled)
                         }
                     } }

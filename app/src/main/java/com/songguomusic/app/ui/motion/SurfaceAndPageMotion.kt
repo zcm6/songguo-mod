@@ -724,6 +724,7 @@ internal data class CardPageOpener(
     val sourceKey: String,
     val entryAnchor: SurfaceAnchor?,
     val artworkAnchor: SurfaceAnchor? = null,
+    val originPage: Int? = null,
 )
 
 /** Reuse the page-level source contour, identity handoff and seekable native Back return. */
@@ -734,6 +735,7 @@ internal fun AnimatedVisibilityScope.cardPageMotion(
     liquidCardGeometry: Boolean = false,
     onProgressProviderChanged: ((() -> Float)?) -> Unit = {},
     artworkEntry: AlbumCoverEntry? = null,
+    returnPagerShift: (() -> Float)? = null,
     returnTarget: () -> SurfaceAnchor?,
 ): Modifier = immersivePageMotion(
     origin = opener.entryAnchor?.center,
@@ -746,6 +748,7 @@ internal fun AnimatedVisibilityScope.cardPageMotion(
     interpolateDisplayCorners = opener.sourceKey == ListeningCardSourceKey,
     artworkEntry = artworkEntry,
     onProgressProviderChanged = onProgressProviderChanged,
+    returnPagerShift = returnPagerShift,
     returnTarget = returnTarget,
 )
 

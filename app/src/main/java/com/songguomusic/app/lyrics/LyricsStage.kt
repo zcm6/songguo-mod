@@ -44,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
@@ -115,6 +116,7 @@ fun LyricsStage(
     onRequestArtwork: () -> Unit = {},
     isPlaying: Boolean = false,
     lyricPositionMs: () -> Long = { 0L },
+    lyricPositionExactMs: (() -> Double)? = null,
 ) {
     Column(
         modifier = modifier
@@ -179,6 +181,7 @@ fun LyricsStage(
             showTranslation = showTranslation,
             isPlaying = isPlaying,
             lyricPositionMs = lyricPositionMs,
+            lyricPositionExactMs = lyricPositionExactMs,
             onSeek = onSeek,
             onRequestArtwork = onRequestArtwork,
             modifier = Modifier
@@ -310,6 +313,7 @@ private fun LyricsFlow(
     showTranslation: Boolean,
     isPlaying: Boolean,
     lyricPositionMs: () -> Long,
+    lyricPositionExactMs: (() -> Double)?,
     onSeek: (Long) -> Unit,
     onRequestArtwork: () -> Unit,
     modifier: Modifier = Modifier,
@@ -384,20 +388,68 @@ private fun LyricsFlow(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                 .drawWithCache {
                     val edge = 18.dp.toPx().coerceAtMost(size.height * .25f)
-                    val fraction = if (size.height > 0f) edge / size.height else 0f
-                    val mask = Brush.verticalGradient(
+                    val topRect = androidx.compose.ui.geometry.Rect(0f, 0f, size.width, edge)
+                    val bottomTop = (size.height - edge).coerceAtLeast(edge)
+                    val bottomRect = androidx.compose.ui.geometry.Rect(0f, bottomTop, size.width, size.height)
+                    val topMask = Brush.verticalGradient(
                         0f to Color.Transparent,
-                        fraction to Color.Black,
-                        1f - fraction to Color.Black,
+                        1f to Color.Black,
+                        startY = 0f,
+                        endY = edge,
+                    )
+                    val bottomMask = Brush.verticalGradient(
+                        0f to Color.Black,
                         1f to Color.Transparent,
+                        startY = bottomTop,
                         endY = size.height,
                     )
+                    val edgePaint = androidx.compose.ui.graphics.Paint()
                     onDrawWithContent {
-                        drawContent()
-                        if (fraction > 0f) drawRect(mask, blendMode = BlendMode.DstIn)
+                        if (edge <= 0.5f || bottomTop <= edge) {
+                            drawContent()
+                            return@onDrawWithContent
+                        }
+                        // Draw >92% central lyrics directly with zero full-viewport offscreen FBO.
+                        clipRect(
+                            left = 0f, top = edge, right = size.width, bottom = bottomTop,
+                        ) {
+                            this@onDrawWithContent.drawContent()
+                        }
+                        val canvas = drawContext.canvas
+                        canvas.saveLayer(topRect, edgePaint)
+                        try {
+                            clipRect(
+                                left = 0f, top = 0f, right = size.width, bottom = edge,
+                            ) {
+                                this@onDrawWithContent.drawContent()
+                                drawRect(
+                                    brush = topMask,
+                                    topLeft = androidx.compose.ui.geometry.Offset.Zero,
+                                    size = topRect.size,
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                        } finally {
+                            canvas.restore()
+                        }
+                        canvas.saveLayer(bottomRect, edgePaint)
+                        try {
+                            clipRect(
+                                left = 0f, top = bottomTop, right = size.width, bottom = size.height,
+                            ) {
+                                this@onDrawWithContent.drawContent()
+                                drawRect(
+                                    brush = bottomMask,
+                                    topLeft = bottomRect.topLeft,
+                                    size = bottomRect.size,
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                        } finally {
+                            canvas.restore()
+                        }
                     }
                 }
                 .nestedScroll(userScrollConnection),
@@ -463,6 +515,7 @@ private fun LyricsFlow(
                         line = line,
                         active = playingLine,
                         lyricPositionMs = lyricPositionMs,
+                        lyricPositionExactMs = lyricPositionExactMs,
                         style = lineStyle,
                         modifier = Modifier.fillMaxWidth().graphicsLayer {
                             scaleX = lyricScale.value.coerceAtMost(1f)

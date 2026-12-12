@@ -41,9 +41,11 @@ internal fun WordTimedLyricText(
     lyricPositionMs: () -> Long,
     style: TextStyle,
     modifier: Modifier = Modifier,
+    lyricPositionExactMs: (() -> Double)? = null,
 ) {
     var layout by remember(line.text) { mutableStateOf<TextLayoutResult?>(null) }
     val currentPosition by rememberUpdatedState(lyricPositionMs)
+    val currentExactPosition by rememberUpdatedState(lyricPositionExactMs)
     val words = remember(line) { drawableLyricWords(line) }
     val ink = songTextColor(Color.White)
     val animateHalo = LocalSongMotion.current.spatialMotionEnabled
@@ -78,7 +80,7 @@ internal fun WordTimedLyricText(
                 }
                 // The timeline is observed here. Neither the text nor the surrounding list
                 // recomposes as the visible word advances.
-                val positionMs = currentPosition()
+                val positionMs = currentExactPosition?.invoke() ?: currentPosition().toDouble()
                 var allCompleted = true
                 for (i in cues.indices) {
                     if (lyricWordProgress(cues[i].word, positionMs) != 1f) {
@@ -100,7 +102,7 @@ internal fun WordTimedLyricText(
                     }
                 }
                 // Dim and bright ink share the same text layout and glyph positions.
-                drawText(textLayout, color = dimInk)
+                if (dimInk.alpha > 0.005f) drawText(textLayout, color = dimInk)
                 completedInk.reset()
                 for (cue in cues) {
                     if (cue !== haloCue) {
@@ -131,7 +133,7 @@ internal fun WordTimedLyricText(
         style = style,
         color = ink,
         modifier = modifier.then(highlight),
-        onTextLayout = { if (active && words.isNotEmpty()) layout = it },
+        onTextLayout = { if (words.isNotEmpty()) layout = it },
     )
 }
 
@@ -152,10 +154,13 @@ internal fun drawableLyricWords(line: LyricLine): List<LyricWord> = line.words.m
 private fun String.splitsSurrogateAt(boundary: Int): Boolean =
     boundary in 1 until length && this[boundary - 1].isHighSurrogate() && this[boundary].isLowSurrogate()
 
-internal fun lyricWordProgress(word: LyricWord, positionMs: Long): Float = when {
+internal fun lyricWordProgress(word: LyricWord, positionMs: Long): Float =
+    lyricWordProgress(word, positionMs.toDouble())
+
+internal fun lyricWordProgress(word: LyricWord, positionMs: Double): Float = when {
     positionMs < word.timeMs -> 0f
     word.durationMs <= 0L -> 1f
-    else -> ((positionMs - word.timeMs).toDouble() / word.durationMs).coerceIn(0.0, 1.0).toFloat()
+    else -> ((positionMs - word.timeMs) / word.durationMs).coerceIn(0.0, 1.0).toFloat()
 }
 
 internal fun lyricWordSliceClip(bounds: Rect, remaining: Float, rtl: Boolean): Rect? {
@@ -172,7 +177,10 @@ internal fun lyricWordFeatherWidth(runWidth: Float, sungWidth: Float, maximum: F
 private const val LyricHaloResponseNorm = 1.284614873126397 // 1.0 + exp(-0.40 * PI)
 
 /** The glow fades before the timed cue ends. */
-internal fun lyricWordHaloStrength(word: LyricWord, positionMs: Long): Float {
+internal fun lyricWordHaloStrength(word: LyricWord, positionMs: Long): Float =
+    lyricWordHaloStrength(word, positionMs.toDouble())
+
+internal fun lyricWordHaloStrength(word: LyricWord, positionMs: Double): Float {
     if (word.durationMs <= 160L || positionMs <= word.timeMs) return 0f
     val elapsed = (positionMs - word.timeMs).toFloat()
     val duration = word.durationMs.toFloat()
@@ -206,7 +214,7 @@ private class LyricInkCue(val word: LyricWord, val slices: List<LyricInkSlice>) 
 private fun DrawScope.drawLyricCueFront(
     layout: TextLayoutResult,
     cue: LyricInkCue,
-    positionMs: Long,
+    positionMs: Double,
     solidColor: Color,
     gradient: android.graphics.LinearGradient,
     gradientMatrix: android.graphics.Matrix,

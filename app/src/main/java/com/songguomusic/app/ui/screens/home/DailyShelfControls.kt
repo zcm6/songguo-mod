@@ -140,7 +140,7 @@ internal fun DailyShelfMetadata(song: Song, modifier: Modifier = Modifier) {
 @Composable
 internal fun DailyShelfControls(
     song: Song,
-    isFavorite: Boolean,
+    isFavorite: Boolean?,
     busy: Boolean,
     playBusy: Boolean,
     favoriteBusy: Boolean,
@@ -154,17 +154,21 @@ internal fun DailyShelfControls(
     modifier: Modifier = Modifier,
 ) {
     LaunchedEffect(song.stableKey) { onMoreExpandedChange(false) }
-    val favoriteFeedback = rememberFavoriteCelebration(song.stableKey, isFavorite)
+    val favoriteFeedback = rememberFavoriteCelebration(song.stableKey.takeIf { isFavorite != null }, isFavorite)
     Row(modifier.fillMaxWidth().padding(horizontal = RecommendationHorizontalPadding, vertical = 8.dp).height(60.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
         DailyShelfGlassAction("daily_shelf_favorite", { favoriteFeedback.toggle(isFavorite, onToggleFavorite) },
             enabled = !busy && !favoriteBusy, pending = favoriteBusy, elasticTap = true,
             modifier = Modifier.semantics { if (favoriteBusy) stateDescription = "正在同步红心" }) {
             SoftLiquidIcon(
-                glyph = if (isFavorite) SoftLiquidGlyph.FAVORITE_FILLED else SoftLiquidGlyph.FAVORITE_OUTLINE,
-                contentDescription = if (isFavorite) "取消红心" else "添加红心",
+                glyph = if (isFavorite == true) SoftLiquidGlyph.FAVORITE_FILLED else SoftLiquidGlyph.FAVORITE_OUTLINE,
+                contentDescription = when (isFavorite) {
+                    true -> "取消红心"
+                    false -> "添加红心"
+                    null -> "读取红心状态并切换"
+                },
                 modifier = Modifier.size(PageHeaderMetrics.IconSize).favoriteCelebration(favoriteFeedback),
-                tint = if (isFavorite) SoftLiquidActiveTint else SoftLiquidPearlWhite,
+                tint = if (isFavorite == true) SoftLiquidActiveTint else SoftLiquidPearlWhite,
             )
         }
         DailyShelfPlayButton(

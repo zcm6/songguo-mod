@@ -32,6 +32,7 @@ private val selectableSearchSources = setOf(
     MusicSource.KUGOU,
     MusicSource.QQ,
     MusicSource.QISHUI,
+    MusicSource.BODIAN,
     MusicSource.LOCAL,
 )
 

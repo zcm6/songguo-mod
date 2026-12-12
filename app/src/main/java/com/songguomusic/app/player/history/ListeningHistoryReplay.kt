@@ -59,20 +59,26 @@ class ListeningHistoryReplay @Inject constructor(
                 if (!hasInternet()) return offline()
                 val resolved = try { withTimeoutOrNull(20_000) {
                     val currentSong = if (song.source == MusicSource.NETEASE) {
-                        val details = sourceApi.songDetails("[{\"id\":${song.id}}]", netease.cookieOrNull())
-                        val exact = details.originalSongFor(song.id)
-                            ?: return@withTimeoutOrNull RemoteMusicRepository.PlaybackResolution(null,
-                                "网易云音乐未返回这首歌的原始编号，资源可能已下架；未按歌名替换")
-                        song.copy(
-                            title = exact.name.ifBlank { song.title },
-                            artist = exact.ar.joinToString("/") { it.name }.ifBlank { song.artist },
-                            album = exact.al.name.ifBlank { song.album },
-                            albumId = exact.al.id,
-                            durationMs = exact.dt.takeIf { it > 0 } ?: song.durationMs,
-                            remoteArtworkUrl = exact.al.picUrl.takeIf { it.isNotBlank() }
-                                ?.replaceFirst("http://", "https://") ?: song.remoteArtworkUrl,
-                            platformData = mapOf("fee" to exact.fee.toString()),
-                        ).withNeteasePlaybackAvailability(exact, details.privileges.firstOrNull { it.id == song.id })
+                        val details = runCatching {
+                            sourceApi.songDetails("[{\"id\":${song.id}}]", netease.cookieOrNull())
+                        }.getOrNull()
+                        val exact = details?.originalSongFor(song.id)
+                        if (exact != null) {
+                            song.copy(
+                                title = exact.name.ifBlank { song.title },
+                                artist = exact.ar.joinToString("/") { it.name }.ifBlank { song.artist },
+                                album = exact.al.name.ifBlank { song.album },
+                                albumId = exact.al.id,
+                                durationMs = exact.dt.takeIf { it > 0 } ?: song.durationMs,
+                                remoteArtworkUrl = exact.al.picUrl.takeIf { it.isNotBlank() }
+                                    ?.replaceFirst("http://", "https://") ?: song.remoteArtworkUrl,
+                                platformData = mapOf("fee" to (details.privileges.firstOrNull { it.id == song.id }?.fee ?: exact.fee).toString()),
+                            ).withNeteasePlaybackAvailability(exact, details.privileges.firstOrNull { it.id == song.id })
+                        } else {
+                            // Private Netease Cloud Disk tracks or transient songDetails misses
+                            // can still resolve directly via playbackUrlV1 using the exact song ID.
+                            song
+                        }
                     } else song
                     remote.resolvePlayback(currentSong)
                 } }
@@ -149,7 +155,7 @@ class ListeningHistoryReplay @Inject constructor(
 
     private suspend fun accountSignature(): String {
         val keys = mutableListOf("NETEASE:${netease.session.first()?.profile?.userId ?: "GUEST"}")
-        listOf(MusicSource.QQ, MusicSource.KUGOU).forEach { source ->
+        listOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN).forEach { source ->
             val session = platforms.session(source).first()
             keys += "${source.name}:${session?.takeIf { it.loggedIn }?.userId ?: "GUEST"}"
         }

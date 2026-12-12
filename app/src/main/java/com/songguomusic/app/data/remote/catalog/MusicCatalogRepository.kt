@@ -24,8 +24,10 @@ class MusicCatalogRepository internal constructor(
         netease: NeteaseCatalogProvider,
         qq: QqCatalogProvider,
         kugou: KugouCatalogProvider,
+        qishui: QishuiCatalogProvider,
+        bodian: BodianCatalogProvider,
         diskCache: CatalogMetadataDiskCache,
-    ) : this(listOf(netease, qq, kugou), diskCache.cache)
+    ) : this(listOf(netease, qq, kugou, qishui, bodian), diskCache.cache)
 
     private val providers = providers.associateBy(CatalogProvider::source)
     private val searches = SuspendingLruCache<String, CatalogPage<CatalogArtist>>(24, 180_000)
@@ -39,40 +41,48 @@ class MusicCatalogRepository internal constructor(
         ?: throw CatalogLoadException("该音源暂不支持歌手和专辑页")
 
     suspend fun searchArtists(
-        source: MusicSource, query: String, offset: Int = 0, limit: Int = 30,
+        source: MusicSource, query: String, offset: Int = 0, limit: Int = 30, qishuiSearch: QishuiCatalogSearch? = null,
     ): CatalogPage<CatalogArtist> {
         val text = query.trim()
         if (text.isBlank()) return CatalogPage(emptyList())
+        if (!source.supportsArtistSearch) throw CatalogLoadException("该音源暂不支持歌手搜索")
         val size = limit.coerceIn(1, 50)
         val start = offset.coerceAtLeast(0)
-        return checkNotNull(searches.getOrLoad("${source.name}:$text:$start:$size") { catalogWork {
-            provider(source).searchArtists(text, start, size).let { page ->
-                page.copy(items = enrichArtistPortraits(page.items.filter { it.source == source && it.isValidCatalogReference() }
-                    .distinctBy(CatalogArtist::stableKey))).forwardOnly(start)
-            }
-        } })
+        suspend fun load() = catalogWork {
+            val page = if (source == MusicSource.QISHUI && qishuiSearch != null) qishuiSearch.searchArtists(text, start, size)
+                else provider(source).searchArtists(text, start, size)
+            val artists = page.items.filter { it.source == source && it.isValidCatalogReference() }.distinctBy(CatalogArtist::stableKey)
+            page.copy(items = if (source == MusicSource.QISHUI) artists else enrichArtistPortraits(artists)).forwardOnly(start)
+        }
+        // A cached offset alone cannot resume a Qishui search ID and its native cursor.
+        return if (source == MusicSource.QISHUI) load() else checkNotNull(
+            searches.getOrLoad("${source.name}:$text:$start:$size") { load() },
+        )
     }
 
     suspend fun searchAlbums(
-        source: MusicSource, query: String, offset: Int = 0, limit: Int = 30,
+        source: MusicSource, query: String, offset: Int = 0, limit: Int = 30, qishuiSearch: QishuiCatalogSearch? = null,
     ): CatalogPage<CatalogAlbum> {
-        if (!source.supportsAlbumCatalog) throw CatalogLoadException("该音源暂不支持专辑搜索")
+        if (!source.supportsAlbumSearch) throw CatalogLoadException("该音源暂不支持专辑搜索")
         val text = query.trim()
         if (text.isBlank()) return CatalogPage(emptyList(), total = 0)
         val start = offset.coerceAtLeast(0)
         val size = limit.coerceIn(1, 50)
         suspend fun load() = catalogWork {
-            provider(source).searchAlbums(text, start, size).let { page ->
-                page.copy(items = page.items.filter { it.source == source && it.isValidCatalogReference() }
-                    .distinctBy(CatalogAlbum::stableKey)).forwardOnly(start)
-            }
+            val page = if (source == MusicSource.QISHUI && qishuiSearch != null) qishuiSearch.searchAlbums(text, start, size)
+                else provider(source).searchAlbums(text, start, size)
+            page.copy(items = page.items.filter { it.source == source && it.isValidCatalogReference() }
+                .distinctBy(CatalogAlbum::stableKey)).forwardOnly(start)
         }
         // Kugou's verified album endpoint is authenticated. Do not place an
         // account-bound search response in the anonymous/shared catalog LRU.
-        return if (source == MusicSource.KUGOU) load() else checkNotNull(
+        return if (source == MusicSource.KUGOU || source == MusicSource.QISHUI) load() else checkNotNull(
             albumSearches.getOrLoad("${source.name}:$text:$start:$size") { load() },
         )
     }
+
+    internal fun matchingQishuiSongCredits(query: String): QishuiCreditMatches =
+        (providers[MusicSource.QISHUI] as? QishuiCatalogProvider)?.matchingSongCredits(query) ?: QishuiCreditMatches()
 
     suspend fun getArtist(artist: CatalogArtist, force: Boolean = false): CatalogArtistDetail {
         requireArtist(artist)
@@ -212,8 +222,9 @@ class MusicCatalogRepository internal constructor(
 }
 
 internal fun validCatalogId(source: MusicSource, id: String): Boolean = when (source) {
-    MusicSource.NETEASE, MusicSource.KUGOU -> id.isNotEmpty() && id.all(Char::isDigit) &&
+    MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.BODIAN -> id.isNotEmpty() && id.all(Char::isDigit) &&
         (id.toLongOrNull() ?: 0) > 0
+    MusicSource.QISHUI -> isQishuiCatalogId(id)
     MusicSource.QQ -> id.length in 1..64 && id.all { it.isLetterOrDigit() && it.code < 128 } &&
         (id.any(Char::isLetter) || (id.toLongOrNull() ?: 0) > 0)
     else -> false
@@ -242,7 +253,7 @@ internal fun Song.knownCatalogReferences(): SongCatalogReferences {
         MusicSource.NETEASE -> albumId.takeIf { it > 0 }?.toString()
         MusicSource.QQ -> platformData["album_mid"]?.takeIf { it.isNotBlank() }
             ?: platformData["album_id"]
-        MusicSource.KUGOU -> platformData["album_id"]
+        MusicSource.KUGOU, MusicSource.BODIAN -> platformData["album_id"]
         else -> null
     }?.takeIf { validCatalogId(source, it) }
     return embedded.copy(album = realId?.let {

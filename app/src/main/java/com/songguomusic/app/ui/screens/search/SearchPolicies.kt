@@ -5,8 +5,12 @@ import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.plugins.InstalledMusicPlugin
 import com.songguomusic.app.data.plugins.PluginAppSource
+import com.songguomusic.app.data.remote.PlatformPlaylist
+import com.songguomusic.app.data.remote.PlatformSession
+import com.songguomusic.app.data.remote.catalog.isPublicPlaylistResult
 import com.songguomusic.app.ui.motion.referenceCardSmoothPhase
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class SearchCardPalette(
@@ -29,7 +33,65 @@ internal data class CatalogSearchKey(
     val source: MusicSource,
     val kind: SearchResultKind,
     val pluginScope: String? = null,
+) {
+    fun acceptsPlaylist(row: PlatformPlaylist): Boolean = kind == SearchResultKind.PLAYLISTS && row.source == source && row.isPublicPlaylistResult()
+}
+
+/** Only the request that still owns the spinner may release it. */
+internal fun MutableStateFlow<Boolean>.finishSearchLoading(requestGeneration: Long, currentGeneration: Long) {
+    if (requestGeneration == currentGeneration) value = false
+}
+
+internal data class SearchListPosition(val index: Int = 0, val offset: Int = 0)
+
+internal data class SearchDetailReturn(
+    val owner: String,
+    val key: CatalogSearchKey,
+    val browsingSelection: String?,
+    val position: SearchListPosition,
+) {
+    fun matches(owner: String, key: CatalogSearchKey, browsingSelection: String?): Boolean =
+        this.owner == owner && this.key == key && this.browsingSelection == browsingSelection
+
+    /** Artist resolution and a multi-artist picker can outlive the result row that opened them. */
+    fun afterSongPageOpens(isCurrent: () -> Boolean, save: (SearchDetailReturn) -> Unit): (() -> Unit)? {
+        if (key.kind != SearchResultKind.SONGS || !isCurrent()) return null
+        return { if (isCurrent()) save(this) }
+    }
+}
+
+internal data class SearchFavoriteAccount(val source: MusicSource, val owner: String?, val generation: String?) {
+    fun stillMatches(current: SearchFavoriteAccount?): Boolean = current != null &&
+        source == current.source && generation == current.generation && (owner == null || owner == current.owner)
+}
+
+internal fun PlatformSession?.searchFavoriteAccount(): SearchFavoriteAccount? {
+    if (this == null || !loggedIn) return null
+    val owner = userId.takeIf(String::isNotBlank)
+    return when (source) {
+        MusicSource.QQ -> owner?.let { SearchFavoriteAccount(source, it, credentialGeneration.takeIf(String::isNotBlank)) }
+        MusicSource.QISHUI -> credentialGeneration.takeIf(String::isNotBlank)?.let { SearchFavoriteAccount(source, owner, it) }
+        MusicSource.BODIAN -> owner?.let { SearchFavoriteAccount(source, it, null) }
+        else -> null
+    }
+}
+
+internal data class SearchFavoriteRows(
+    val account: SearchFavoriteAccount? = null,
+    val known: Map<String, Boolean> = emptyMap(),
 )
+
+/** The repository serializes the flip. A read started on an old row must never authorize a new write. */
+internal suspend fun toggleConfirmedSearchFavorite(
+    cached: () -> Boolean?,
+    refresh: suspend () -> Boolean,
+    stillCurrent: () -> Boolean,
+    toggle: suspend () -> Boolean,
+): Boolean? {
+    if (!stillCurrent()) return null
+    if (cached() == null) refresh()
+    return if (stillCurrent()) toggle() else null
+}
 
 /** Reuse only this exact query/source/kind's real results, never another provider's content. */
 internal fun retainSearchContent(displayed: CatalogSearchKey?, requested: CatalogSearchKey,
@@ -91,6 +153,9 @@ internal data class SearchSourceScope(
 
     fun includes(song: Song): Boolean =
         song.source == source && (pluginId == null || song.pluginId == pluginId)
+
+    fun key(query: String, kind: SearchResultKind): CatalogSearchKey =
+        CatalogSearchKey(query.trim(), source, resolveSearchResultKind(source, kind), pluginScope)
 }
 
 internal fun resolveSearchSourceScope(

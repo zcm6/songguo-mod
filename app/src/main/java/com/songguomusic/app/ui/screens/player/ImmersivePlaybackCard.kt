@@ -29,6 +29,7 @@ import com.songguomusic.app.ui.motion.surfaceIdentity
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.LocalSurfaceSource
 import com.songguomusic.app.ui.motion.SurfaceAnchor
+import com.songguomusic.app.ui.motion.armSurfaceVisualOnTouch
 import com.songguomusic.app.ui.motion.rememberSurfaceVisual
 import com.songguomusic.app.ui.motion.visibleSurfaceAnchor
 import com.songguomusic.app.ui.components.chrome.ProvideSongChromePlaybackMaterial
@@ -98,9 +99,9 @@ internal fun ImmersivePlaybackCard(
     val queueMetadataMayAnimate by remember(queueTrack) {
         derivedStateOf { queueTrack?.sourceMetadataMayAnimate() != false }
     }
-    val queueBarVisual = rememberSurfaceVisual()
-    val queueBarForeground = rememberSurfaceVisual()
-    val queueTrackContent = rememberSurfaceVisual()
+    val queueBarVisual = rememberSurfaceVisual(recordOnDemand = true)
+    val queueBarForeground = rememberSurfaceVisual(recordOnDemand = true)
+    val queueTrackContent = rememberSurfaceVisual(recordOnDemand = true)
     val nativeQueueBar = rememberGraphicsLayer()
     val nativeQueueForeground = rememberGraphicsLayer()
     val surfaceSource = LocalSurfaceSource.current
@@ -109,7 +110,8 @@ internal fun ImmersivePlaybackCard(
     var queueTrackCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val song by viewModel.currentSong.collectAsStateWithLifecycle()
     val playbackControlShowsPause = viewModel.playbackControlShowsPause.collectAsStateWithLifecycle()
-    val isFavorite by viewModel.isFavorite.collectAsStateWithLifecycle()
+    val displayedSong = song
+    val favorite = rememberPlayerSongFavorite(displayedSong, viewModel)
     val playMode by viewModel.playMode.collectAsStateWithLifecycle()
     val sleepTimerState by viewModel.sleepTimerState.collectAsStateWithLifecycle()
     val qualitySwitching by viewModel.qualitySwitching.collectAsStateWithLifecycle()
@@ -117,15 +119,12 @@ internal fun ImmersivePlaybackCard(
     val commentsUiState by viewModel.commentsUiState.collectAsStateWithLifecycle()
     val neteaseLoggedIn by viewModel.neteaseLoggedIn.collectAsStateWithLifecycle()
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
-    val neteasePlaylists by viewModel.neteasePlaylists.collectAsStateWithLifecycle()
-    val platformPlaylists by viewModel.platformPlaylists.collectAsStateWithLifecycle()
-    val platformPlaylistsLoading by viewModel.platformPlaylistsLoading.collectAsStateWithLifecycle()
     var menuOpen by remember { mutableStateOf(false) }
     var qualityMenuOpen by remember { mutableStateOf(false) }
     var showTimerSheet by rememberSaveable { mutableStateOf(false) }
     var showEmilySettingsSheet by rememberSaveable { mutableStateOf(false) }
     var showCommentsSheet by rememberSaveable { mutableStateOf(false) }
-    var addTarget by remember { mutableStateOf<Song?>(null) }
+    var addTarget by remember(song?.platformRowKey(), active) { mutableStateOf<Song?>(null) }
     val currentArtworkGeometry by rememberUpdatedState(onArtworkGeometry)
     val currentExpandStart by rememberUpdatedState(onExpandDragStart)
     val currentExpandDrag by rememberUpdatedState(onExpandDrag)
@@ -186,7 +185,11 @@ internal fun ImmersivePlaybackCard(
         object : Shape {
             override fun createOutline(size: Size, layoutDirection: androidx.compose.ui.unit.LayoutDirection,
                 density: androidx.compose.ui.unit.Density): androidx.compose.ui.graphics.Outline {
-                val frame = cardScreenBounds?.let { playbackBarLink?.frame(it, with(density) { 20.dp.toPx() }) }
+                val link = playbackBarLink
+                if (link == null || link.progress() >= 0.999f) {
+                    return nativeShape.createOutline(size, layoutDirection, density)
+                }
+                val frame = cardScreenBounds?.let { link.frame(it, with(density) { 20.dp.toPx() }) }
                 return (frame?.let(::SurfaceFrameShape) ?: nativeShape).createOutline(size, layoutDirection, density)
             }
         }
@@ -210,6 +213,8 @@ internal fun ImmersivePlaybackCard(
     })
     SideEffect {
         queueBarVisual.foreground = queueBarForeground
+        queueBarForeground.recordingOwner = queueBarVisual
+        queueTrackContent.recordingOwner = queueBarVisual
         queueBarVisual.fixedGlassDark = materialDark
         queueTrackCoordinates?.takeIf { it.isAttached }?.let { coordinates ->
             queueTrack?.reportSource(song?.stableKey, coordinates, queueBarVisual, queueTrackContent)
@@ -234,6 +239,12 @@ internal fun ImmersivePlaybackCard(
             playbackBarLink?.bindDestination(bounds, rowHeightPx, density.density)
         }
         .then(if (playbackBarLink == null) Modifier else Modifier.graphicsLayer {
+            if (playbackBarLink.progress() >= 0.999f) {
+                scaleX = 1f; scaleY = 1f
+                translationX = 0f; translationY = 0f
+                clip = false
+                return@graphicsLayer
+            }
             val destination = cardScreenBounds ?: return@graphicsLayer
             val frame = playbackBarLink.frame(destination, 20.dp.toPx()) ?: return@graphicsLayer
             scaleX = frame.scale; scaleY = frame.scale
@@ -261,10 +272,17 @@ internal fun ImmersivePlaybackCard(
         ))
         // Record inside the Home-to-stage projection: a queue source is the
         // actual native immersive card, with its screen pose supplied above.
+        .armSurfaceVisualOnTouch(queueBarVisual)
         .onGloballyPositioned { queueBarCoordinates[0] = it }
         .drawWithContent {
+            val linkSettled = playbackBarLink == null || playbackBarLink.progress() >= 0.999f
+            if (linkSettled && !queueBarVisual.shouldRecordNow()) {
+                drawContent()
+                queueBarVisual.markVisibleDraw()
+                return@drawWithContent
+            }
             val nativeBounds = Rect(Offset.Zero, size)
-            val frame = cardScreenBounds?.let { playbackBarLink?.frame(it, with(density) { 20.dp.toPx() }) }
+            val frame = if (linkSettled) null else cardScreenBounds?.let { playbackBarLink?.frame(it, with(density) { 20.dp.toPx() }) }
             val nativeClip = frame?.localClip ?: nativeBounds
             val worldSize = readQueueAnchor()?.bounds?.size ?: size
             val pixels = IntSize(worldSize.width.roundToInt().coerceAtLeast(1),
@@ -375,6 +393,10 @@ internal fun ImmersivePlaybackCard(
         Box(Modifier.matchParentSize().immersiveGlassLight(LocalPlaybackLight.current, shape))
     }
     Column(Modifier.fillMaxWidth().drawWithContent {
+        if (!queueBarForeground.shouldRecordNow()) {
+            drawContent()
+            return@drawWithContent
+        }
         nativeQueueForeground.record { this@drawWithContent.drawContent() }
         drawLayer(nativeQueueForeground)
     }
@@ -441,13 +463,7 @@ internal fun ImmersivePlaybackCard(
                         PlayerMoreAction(
                             menuGlassColor = playerGlassColor, menuOpen = menuOpen, showLyrics = false, song = song,
                             onMenuChange = { if (it) qualityMenuOpen = false; menuOpen = it },
-                            onAddToPlaylist = {
-                                song?.let { current ->
-                                    addTarget = current
-                                    if (current.source !in setOf(MusicSource.LOCAL, MusicSource.NETEASE))
-                                        viewModel.loadPlatformPlaylists(current)
-                                }
-                            },
+                            onAddToPlaylist = { addTarget = displayedSong },
                             onToggleLyrics = onOpenPlayer,
                             onRemoveCurrent = viewModel::removeCurrentSong,
                             openPlayerAction = true, compact = true,
@@ -478,11 +494,11 @@ internal fun ImmersivePlaybackCard(
             )
         }
         ImmersivePlaybackSeekSection(viewModel)
-        CorePlaybackControls(song != null, playbackControlShowsPause.value, isFavorite, playMode,
+        CorePlaybackControls(song != null, playbackControlShowsPause.value, favorite, playMode,
             viewModel::cyclePlayMode, viewModel::previous, viewModel::togglePlay,
-            viewModel::next, viewModel::toggleFavorite,
+            viewModel::next, { displayedSong?.let { viewModel.togglePlayerFavorite(it, favorite) } },
             modifier = Modifier.testTag("immersive_player_transport"), compact = true,
-            favoriteSongKey = song?.stableKey)
+            favoriteSongKey = song?.platformRowKey())
     }
 
     }
@@ -518,14 +534,41 @@ internal fun ImmersivePlaybackCard(
     }
 
     val commentsSong = song
-    if (showCommentsSheet && commentsSong?.source == MusicSource.KUGOU) {
+    if (showCommentsSheet && commentsSong?.source == MusicSource.QQ) {
+        QqSongCommentsSheet(
+            song = commentsSong,
+            glassColor = playerGlassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = { showCommentsSheet = false },
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
+            viewModel = hiltViewModel(key = "immersive-qq-comments"),
+        )
+    } else if (showCommentsSheet && commentsSong?.source == MusicSource.KUGOU) {
         KugouSongCommentsSheet(
             song = commentsSong,
             glassColor = playerGlassColor,
-            isFavorite = isFavorite,
+            isFavorite = favorite?.liked,
             onDismiss = { showCommentsSheet = false },
-            onToggleFavorite = viewModel::toggleFavorite,
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
             viewModel = hiltViewModel(key = "immersive-kugou-comments"),
+        )
+    } else if (showCommentsSheet && commentsSong?.source == MusicSource.QISHUI) {
+        QishuiSongCommentsSheet(
+            song = commentsSong,
+            glassColor = playerGlassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = { showCommentsSheet = false },
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
+            viewModel = hiltViewModel(key = "immersive-qishui-comments"),
+        )
+    } else if (showCommentsSheet && commentsSong?.source == MusicSource.BODIAN) {
+        BodianSongCommentsSheet(
+            song = commentsSong,
+            glassColor = playerGlassColor,
+            isFavorite = favorite?.liked,
+            onDismiss = { showCommentsSheet = false },
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
+            viewModel = hiltViewModel(key = "immersive-bodian-comments"),
         )
     } else if (showCommentsSheet && commentsSong?.source == MusicSource.NETEASE) {
         val stateMatchesSong = commentsUiState.songKey == commentsSong.stableKey
@@ -543,7 +586,7 @@ internal fun ImmersivePlaybackCard(
             paginationErrorMessage = commentsUiState.paginationErrorMessage.takeIf { stateMatchesSong },
             replyThreads = if (stateMatchesSong) commentsUiState.replyThreads else emptyMap(),
             isLoggedIn = neteaseLoggedIn,
-            isFavorite = isFavorite,
+            isFavorite = favorite?.liked,
             glassColor = playerGlassColor,
             onDismiss = { showCommentsSheet = false },
             onSortSelected = { viewModel.selectCommentSort(commentsSong, it) },
@@ -565,7 +608,7 @@ internal fun ImmersivePlaybackCard(
             onLoadMoreReplies = { commentId ->
                 viewModel.loadMoreCommentReplies(commentsSong, commentId)
             },
-            onToggleFavorite = viewModel::toggleFavorite,
+            onToggleFavorite = { viewModel.togglePlayerFavorite(commentsSong, favorite) },
         )
     }
 
@@ -579,25 +622,12 @@ internal fun ImmersivePlaybackCard(
                 song = target,
                 glassColor = playerGlassColor,
             )
-        } else if (target.source == MusicSource.NETEASE) {
-            NeteaseAddToPlaylistDialog(
-                playlists = neteasePlaylists,
-                onAddTo = { id -> viewModel.addNeteaseToPlaylist(id, target.id); addTarget = null },
-                onDismiss = { addTarget = null },
-                song = target,
-                glassColor = playerGlassColor,
-            )
         } else {
-            PlatformAddToPlaylistDialog(
-                source = target.source,
-                playlists = platformPlaylists.filter { it.source == target.source &&
-                    (target.source != MusicSource.PLUGIN || it.platformData["pluginId"] == target.pluginId) },
-                loading = platformPlaylistsLoading,
-                onAddTo = { playlist -> viewModel.addPlatformToPlaylist(playlist, target); addTarget = null },
-                onRefresh = { viewModel.loadPlatformPlaylists(target) },
-                onDismiss = { addTarget = null },
+            PlayerCloudPlaylistDialog(
                 song = target,
                 glassColor = playerGlassColor,
+                viewModel = viewModel,
+                onDismiss = { addTarget = null },
             )
         }
     }

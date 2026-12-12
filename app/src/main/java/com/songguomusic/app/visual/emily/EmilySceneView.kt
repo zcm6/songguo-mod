@@ -32,7 +32,9 @@ import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.songguomusic.app.BuildConfig
+import com.songguomusic.app.DisplayRefreshRateRuntime
 import com.songguomusic.app.createRendererWebView
+import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
 import com.songguomusic.app.diagnostics.RenderPipelineDiagnostics
 import com.songguomusic.app.visual.immersive.StagePipelineDiagnostics
 import com.songguomusic.app.data.model.Song
@@ -431,6 +433,17 @@ class EmilySceneView(
             false // The original JS pointer/drag/inertia implementation receives every event.
         }
     }
+
+    private val refreshRateListener: (DisplayRefreshRatePreference) -> Unit = { mode ->
+        main.post {
+            if (!disposed && ready) {
+                dispatch("setTargetFps", emilyTargetFpsFor(mode).toString())
+            }
+        }
+    }
+
+    private fun emilyTargetFpsFor(mode: DisplayRefreshRatePreference): Int =
+        if (mode == DisplayRefreshRatePreference.POWER_SAVING_60) 60 else 0
 
     // N200: process-local benchmark controls; release cannot enable observation or
     // change layer policy through this bridge. All View reads/writes stay on main.
@@ -898,6 +911,7 @@ class EmilySceneView(
 
     fun dispose() {
         if (disposed) return
+        DisplayRefreshRateRuntime.removeListener(refreshRateListener)
         parkedDrawingBufferTicket.set(null)
         requestedActive = false
         stopPresentationPreparation()
@@ -1131,10 +1145,19 @@ class EmilySceneView(
         // cue. Publish this exact clock's row geometry before JS preview/transport.
         if (!preparation) applyPositionSettings(positionMs, key)
         selectCoverMedia(key)
-        val uri = item?.localConfiguration?.uri
+        val configuration = item?.localConfiguration
+        val uri = configuration?.uri
         val identity = "$key\n${uri.orEmptyString()}"
         val represented = analysisSongSnapshot?.takeIf { it.song === song && it.song.stableKey == key }?.representation.orEmpty()
-        if (!preparation && (identity != mediaIdentity || represented != analysisRepresentation)) {
+        // A new grant can change eligibility even if the track key and URI stay identical.
+        val canAnalyze = uri != null && emilyAllowsFileAnalysis(
+            key, configuration.drmConfiguration != null, configuration.tag, song,
+        ) && when (uri.scheme) {
+            "content", "file", "http", "https" -> true
+            else -> false
+        }
+        if (!preparation && (identity != mediaIdentity || represented != analysisRepresentation ||
+                canAnalyze != (mediaSource != null))) {
             val sourceChanged = identity != mediaIdentity
             mediaIdentity = identity
             analysisRepresentation = represented
@@ -1143,10 +1166,7 @@ class EmilySceneView(
             cancelMediaReads()
             // Only the currently loaded native media item can become a read-only source.
             // DRM and external-player sources continue to use genuine live PCM only.
-            mediaSource = uri?.takeIf {
-                key.isNotBlank() && item?.localConfiguration?.drmConfiguration == null &&
-                    it.scheme in setOf("content", "file", "http", "https")
-            }?.let { MediaResource(generation, key, it, analysis) }
+            mediaSource = if (canAnalyze) MediaResource(generation, key, uri, analysis) else null
             mediaReadSnapshot = MediaReadSnapshot(generation, if (mediaSource == null) "unavailable" else "idle")
         }
         val currentSong = song?.takeIf { it.stableKey == key }
@@ -1313,6 +1333,8 @@ class EmilySceneView(
                 if (disposed || ready) return@post
                 ready = true
                 seedPending = true
+                DisplayRefreshRateRuntime.addListener(refreshRateListener)
+                dispatch("setTargetFps", emilyTargetFpsFor(DisplayRefreshRateRuntime.mode).toString())
                 dispatch("subscribeState", (this@EmilySceneView.onState != null).toString())
                 dispatch("settings", settingsJson)
                 dispatch("lyrics", lyricsJson ?: "null")

@@ -47,6 +47,7 @@ internal fun transparentMusicSourceResource(selection: String?): Int? =
         MusicSource.KUGOU -> R.drawable.kugou_music_mark
         MusicSource.QQ -> R.drawable.qq_music_mark
         MusicSource.QISHUI -> R.drawable.qishui_music_mark
+        MusicSource.BODIAN -> R.drawable.bodian_music_mark
         MusicSource.SPOTIFY -> R.drawable.spotify_music_logo
         MusicSource.LOCAL -> R.drawable.local_music_source_mark
         MusicSource.PLUGIN, null -> null

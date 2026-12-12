@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -25,13 +26,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.pulltorefresh.pullToRefresh
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -52,11 +53,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.db.PlaylistEntity
-import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.model.CatalogAlbum
+import com.songguomusic.app.data.model.CatalogArtist
 import com.songguomusic.app.data.model.LibraryCategory
+import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.prefs.browsingBuiltinSource
 import com.songguomusic.app.data.prefs.browsingPluginId
 import com.songguomusic.app.data.remote.PlatformPlaylist
+import com.songguomusic.app.data.remote.QishuiLibraryKind
 import com.songguomusic.app.ui.components.PageCardMetrics
 import com.songguomusic.app.ui.components.TintedGlassContent
 import com.songguomusic.app.ui.components.CaptureCoverBackdrop
@@ -66,23 +70,26 @@ import com.songguomusic.app.ui.components.SoftLiquidGlyph
 import com.songguomusic.app.ui.components.TopLevelSearchChrome
 import com.songguomusic.app.ui.components.playbackPageBackground
 import com.songguomusic.app.ui.motion.LocalSongMotion
+import com.songguomusic.app.ui.screens.library.rememberLocalAudioPermissionRequest
 import com.songguomusic.app.ui.screens.search.SearchViewModel
 import com.songguomusic.app.ui.screens.home.animateListeningCardPalette
 import com.songguomusic.app.ui.screens.home.deriveAmbientCollectionPalette
 import com.songguomusic.app.ui.theme.SongText as Text
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MineScreen(
     onOpenLibrary: () -> Unit,
+    onOpenLocalAlbum: (CatalogAlbum) -> Unit,
+    onOpenLocalArtist: (CatalogArtist) -> Unit,
     onOpenPlaylist: (Long) -> Unit,
     onOpenNeteasePlaylist: (Long) -> Unit,
     onOpenPlatformPlaylist: (PlatformPlaylist) -> Unit,
     onOpenSettings: () -> Unit,
     playbackGlassColor: Color = Color(0xFF33573E),
     contentBottomPadding: Dp = 176.dp,
+    browseBottomPadding: (() -> Dp)? = null,
     isPageActive: Boolean = true,
     viewModel: MineViewModel = hiltViewModel(),
     collections: LibraryCollectionsViewModel = hiltViewModel(),
@@ -112,9 +119,17 @@ fun MineScreen(
     val collectionRevision by collections.collectionRevision.collectAsStateWithLifecycle()
     val catalogNavigation = com.songguomusic.app.ui.screens.catalog.rememberSourceCatalogNavigation()
     val localPlaylists by viewModel.playlists.collectAsStateWithLifecycle()
-    val localPlaylistSongCounts by viewModel.localPlaylistSongCounts.collectAsStateWithLifecycle()
-    val localSongCount by viewModel.localSongCount.collectAsStateWithLifecycle()
-    val favoriteCount by viewModel.favoriteCount.collectAsStateWithLifecycle()
+    val includesLocal = selectedBuiltin == MusicSource.LOCAL || browsingSelection == null
+    val localMusic by viewModel.localMusic.collectAsStateWithLifecycle()
+    val localDirectory = localMusic.directory.takeIf { includesLocal }
+    val localPlaylistSongCounts = if (localDirectory != null) {
+        val counts by viewModel.localPlaylistSongCounts.collectAsStateWithLifecycle()
+        counts?.takeIf { it.directory === localDirectory }?.counts
+    } else null
+    val localSongCount = localDirectory?.songIds?.size
+    val requestAudioPermission = rememberLocalAudioPermissionRequest { granted ->
+        viewModel.refreshLocalLibrary(force = granted)
+    }
     val neteaseSession by viewModel.neteaseSession.collectAsStateWithLifecycle()
     val neteasePlaylists by viewModel.neteasePlaylists.collectAsStateWithLifecycle()
     val cloudLoading by viewModel.cloudLoading.collectAsStateWithLifecycle()
@@ -125,6 +140,9 @@ fun MineScreen(
     val qqSession by viewModel.qqSession.collectAsStateWithLifecycle()
     val kugouSession by viewModel.kugouSession.collectAsStateWithLifecycle()
     val qishuiSession by viewModel.qishuiSession.collectAsStateWithLifecycle()
+    val bodianSession by viewModel.bodianSession.collectAsStateWithLifecycle()
+    val qishuiCollectionState by viewModel.qishuiLibraryCollection.collectAsStateWithLifecycle()
+    val qishuiCollection = qishuiCollectionState?.forSession(qishuiSession)
     var activeGlassColor by remember { mutableStateOf(playbackGlassColor) }
     var animatePaletteChanges by remember { mutableStateOf(false) }
     LaunchedEffect(isPageActive, playbackGlassColor) {
@@ -162,7 +180,6 @@ fun MineScreen(
             listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0
         }
     }
-    val coroutineScope = rememberCoroutineScope()
     LaunchedEffect(isPageActive) {
         if (!isPageActive) {
             // These windows previously disappeared with the covered destination. Retaining
@@ -174,36 +191,41 @@ fun MineScreen(
         releaseCoveredRootScroll(listState, isPageActive)
     }
 
-    val platformSessions = remember(qqSession, kugouSession, qishuiSession) {
+    val platformSessions = remember(qqSession, kugouSession, qishuiSession, bodianSession) {
         mapOf(
             MusicSource.QQ to qqSession,
             MusicSource.KUGOU to kugouSession,
             MusicSource.QISHUI to qishuiSession,
+            MusicSource.BODIAN to bodianSession,
         )
     }
-    val accountLoadingSources = remember(cloudLoading, platformPlaylistLoading, catalogRefreshStates) {
-        platformPlaylistLoading + catalogRefreshStates.filterValues { it.isRefreshing }.keys +
-            if (cloudLoading) setOf(MusicSource.NETEASE) else emptySet()
+    val accountLoadingSources = remember(cloudLoading, platformPlaylistLoading, catalogRefreshStates, qishuiCollection?.refresh) {
+        buildSet {
+            addAll(platformPlaylistLoading)
+            addAll(catalogRefreshStates.filterValues { it.isRefreshing }.keys)
+            if (cloudLoading) add(MusicSource.NETEASE)
+            if (qishuiCollection?.refresh?.isRefreshing == true) add(MusicSource.QISHUI)
+        }
     }
     val baselinePlaylists = remember(
         localSongCount,
         localPlaylists,
         localPlaylistSongCounts,
-        favoriteCount,
         neteaseSession,
         neteasePlaylists,
         platformSessions,
         platformPlaylists,
+        qishuiCollection?.rows,
     ) {
         buildUnifiedPlaylistModels(
             localSongCount = localSongCount,
             localPlaylists = localPlaylists,
             localPlaylistSongCounts = localPlaylistSongCounts,
-            favoriteCount = favoriteCount,
             neteaseSession = neteaseSession,
             neteasePlaylists = neteasePlaylists,
             platformSessions = platformSessions,
             platformPlaylists = platformPlaylists,
+            qishuiCollection = qishuiCollection,
         )
     }
     val pluginStateCurrent = activePlugin?.let { source ->
@@ -219,13 +241,14 @@ fun MineScreen(
     val unifiedPlaylists = remember(baselinePlaylists, pluginPlaylists, selectedPluginId, playlistOrder) {
         applyPlaylistOrder(if (selectedPluginId != null) pluginPlaylists else baselinePlaylists, playlistOrder)
     }
-    val availableSources = remember(neteaseSession, qqSession, kugouSession, qishuiSession) {
+    val availableSources = remember(neteaseSession, qqSession, kugouSession, qishuiSession, bodianSession) {
         availablePlaylistSources(
             neteaseLoggedIn = neteaseSession != null,
             loggedPlatformSources = buildSet {
                 if (kugouSession?.loggedIn == true) add(MusicSource.KUGOU)
                 if (qqSession?.loggedIn == true) add(MusicSource.QQ)
                 if (qishuiSession?.loggedIn == true) add(MusicSource.QISHUI)
+                if (bodianSession?.loggedIn == true) add(MusicSource.BODIAN)
             },
         )
     }
@@ -236,34 +259,39 @@ fun MineScreen(
             put(MusicSource.LOCAL, "local")
             neteaseSession?.let { put(MusicSource.NETEASE, it.profile.userId.toString()) }
             platformSessions.forEach { (source, session) ->
-                if (session?.loggedIn == true) put(source, session.userId)
+                if (session?.loggedIn == true && session.userId.isNotBlank() &&
+                    (source != MusicSource.QISHUI || session.hasQishuiLibraryIdentity())) put(source, session.userId)
             }
         }
     }
-    val selectedAccounts = remember(accountIds, effectivePlaylistSource) {
-        accountIds.filterKeys { effectivePlaylistSource == null || it == effectivePlaylistSource }
+    val onlineAccounts = remember(accountIds, effectivePlaylistSource) {
+        onlineCollectionAccounts(accountIds, effectivePlaylistSource)
     }
-    val collectionKey = libraryCollectionKey(category, selectedAccounts)
+    val collectionKey = libraryCollectionKey(category, onlineAccounts)
     val visiblePlaylists = remember(browsingSourceReady, selectedPluginId, unifiedPlaylists, category, effectivePlaylistSource,
-        visits, accountIds, collectionState) {
+        visits, accountIds, collectionState, localDirectory) {
         if (!browsingSourceReady) {
             emptyList()
         } else if (selectedPluginId != null) {
             unifiedPlaylists
         } else {
             val entries = when (category) {
-                LibraryCategory.RECENT -> recentLibraryItems(visits, unifiedPlaylists, accountIds)
-                LibraryCategory.CREATED -> unifiedPlaylists.filter { it.owned }
-                LibraryCategory.COLLECTED -> unifiedPlaylists.filter { !it.owned && it.countsAsPlaylist }
-                LibraryCategory.ALBUMS, LibraryCategory.ARTISTS ->
-                    collectionState.entries.takeIf { collectionState.requestKey == collectionKey }.orEmpty()
+                LibraryCategory.RECENT -> recentLibraryItems(visits, unifiedPlaylists, accountIds, localDirectory)
+                LibraryCategory.CREATED -> unifiedPlaylists.filter { it.isMineEntry() }
+                LibraryCategory.COLLECTED -> unifiedPlaylists.filter { it.isCollectedPlaylist() }
+                LibraryCategory.ALBUMS, LibraryCategory.ARTISTS -> {
+                    val online = collectionState.entries.takeIf { collectionState.requestKey == collectionKey }.orEmpty()
+                    val local = if (category == LibraryCategory.ALBUMS) localDirectory?.albums else localDirectory?.artists
+                    online + local.orEmpty()
+                }
             }
             entries.filter { effectivePlaylistSource == null || it.source == effectivePlaylistSource }
         }
     }
+    val activeLibraryRows by rememberUpdatedState(if (isPageActive) visiblePlaylists else emptyList())
     val visiblePlaylistKeys = remember(visiblePlaylists) { visiblePlaylists.map(UnifiedPlaylistUiModel::stableKey) }
-    LaunchedEffect(browsingSourceReady, selectedPluginId, category, selectedAccounts, isPageActive, collectionRevision) {
-        if (isPageActive && browsingSourceReady && selectedPluginId == null) collections.load(category, selectedAccounts)
+    LaunchedEffect(browsingSourceReady, selectedPluginId, category, onlineAccounts, isPageActive, collectionRevision) {
+        if (isPageActive && browsingSourceReady && selectedPluginId == null) collections.load(category, onlineAccounts)
     }
     val playlistRefreshTargets = remember(effectivePlaylistSource, availableSources) {
         accountPlaylistRefreshTargets(effectivePlaylistSource, availableSources)
@@ -273,14 +301,13 @@ fun MineScreen(
     }
     val requestedCollectionLoading = selectedPluginId == null && collectionState.requestKey == collectionKey &&
         collectionState.loading
-    val libraryContentLoading = !browsingSourceReady || playlistCatalogRefreshing || requestedCollectionLoading ||
+    val localLoading = includesLocal && localMusic.status == LocalMusicReadStatus.LOADING
+    val libraryContentLoading = !browsingSourceReady || localLoading || playlistCatalogRefreshing || requestedCollectionLoading ||
         (activePlugin != null && (!pluginStateCurrent || pluginLibraryState.loading))
     val scopedSourceName = selectedBuiltin?.displayName ?: activePlugin?.name
         ?: "插件音源".takeIf { selectedPluginId != null }
     val pluginLoginRequired = activePlugin != null && activePlugin.accountId == null && "signIn" in activePlugin.capabilities
-    val refreshesLocal = selectedBuiltin == MusicSource.LOCAL || browsingSelection == null
-    var localRefreshing by remember(browsingSelection) { mutableStateOf(false) }
-    val refreshWorkRunning by rememberUpdatedState(localRefreshing || if (activePlugin != null) pluginStateCurrent && pluginLibraryState.loading
+    val refreshWorkRunning by rememberUpdatedState(localLoading || if (activePlugin != null) pluginStateCurrent && pluginLibraryState.loading
         else playlistCatalogRefreshing || requestedCollectionLoading)
     var refreshing by remember(browsingSelection, category, isPageActive) { mutableStateOf(false) }
     LaunchedEffect(refreshing, browsingSelection, category, isPageActive) {
@@ -293,7 +320,7 @@ fun MineScreen(
         }
     }
     val refreshEnabled = isPageActive && browsingSourceReady && !builtinLoginRequired && !pluginLoginRequired &&
-        (activePlugin != null || refreshesLocal || playlistRefreshTargets.isNotEmpty())
+        (activePlugin != null || includesLocal || playlistRefreshTargets.isNotEmpty())
     val pullRefreshState = rememberLibraryPullRefreshState()
     val spatialMotion = LocalSongMotion.current.spatialMotionEnabled
     fun refreshLibrary() {
@@ -303,17 +330,8 @@ fun MineScreen(
             viewModel.loadPluginLibrary(force = true)
             return
         }
-        if (refreshesLocal) {
-            localRefreshing = true
-            coroutineScope.launch {
-                try {
-                    viewModel.refreshLocalSongCount().join()
-                } finally {
-                    localRefreshing = false
-                }
-            }
-        }
-        collections.load(category, selectedAccounts, force = true)
+        if (includesLocal) viewModel.refreshLocalLibrary(force = true)
+        collections.load(category, onlineAccounts, force = true)
         playlistRefreshTargets.forEach { source ->
             if (source == MusicSource.NETEASE) viewModel.forceRefreshCloudPlaylists()
             else viewModel.forceRefreshPlatformPlaylists(source)
@@ -323,24 +341,63 @@ fun MineScreen(
     val pluginCreationSupported = activePlugin?.let { source ->
         "createPlaylist" in source.capabilities && ("account" !in source.capabilities || source.accountId != null)
     } == true
+    val includesQishui = selectedBuiltin == MusicSource.QISHUI || browsingSelection == null && qishuiSession?.loggedIn == true
+    val qishuiAccountId = accountIds[MusicSource.QISHUI]
+    val hasQishuiVisits = remember(visits, qishuiAccountId) {
+        qishuiAccountId != null && visits.any {
+            it.source == MusicSource.QISHUI && it.accountId == qishuiAccountId
+        }
+    }
+    val qishuiFeedback = if (browsingSourceReady && includesQishui &&
+        category !in listOf(LibraryCategory.ALBUMS, LibraryCategory.ARTISTS)
+    ) qishuiLibraryFeedback(
+        category, qishuiSession, catalogRefreshStates[MusicSource.QISHUI], qishuiCollection?.refreshFor(category), hasQishuiVisits,
+    ) else null
+    val retryQishui = { viewModel.forceRefreshPlatformPlaylists(MusicSource.QISHUI) }
+    val qishuiRetryEnabled = isPageActive && MusicSource.QISHUI !in accountLoadingSources
     val libraryMessages = if (selectedPluginId != null) {
         listOfNotNull(pluginLibraryState.error.takeIf { pluginStateCurrent && visiblePlaylists.isNotEmpty() })
+    } else if (category == LibraryCategory.CREATED || category == LibraryCategory.COLLECTED) {
+        listOfNotNull(catalogRefreshStates[MusicSource.QQ]?.errorMessage?.takeIf {
+            browsingSourceReady && qqSession?.loggedIn == true && (selectedBuiltin == MusicSource.QQ || browsingSelection == null)
+        })
     } else {
         collectionState.messages.takeIf {
             collectionState.requestKey == collectionKey && category in listOf(LibraryCategory.ALBUMS, LibraryCategory.ARTISTS)
         }.orEmpty()
     }
-    val hasLibraryMessages = libraryMessages.isNotEmpty()
+    val emptyCombinedCatalog = browsingSourceReady && browsingSelection == null && visiblePlaylists.isEmpty() &&
+        !requestedCollectionLoading && category in listOf(LibraryCategory.ALBUMS, LibraryCategory.ARTISTS)
+    val localReadMessage = if (selectedBuiltin == MusicSource.LOCAL || emptyCombinedCatalog) when (localMusic.status) {
+        LocalMusicReadStatus.PERMISSION_REQUIRED -> "允许读取设备音乐后，即可查看本地歌曲、专辑和歌手"
+        LocalMusicReadStatus.UNAVAILABLE -> "暂时无法读取设备音乐"
+        else -> null
+    } else null
+    val needsLocalPermission = localMusic.status == LocalMusicReadStatus.PERMISSION_REQUIRED
+    val localActionLabel = if (needsLocalPermission) "授权读取音乐" else "重新读取"
+    val localAction: () -> Unit = if (needsLocalPermission) requestAudioPermission else {
+        { viewModel.refreshLocalLibrary(force = true) }
+    }
+    val localNoticeAboveRows = localReadMessage != null && visiblePlaylists.isNotEmpty()
+    val qishuiIssueAboveRows = qishuiFeedback?.issue?.takeIf { visiblePlaylists.isNotEmpty() || localReadMessage != null }
+    val qishuiEmpty = qishuiFeedback?.takeIf { selectedBuiltin == MusicSource.QISHUI || it.issue != null && localReadMessage == null }
+    val retryEmptyQishui = localReadMessage == null && qishuiEmpty?.issue != null
+    val hasLibraryMessages = libraryMessages.isNotEmpty() || localNoticeAboveRows || qishuiIssueAboveRows != null
 
     LifecycleResumeEffect(isPageActive) {
         viewModel.setPageActive(isPageActive)
         onPauseOrDispose { viewModel.setPageActive(false) }
     }
-    if (isPageActive && browsingSourceReady && refreshesLocal) {
+    if (isPageActive && browsingSourceReady && includesLocal) {
         LifecycleResumeEffect(viewModel) {
-            viewModel.refreshLocalSongCount()
+            viewModel.refreshLocalLibrary()
             onPauseOrDispose { }
         }
+    }
+    val rootBodyActivity = com.songguomusic.app.ui.components.LocalRootBodyActivityTracker.current
+    DisposableEffect(rootBodyActivity, listState) {
+        val unregister = rootBodyActivity?.registerBusySource { listState.isScrollInProgress }
+        onDispose { unregister?.invoke() }
     }
     val searchLayer = rememberGraphicsLayer()
     val searchBackdrop = remember(searchLayer) { CoverBackdrop(searchLayer) }
@@ -370,6 +427,21 @@ fun MineScreen(
         }) {
         UnifiedPlaylistGlassGroup(state = listState, playlistKeys = visiblePlaylistKeys,
             palette = listeningPalette)
+        val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+        val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        val listContentPadding = remember(statusBarTop, navBarBottom, contentBottomPadding, browseBottomPadding) {
+            val base = PaddingValues(
+                start = PageCardMetrics.HorizontalPadding,
+                top = statusBarTop + 68.dp,
+                end = PageCardMetrics.HorizontalPadding,
+                bottom = contentBottomPadding,
+            )
+            browseBottomPadding?.let { bottom ->
+                object : PaddingValues by base {
+                    override fun calculateBottomPadding(): Dp = navBarBottom + bottom()
+                }
+            } ?: base
+        }
         ReorderableLazyColumn(
             items = visiblePlaylists,
             keys = visiblePlaylistKeys,
@@ -394,12 +466,7 @@ fun MineScreen(
             modifier = Modifier.fillMaxSize().testTag("library_scroll"),
             state = listState,
             // Share page-card gutters with Home, Settings and collection detail screens.
-            contentPadding = PaddingValues(
-                start = PageCardMetrics.HorizontalPadding,
-                top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 68.dp,
-                end = PageCardMetrics.HorizontalPadding,
-                bottom = contentBottomPadding,
-            ),
+            contentPadding = listContentPadding,
             header = {
                 item(key = "playlist-header") {
                     Box(Modifier.progressivePageItem().testTag(
@@ -418,12 +485,8 @@ fun MineScreen(
                             pluginCreationSupported = pluginCreationSupported,
                             creationAvailable = browsingSourceReady && !builtinLoginRequired,
                             onCreatePlaylist = { source ->
-                                if (source == MusicSource.QISHUI) {
-                                    viewModel.reportPlaylistCreationUnavailable(source)
-                                } else {
-                                    createPanel?.takeIf { it.closing && it.canReopen }?.reopen()
-                                    createTargetSource = source
-                                }
+                                createPanel?.takeIf { it.closing && it.canReopen }?.reopen()
+                                createTargetSource = source
                             },
                         )
                     }
@@ -432,6 +495,16 @@ fun MineScreen(
                 if (hasLibraryMessages) {
                     item(key = PlaylistGroupHeaderKey) {
                         Column(Modifier.progressivePageItem(sharedAnchor = .78f).fillMaxWidth().padding(vertical = 8.dp)) {
+                            if (localNoticeAboveRows) {
+                                UnifiedPlaylistEmptyState(palette = listeningPalette, groupedSurface = true,
+                                    message = localReadMessage.orEmpty(), onAction = localAction, actionLabel = localActionLabel,
+                                    actionTag = "library_local_read_action", actionEnabled = isPageActive)
+                            }
+                            if (qishuiIssueAboveRows != null) {
+                                UnifiedPlaylistEmptyState(palette = listeningPalette, groupedSurface = true,
+                                    message = qishuiIssueAboveRows, onAction = retryQishui, actionLabel = "重试汽水同步",
+                                    actionTag = "library_qishui_retry", actionEnabled = qishuiRetryEnabled)
+                            }
                             libraryMessages.forEach { message ->
                                 Text(message, style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -447,16 +520,36 @@ fun MineScreen(
                             palette = listeningPalette,
                             connectedHeader = hasLibraryMessages,
                             groupedSurface = true,
-                            onLogin = scopedLoginKey?.let { key -> { onOpenSourceLogin(key) } },
-                            loginEnabled = isPageActive,
+                            onAction = when {
+                                localReadMessage != null -> localAction
+                                scopedLoginKey != null -> { { onOpenSourceLogin(scopedLoginKey) } }
+                                retryEmptyQishui -> retryQishui
+                                else -> null
+                            },
+                            actionLabel = when {
+                                localReadMessage != null -> localActionLabel
+                                retryEmptyQishui -> "重试汽水同步"
+                                else -> "登录"
+                            },
+                            actionTag = when {
+                                localReadMessage != null -> "library_local_read_action"
+                                retryEmptyQishui -> "library_qishui_retry"
+                                else -> "library_source_login"
+                            },
+                            actionEnabled = if (retryEmptyQishui) qishuiRetryEnabled else isPageActive,
                             message = when {
                                 !browsingSourceReady -> "正在读取音源…"
+                                localReadMessage != null -> localReadMessage
+                                selectedBuiltin == MusicSource.LOCAL && localLoading -> "正在读取设备音乐…"
+                                selectedBuiltin == MusicSource.LOCAL && category == LibraryCategory.ALBUMS -> "设备曲库中暂无专辑"
+                                selectedBuiltin == MusicSource.LOCAL && category == LibraryCategory.ARTISTS -> "设备曲库中暂无歌手"
                                 builtinLoginRequired || pluginLoginRequired -> "登录${scopedSourceName.orEmpty()}后查看歌单和收藏"
                                 selectedPluginId != null && activePlugin == null -> "此音源暂不可用"
                                 activePlugin != null && (!pluginStateCurrent || pluginLibraryState.loading) -> "正在同步…"
                                 activePlugin != null && pluginLibraryState.error != null -> pluginLibraryState.error.orEmpty()
                                 activePlugin != null && category == LibraryCategory.RECENT -> "暂无最近播放"
                                 activePlugin != null && category == LibraryCategory.CREATED -> "暂无创建的歌单或喜欢的音乐"
+                                qishuiEmpty != null -> qishuiEmpty.emptyMessage
                                 requestedCollectionLoading || playlistCatalogRefreshing -> "正在同步…"
                                 category == LibraryCategory.RECENT -> "最近打开的歌单、专辑和歌手会显示在这里"
                                 category == LibraryCategory.CREATED -> "还没有创建的歌单，点新建按钮"
@@ -476,14 +569,32 @@ fun MineScreen(
                 itemCount = visiblePlaylists.size,
                 palette = listeningPalette,
                 onOpen = { item ->
-                    when (val destination = item.destination) {
-                        PlaylistDestination.LocalLibrary -> onOpenLibrary()
-                        is PlaylistDestination.LocalPlaylist -> onOpenPlaylist(destination.id)
-                        is PlaylistDestination.NeteasePlaylist -> onOpenNeteasePlaylist(destination.id)
-                        is PlaylistDestination.Platform -> onOpenPlatformPlaylist(destination.playlist)
-                        is PlaylistDestination.Album -> catalogNavigation.openAlbum(destination.album)
-                        is PlaylistDestination.Artist -> catalogNavigation.openArtist(destination.artist)
-                        null -> Unit
+                    val destination = item.destination
+                    fun open() {
+                        when (destination) {
+                            PlaylistDestination.LocalLibrary -> onOpenLibrary()
+                            is PlaylistDestination.LocalPlaylist -> if (needsLocalPermission) requestAudioPermission() else onOpenPlaylist(destination.id)
+                            is PlaylistDestination.NeteasePlaylist -> onOpenNeteasePlaylist(destination.id)
+                            is PlaylistDestination.Platform -> onOpenPlatformPlaylist(destination.playlist)
+                            is PlaylistDestination.Album -> if (destination.album.source == MusicSource.LOCAL) onOpenLocalAlbum(destination.album)
+                                else catalogNavigation.openAlbum(destination.album)
+                            is PlaylistDestination.Artist -> if (destination.artist.source == MusicSource.LOCAL) onOpenLocalArtist(destination.artist)
+                                else catalogNavigation.openArtist(destination.artist)
+                            null -> Unit
+                        }
+                    }
+                    val row = item.qishuiPlaylist
+                    if (row == null) open() else collections.openQishuiLibraryEntry(row) {
+                        val catalogKey = when (destination) {
+                            is PlaylistDestination.Album -> destination.album.stableKey
+                            is PlaylistDestination.Artist -> destination.artist.stableKey
+                            else -> null
+                        }
+                        if (item !in activeLibraryRows || catalogKey != null && catalogNavigation.isCurrentDetail(catalogKey)) {
+                            return@openQishuiLibraryEntry false
+                        }
+                        open()
+                        catalogKey != null && catalogNavigation.isCurrentDetail(catalogKey)
                     }
                 },
                 onRename = { it.localEntity?.let { entity ->
@@ -501,7 +612,10 @@ fun MineScreen(
             )
         }
         }
-        if (refreshEnabled && (refreshing || pullRefreshState.distanceFraction > 0f)) {
+        val showPullMark by remember(pullRefreshState) {
+            derivedStateOf { pullRefreshState.distanceFraction > 0f }
+        }
+        if (refreshEnabled && (refreshing || showPullMark)) {
             LibraryPullRefreshMark(
                 state = pullRefreshState,
                 refreshing = refreshing,

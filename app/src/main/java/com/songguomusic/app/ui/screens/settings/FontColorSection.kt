@@ -96,8 +96,8 @@ internal fun rememberFontColorSectionContent(
         val previewInk = LocalContentColor.current
         Column(
             Modifier.fillMaxWidth().settingsDetailSurface(shape)
-                .testTag("settings_font_color").padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .testTag("settings_font_color").padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("字体颜色", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)

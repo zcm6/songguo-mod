@@ -4,7 +4,13 @@ import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Service
 import android.os.Build
 import androidx.media3.common.Player
+import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.model.QqSongAliases
+import com.songguomusic.app.data.model.QqSongIdentifiers
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.matchesPlatformTrack
+import com.songguomusic.app.data.model.qqSongIdentifiers
+import com.songguomusic.app.data.remote.withoutAccountPlaybackResolution
 import com.songguomusic.app.player.listening.ListeningEventReducer
 import com.songguomusic.app.player.listening.ListeningPlaybackState
 import com.songguomusic.app.player.listening.ListeningTime
@@ -12,6 +18,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.time.Instant
 import java.time.ZoneId
+import java.util.IdentityHashMap
 import kotlin.random.Random
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -166,32 +173,119 @@ internal fun canJoinEmilyPcmChunks(first: EmilyPcmChunk, joinedBytes: Int, next:
         next.presentationUs == first.presentationUs + elapsedUs
 }
 
+/** Bind a verified playback result to the selected row's persistent identity. */
+internal fun resolvedQueueSong(row: Song, playable: Song, queue: List<Song> = emptyList()): Song? {
+    if (row.source != MusicSource.QQ) return playable.takeIf(row::matchesPlatformTrack)
+    if (playable.source != MusicSource.QQ) return null
+    val selectedIds = row.qqSongIdentifiers()
+    if (selectedIds.id == null && selectedIds.mid == null) return null
+    if (row === playable) return row
+    val resolvedIds = playable.qqSongIdentifiers()
+    val bothComplete = selectedIds.id != null && selectedIds.mid != null && resolvedIds.id != null && resolvedIds.mid != null
+    val sameTrack = if (queue.isEmpty() || bothComplete) selectedIds.matches(resolvedIds)
+        else PlayNextQueueIdentities(queue, listOf(row, playable)).matches(row, playable)
+    if (!sameTrack) return null
+    return row.copy(
+        durationMs = playable.durationMs.takeIf { it > 0L } ?: row.durationMs,
+        remoteStreamUrl = playable.remoteStreamUrl, remoteHeaders = playable.remoteHeaders,
+        isTrial = playable.isTrial, externalPlaybackUri = playable.externalPlaybackUri,
+        platformData = buildMap {
+            putAll(row.withoutAccountPlaybackResolution().platformData)
+            putAll(playable.platformData)
+            (resolvedIds.id ?: selectedIds.id)?.let { put("songid", it) }
+            (resolvedIds.mid ?: selectedIds.mid)?.let { put("songmid", it) }
+        },
+    )
+}
+
+/** Identifier pairs belong to this queue edit. Only a unique observed pair can join two partial QQ rows. */
+internal class PlayNextQueueIdentities(queue: List<Song>, selected: List<Song>) {
+    private val qqTracks = IdentityHashMap<Song, QqSongIdentifiers>()
+
+    init {
+        if (selected.any { it.source == MusicSource.QQ }) {
+            val aliases = QqSongAliases()
+            for (song in queue.asSequence() + selected.asSequence()) {
+                if (song.source != MusicSource.QQ || song in qqTracks) continue
+                val ids = song.qqSongIdentifiers()
+                if (ids.id == null && ids.mid == null) continue
+                qqTracks[song] = ids
+                aliases.observe(ids)
+            }
+            val entries = qqTracks.entries.iterator()
+            while (entries.hasNext()) {
+                val entry = entries.next()
+                val verified = aliases.resolve(entry.value)
+                if (verified == null) entries.remove() else entry.setValue(verified)
+            }
+        }
+    }
+
+    fun matches(row: Song, target: Song): Boolean {
+        if (target.source != MusicSource.QQ) return row.matchesPlatformTrack(target)
+        return row === target || qqTracks[target]?.let { it == qqTracks[row] } == true
+    }
+
+    fun distinctTargets(songs: List<Song>): List<Song> {
+        val stableKeys = HashSet<String>()
+        val qq = HashSet<QqSongIdentifiers>()
+        return songs.filter { song ->
+            if (song.source == MusicSource.QQ) qqTracks[song]?.let(qq::add) ?: true
+            else stableKeys.add(song.stableKey)
+        }
+    }
+}
+
+/** Prefer the selected occurrence, including when another row has the same stored key. */
+internal fun qqQueueTrackIndex(queue: List<Song>, song: Song, preferredIndex: Int = -1): Int {
+    val preferred = queue.getOrNull(preferredIndex)
+    if (preferred === song) return preferredIndex
+    val exactIndex = queue.indexOfFirst { it === song }
+    if (preferred == null && exactIndex >= 0) return exactIndex
+    val identities = PlayNextQueueIdentities(queue, listOf(song))
+    if (preferred != null && identities.matches(preferred, song)) return preferredIndex
+    return if (exactIndex >= 0) exactIndex else queue.indexOfFirst { identities.matches(it, song) }
+}
+
+/** A pending read follows its selected occurrence through moves and stops if that occurrence is gone. */
+internal fun currentQueueItemIndex(itemUids: List<String>, currentIndex: Int?, expectedUid: String): Int? =
+    currentIndex?.takeIf { itemUids.getOrNull(it) == expectedUid }
+
 internal data class PlayNextQueuePlan(
     val removalIndexesDescending: List<Int>,
-    val currentIsTarget: Boolean,
-)
+    val currentIndexAfterRemoval: Int,
+    val insertionIndex: Int?,
+) {
+    val currentIsTarget: Boolean get() = insertionIndex == null
 
-/**
- * “下一首播放”在队列中只保留一份目标歌曲。
- *
- * 若目标正在播放，只移除它的其他副本；否则先移除全部旧位置，再由调用方把唯一一份
- * 插入当前歌曲之后。索引倒序返回，便于同步修改播放器和内存列表而不产生索引偏移。
- */
-internal fun planPlayNextQueueMutation(
-    queueStableKeys: List<String>,
-    currentIndex: Int,
-    targetStableKey: String,
-): PlayNextQueuePlan {
-    val currentIsTarget = queueStableKeys.getOrNull(currentIndex) == targetStableKey
-    val removals = queueStableKeys.indices
-        .reversed()
-        .filter { index ->
-            queueStableKeys[index] == targetStableKey && (!currentIsTarget || index != currentIndex)
+    fun applyTo(
+        queue: MutableList<Song>, itemUids: MutableList<String>, target: Song, newUid: () -> String,
+        removeMediaItem: (Int) -> Unit = {}, addMediaItem: (Int) -> Unit = {},
+    ) {
+        val existingUid = removalIndexesDescending.lastOrNull()?.let(itemUids::get)
+        for (index in removalIndexesDescending) {
+            queue.removeAt(index)
+            itemUids.removeAt(index)
+            removeMediaItem(index)
         }
-    return PlayNextQueuePlan(
-        removalIndexesDescending = removals,
-        currentIsTarget = currentIsTarget,
-    )
+        if (insertionIndex != null) {
+            queue.add(insertionIndex, target)
+            itemUids.add(insertionIndex, existingUid ?: newUid())
+            addMediaItem(insertionIndex)
+        }
+    }
+}
+
+/** Keep the actual playing row and UID. Remove other copies from the end before placing the target. */
+internal fun planPlayNextQueueMutation(
+    queue: List<Song>, currentIndex: Int, target: Song,
+    identities: PlayNextQueueIdentities = PlayNextQueueIdentities(queue, listOf(target)),
+): PlayNextQueuePlan {
+    val currentIsTarget = queue.getOrNull(currentIndex)?.let { identities.matches(it, target) } == true
+    val removals = queue.indices.reversed().filter { it != currentIndex && identities.matches(queue[it], target) }
+    val currentAfterRemoval = currentIndex - removals.count { it < currentIndex }
+    val insertion = if (currentIsTarget) null else (currentAfterRemoval + 1).coerceIn(0, queue.size - removals.size)
+    return PlayNextQueuePlan(removals, currentAfterRemoval, insertion)
 }
 
 /** Ledger sampling while audio runs is independent of whether a UI observes progress. */
@@ -251,37 +345,81 @@ internal class StartupPlaybackActions {
     }
 }
 
-/** Armed only by focus loss; silence can recover even a clip shorter than our sampling interval. */
+/**
+ * Armed only by focus loss; adapts quiet-settle thresholds for transient vs permanent
+ * interruptions so short-video swipes do not falsely cut in while phone/VoIP calls and
+ * leaked transient focus recover reliably.
+ */
 internal class InterruptionResumeGate {
     private var mediaId: String? = null
     private var startedAt = 0L
+    private var transientLoss = false
     private var heardOtherMedia = false
     private var quietSince: Long? = null
     val pending: Boolean get() = mediaId != null
 
-    fun arm(id: String, nowMs: Long) {
+    fun arm(id: String, nowMs: Long, transient: Boolean = false) {
         mediaId = id
         startedAt = nowMs
+        transientLoss = transient
         heardOtherMedia = false
         quietSince = null
     }
 
-    fun cancel() { mediaId = null; quietSince = null; heardOtherMedia = false }
+    fun markTransient(transient: Boolean) {
+        if (transient) transientLoss = true
+    }
+
+    fun rearmAfterRetry(nowMs: Long) {
+        if (!pending) return
+        quietSince = nowMs
+        heardOtherMedia = true
+    }
+
+    fun cancel() {
+        mediaId = null
+        quietSince = null
+        heardOtherMedia = false
+        transientLoss = false
+    }
 
     fun sample(id: String?, nowMs: Long, musicActive: Boolean, communicationActive: Boolean): Boolean {
         if (!pending) return false
         if (id != mediaId) { cancel(); return false }
         // Let our own AudioTrack drain; it must not count as the interrupting app.
-        if (nowMs - startedAt < 450L) return false
-        if (communicationActive) { quietSince = null; return false }
-        if (musicActive) { heardOtherMedia = true; quietSince = null; return false }
+        if (nowMs - startedAt < OWN_AUDIO_DRAIN_MS) return false
+        if (communicationActive) {
+            heardOtherMedia = true
+            quietSince = null
+            return false
+        }
+        if (musicActive) {
+            heardOtherMedia = true
+            quietSince = null
+            return false
+        }
         val quietStart = quietSince ?: nowMs.also { quietSince = it }
-        // A focus-loss callback itself proves an interruption. Give a new app longer to start
-        // when its AudioTrack was not observed, but never wait for an already finished short clip.
-        if (!heardOtherMedia && nowMs - startedAt < 1800L) return false
-        if (nowMs - quietStart < 900L) return false
+        if (transientLoss) {
+            // Transient loss (call, voice prompt, alarm): give Media3's native AUDIOFOCUS_GAIN
+            // and BT SCO->A2DP handoff first chance before forcing recovery.
+            if (nowMs - quietStart < TRANSIENT_QUIET_MS) return false
+        } else {
+            // Permanent focus loss (short video, another player): use a wider quiet window so
+            // scrolling/buffering gaps between short videos do not falsely blast music.
+            if (!heardOtherMedia && nowMs - startedAt < UNOBSERVED_MIN_WAIT_MS) return false
+            val neededQuiet = if (heardOtherMedia) OBSERVED_MEDIA_QUIET_MS else UNOBSERVED_QUIET_MS
+            if (nowMs - quietStart < neededQuiet) return false
+        }
         cancel()
         return true
+    }
+
+    companion object {
+        internal const val OWN_AUDIO_DRAIN_MS = 450L
+        internal const val TRANSIENT_QUIET_MS = 1_100L
+        internal const val OBSERVED_MEDIA_QUIET_MS = 1_600L
+        internal const val UNOBSERVED_MIN_WAIT_MS = 2_400L
+        internal const val UNOBSERVED_QUIET_MS = 1_200L
     }
 }
 
@@ -357,8 +495,8 @@ internal fun planPlaybackTimelineRecovery(
     queue: List<Song>,
     currentKey: String?,
     positionMs: Long,
+    index: Int = queue.indexOfFirst { it.stableKey == currentKey },
 ): PlaybackTimelineRecovery? {
-    val index = queue.indexOfFirst { it.stableKey == currentKey }
     val song = queue.getOrNull(index) ?: return null
     return PlaybackTimelineRecovery(
         index = index,

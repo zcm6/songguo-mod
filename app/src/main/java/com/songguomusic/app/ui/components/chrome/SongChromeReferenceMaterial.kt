@@ -15,6 +15,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.AbsoluteRoundedCornerShape
 import androidx.compose.foundation.shape.CornerBasedShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -22,10 +25,31 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asComposeRenderEffect
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.CompositingStrategy
+import androidx.compose.ui.graphics.layer.GraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.GlobalPositionAwareModifierNode
+import androidx.compose.ui.node.LayoutAwareModifierNode
+import androidx.compose.ui.node.LayoutModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.node.requireGraphicsContext
+import androidx.compose.ui.platform.InspectorInfo
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.kyant.backdrop.Backdrop
@@ -34,7 +58,117 @@ import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.highlight.HighlightStyle
 import com.songguomusic.app.ui.components.AccountCardFusion
+import com.songguomusic.app.ui.components.MenuBackdropAffine
+import kotlin.math.ceil
 import kotlin.math.roundToInt
+
+/** Lightweight Density carrier passing clip extent + apron into ChromeMappedSource. */
+internal interface ChromeClippedBackdropScope : Density {
+    val contentSize: Size
+    val apronPadding: Float
+}
+
+/**
+ * Optional zero-allocation cache contract implemented by live backdrop sources.
+ * HWUI automatically invalidates an Offscreen consumer layer whenever a recorded child
+ * RenderNode (e.g. a scrolled LazyColumn inside the same Window) dirties; re-recording
+ * is only required when the recorded command graph itself (source layer, affine matrix,
+ * buffer size, optical scale, or cross-window draw serial) changes.
+ */
+internal class ChromeBackdropRecordingState {
+    var hasRecorded = false
+    var sourceLayer: GraphicsLayer? = null
+    var secondaryLayer: GraphicsLayer? = null
+    var secondaryRevision = Long.MIN_VALUE
+    var combinedRevision = Long.MIN_VALUE
+    var recordedContentSignal = Long.MIN_VALUE
+    var recordedSceneRevision = Long.MIN_VALUE
+    var externalDraw = Long.MIN_VALUE
+    var bufferWidth = 0
+    var bufferHeight = 0
+    var opticalScale = Float.NaN
+    var m0 = 0; var m1 = 0; var m2 = 0; var m3 = 0; var m4 = 0; var m5 = 0
+    var extraWeight = Float.NaN
+
+    fun reset() {
+        hasRecorded = false
+        sourceLayer = null
+        secondaryLayer = null
+        secondaryRevision = Long.MIN_VALUE
+        combinedRevision = Long.MIN_VALUE
+        recordedContentSignal = Long.MIN_VALUE
+        recordedSceneRevision = Long.MIN_VALUE
+        externalDraw = Long.MIN_VALUE
+        bufferWidth = 0
+        bufferHeight = 0
+        opticalScale = Float.NaN
+        extraWeight = Float.NaN
+    }
+
+    fun matchesSingle(
+        layer: GraphicsLayer,
+        affine: MenuBackdropAffine,
+        buffer: IntSize,
+        scale: Float,
+        external: Long,
+        contentSignal: Long = 0L,
+        sceneRev: Long = 0L,
+        weight: Float = 0f,
+        secondary: GraphicsLayer? = null,
+        secRev: Long = 0L,
+    ): Boolean {
+        val b0 = affine.xx.toRawBits()
+        val b1 = affine.xy.toRawBits()
+        val b2 = affine.yx.toRawBits()
+        val b3 = affine.yy.toRawBits()
+        val b4 = affine.tx.toRawBits()
+        val b5 = affine.ty.toRawBits()
+        val hit = hasRecorded &&
+            sourceLayer === layer &&
+            secondaryLayer === secondary &&
+            secondaryRevision == secRev &&
+            recordedContentSignal == contentSignal &&
+            recordedSceneRevision == sceneRev &&
+            externalDraw == external &&
+            bufferWidth == buffer.width &&
+            bufferHeight == buffer.height &&
+            opticalScale == scale &&
+            extraWeight == weight &&
+            m0 == b0 && m1 == b1 && m2 == b2 && m3 == b3 && m4 == b4 && m5 == b5
+        if (!hit) {
+            hasRecorded = true
+            sourceLayer = layer
+            secondaryLayer = secondary
+            secondaryRevision = secRev
+            recordedContentSignal = contentSignal
+            recordedSceneRevision = sceneRev
+            externalDraw = external
+            bufferWidth = buffer.width
+            bufferHeight = buffer.height
+            opticalScale = scale
+            extraWeight = weight
+            m0 = b0; m1 = b1; m2 = b2; m3 = b3; m4 = b4; m5 = b5
+        }
+        return hit
+    }
+}
+
+internal interface ChromeBackdropRecordingCache {
+    /**
+     * Checks whether the previously recorded Offscreen layer commands are still valid.
+     * On a hit, implementations must still touch [sourceLayer] inside an empty clip for
+     * Android display-list recovery and update any side-channel observations (such as scene
+     * clock notifications). Returns true if the caller may reuse the cached Offscreen layer.
+     */
+    fun DrawScope.canReuseRecordedBackdrop(
+        state: ChromeBackdropRecordingState,
+        coordinates: LayoutCoordinates?,
+        bufferSize: IntSize,
+        opticalScale: Float,
+        contentSize: Size,
+        apronPadding: Float,
+    ): Boolean
+}
 
 internal enum class ChromeMaterialRole { Navigation, Playback, Button, Lens, Popover }
 
@@ -166,7 +300,35 @@ internal fun Modifier.chromeReferenceGlass(
     }
     val high = quality == SongChromeQuality.High
     val supportsOptics = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-    val effectCache = if (supportsOptics) ChromeReferenceEffectCache() else null
+    if (supportsOptics) {
+        return then(
+            ChromeReferenceGlassElement(
+                backdrop = backdrop,
+                quality = quality,
+                dark = dark,
+                shape = shape,
+                role = role,
+                thickness = thickness,
+                opticalSize = opticalSize,
+                opticalShape = opticalShape,
+                renderEdges = renderEdges,
+                morphProgress = morphProgress,
+                appearancePolicy = appearancePolicy,
+                adaptiveAppearance = adaptiveAppearance,
+                protectForeground = protectForeground,
+                surfaceTint = surfaceTint,
+                surfaceShape = surfaceShape,
+                fusion = fusion,
+                accountFusion = accountFusion,
+                opticalOffset = opticalOffset,
+                rimSoftening = rimSoftening,
+                detailDiffusionProgress = detailDiffusionProgress,
+                refractionScale = refractionScale,
+                refractionScaleAtPose = refractionScaleAtPose,
+            ),
+        )
+    }
+    val effectCache: ChromeReferenceEffectCache? = null
     val needsFallbackHighlight = !supportsOptics && renderEdges && role != ChromeMaterialRole.Lens && opticalShape == null
     val fallbackHighlight = if (needsFallbackHighlight) {
         Highlight(
@@ -968,4 +1130,545 @@ private object SharedTransmittedOpticsShader {
     fun get(): android.graphics.RuntimeShader =
         (shader as? android.graphics.RuntimeShader)
             ?: android.graphics.RuntimeShader(TransmittedOpticsShader).also { shader = it }
+}
+
+/**
+ * API 33+ cached Offscreen liquid-glass renderer replacing unconditional per-frame
+ * DrawBackdropNode.recordLayer calls. Reuses HWUI's filtered Offscreen FBO across unchanged
+ * frames and applies high-DPI optical sub-resolution rasterization for blurred chrome shells
+ * while keeping clip silhouettes and foreground glyphs at crisp 100% native resolution.
+ */
+@androidx.annotation.RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private class ChromeReferenceGlassElement(
+    val backdrop: Backdrop,
+    val quality: SongChromeQuality,
+    val dark: Boolean,
+    val shape: CornerBasedShape,
+    val role: ChromeMaterialRole,
+    val thickness: () -> Float,
+    val opticalSize: (() -> Size)?,
+    val opticalShape: (() -> CornerBasedShape)?,
+    val renderEdges: Boolean,
+    val morphProgress: (() -> Float)?,
+    val appearancePolicy: ChromeAppearancePolicy,
+    val adaptiveAppearance: ChromeAppearance?,
+    val protectForeground: Boolean,
+    val surfaceTint: () -> Color,
+    val surfaceShape: Shape?,
+    val fusion: (() -> SongChromeControlFusionGeometry)?,
+    val accountFusion: (() -> AccountCardFusion?)?,
+    val opticalOffset: (() -> Offset)?,
+    val rimSoftening: (() -> Float)?,
+    val detailDiffusionProgress: (() -> Float)?,
+    val refractionScale: Float,
+    val refractionScaleAtPose: (() -> Float)?,
+) : ModifierNodeElement<ChromeReferenceGlassNode>() {
+    override fun create() = ChromeReferenceGlassNode(this)
+    override fun update(node: ChromeReferenceGlassNode) = node.update(this)
+    override fun InspectorInfo.inspectableProperties() { name = "chromeReferenceGlass" }
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ChromeReferenceGlassElement) return false
+        return backdrop == other.backdrop &&
+            quality == other.quality &&
+            dark == other.dark &&
+            shape == other.shape &&
+            role == other.role &&
+            renderEdges == other.renderEdges &&
+            appearancePolicy == other.appearancePolicy &&
+            adaptiveAppearance == other.adaptiveAppearance &&
+            protectForeground == other.protectForeground &&
+            surfaceShape == other.surfaceShape &&
+            refractionScale == other.refractionScale &&
+            thickness === other.thickness &&
+            opticalSize === other.opticalSize &&
+            opticalShape === other.opticalShape &&
+            morphProgress === other.morphProgress &&
+            surfaceTint === other.surfaceTint &&
+            fusion === other.fusion &&
+            accountFusion === other.accountFusion &&
+            opticalOffset === other.opticalOffset &&
+            rimSoftening === other.rimSoftening &&
+            detailDiffusionProgress === other.detailDiffusionProgress &&
+            refractionScaleAtPose === other.refractionScaleAtPose
+    }
+
+    override fun hashCode(): Int {
+        var result = backdrop.hashCode()
+        result = 31 * result + quality.hashCode()
+        result = 31 * result + dark.hashCode()
+        result = 31 * result + shape.hashCode()
+        result = 31 * result + role.hashCode()
+        result = 31 * result + renderEdges.hashCode()
+        result = 31 * result + appearancePolicy.hashCode()
+        result = 31 * result + (adaptiveAppearance?.hashCode() ?: 0)
+        result = 31 * result + protectForeground.hashCode()
+        result = 31 * result + (surfaceShape?.hashCode() ?: 0)
+        result = 31 * result + refractionScale.hashCode()
+        return result
+    }
+}
+
+@androidx.annotation.RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private class ChromeReferenceGlassNode(
+    private var spec: ChromeReferenceGlassElement,
+) : Modifier.Node(), LayoutModifierNode, LayoutAwareModifierNode, DrawModifierNode, GlobalPositionAwareModifierNode {
+    // Two-layer post-effect cache: HWUI executes backdropLayer's RenderEffect (blur + AGSL)
+    // when rendering into outputLayer's persistent Offscreen SkSurface (renderEffect = null).
+    // On unchanged frames (marquee/halo/idle), drawLayer(outputLayer) is a plain texture blit
+    // with zero blur/shader execution, while HWUI child-dirty tracking auto-updates on scroll.
+    private var backdropLayer: GraphicsLayer? = null
+    private var outputLayer: GraphicsLayer? = null
+    private var lastOutputEffect: androidx.compose.ui.graphics.RenderEffect? = null
+    private var layoutCoordinates: LayoutCoordinates? = null
+    private var lastPositionedOrigin: Offset = Offset.Unspecified
+    private var lastPositionedFar: Offset = Offset.Unspecified
+    private var lastPositionedSize: IntSize = IntSize.Zero
+    // Snapshot-observed geometry revision: updated only when window-space bounds actually change,
+    // so both this node's layer and any enclosing CaptureCoverBackdrop (e.g. RootArchivePage)
+    // redraw when a lens/control slides without adding any idle-frame invalidation.
+    private var positionedRevision by mutableLongStateOf(0L)
+    private val effectCache = ChromeReferenceEffectCache()
+    private val recordingState = ChromeBackdropRecordingState()
+    private val effectScope = ChromeBackdropEffectScopeBridge()
+
+    private val layoutLayerBlock: androidx.compose.ui.graphics.GraphicsLayerScope.() -> Unit = {
+        val current = spec
+        shape = current.accountFusion?.invoke()?.let { AccountCardMaterialShape(it, current.opticalOffset?.invoke() ?: Offset.Zero) }
+            ?: current.fusion?.invoke()?.let(::SongChromeControlFusionShape)
+            ?: current.surfaceShape ?: current.shape
+        clip = true
+    }
+
+    override fun onAttach() {
+        val gc = requireGraphicsContext()
+        backdropLayer = gc.createGraphicsLayer().apply {
+            compositingStrategy = CompositingStrategy.Auto
+        }
+        outputLayer = gc.createGraphicsLayer().apply {
+            compositingStrategy = CompositingStrategy.Offscreen
+        }
+        lastOutputEffect = null
+        recordingState.reset()
+    }
+
+    override fun onDetach() {
+        val gc = requireGraphicsContext()
+        backdropLayer?.let(gc::releaseGraphicsLayer)
+        outputLayer?.let(gc::releaseGraphicsLayer)
+        backdropLayer = null
+        outputLayer = null
+        lastOutputEffect = null
+        layoutCoordinates = null
+        lastPositionedOrigin = Offset.Unspecified
+        lastPositionedFar = Offset.Unspecified
+        lastPositionedSize = IntSize.Zero
+        recordingState.reset()
+    }
+
+    fun update(next: ChromeReferenceGlassElement) {
+        if (spec.backdrop != next.backdrop || spec.role != next.role) {
+            recordingState.reset()
+        }
+        spec = next
+        invalidateDraw()
+    }
+
+    override fun onPlaced(coordinates: LayoutCoordinates) {
+        updateCoordinates(coordinates)
+    }
+
+    override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
+        updateCoordinates(coordinates)
+    }
+
+    private fun updateCoordinates(coordinates: LayoutCoordinates) {
+        layoutCoordinates = coordinates
+        if (coordinates.isAttached) {
+            val sz = coordinates.size
+            val origin = coordinates.localToWindow(Offset.Zero)
+            val far = coordinates.localToWindow(Offset(sz.width.toFloat(), sz.height.toFloat()))
+            if (origin != lastPositionedOrigin || far != lastPositionedFar || sz != lastPositionedSize) {
+                lastPositionedOrigin = origin
+                lastPositionedFar = far
+                lastPositionedSize = sz
+                positionedRevision++
+                invalidateDraw()
+            }
+        }
+    }
+
+    override fun MeasureScope.measure(measurable: Measurable, constraints: Constraints): MeasureResult {
+        val placeable = measurable.measure(constraints)
+        return layout(placeable.width, placeable.height) {
+            placeable.placeWithLayer(0, 0, layerBlock = layoutLayerBlock)
+        }
+    }
+
+    override fun ContentDrawScope.draw() {
+        val current = spec
+        val layer = backdropLayer
+        val cachedOutput = outputLayer
+        if (layer == null || layer.isReleased || cachedOutput == null || cachedOutput.isReleased ||
+            size.width <= 0f || size.height <= 0f ||
+            !size.width.isFinite() || !size.height.isFinite()) {
+            drawContent()
+            return
+        }
+        val optics = when (current.role) {
+            ChromeMaterialRole.Lens -> SelectionOptics
+            ChromeMaterialRole.Popover -> PopoverOptics
+            else -> SharedShellOptics
+        }
+        val diagnosticDraw = when (current.role) {
+            ChromeMaterialRole.Navigation -> RenderPipelineDiagnostics.Role.CHROME_NAV_DRAW
+            ChromeMaterialRole.Playback -> RenderPipelineDiagnostics.Role.CHROME_PLAYBACK_DRAW
+            ChromeMaterialRole.Button -> RenderPipelineDiagnostics.Role.CHROME_BUTTON_DRAW
+            ChromeMaterialRole.Lens -> RenderPipelineDiagnostics.Role.CHROME_LENS_DRAW
+            ChromeMaterialRole.Popover -> RenderPipelineDiagnostics.Role.CHROME_POPOVER_DRAW
+        }
+        val diagnosticSample = when (current.role) {
+            ChromeMaterialRole.Navigation -> RenderPipelineDiagnostics.Role.CHROME_NAV_SAMPLE
+            ChromeMaterialRole.Playback -> RenderPipelineDiagnostics.Role.CHROME_PLAYBACK_SAMPLE
+            ChromeMaterialRole.Button -> RenderPipelineDiagnostics.Role.CHROME_BUTTON_SAMPLE
+            ChromeMaterialRole.Lens -> RenderPipelineDiagnostics.Role.CHROME_LENS_SAMPLE
+            ChromeMaterialRole.Popover -> RenderPipelineDiagnostics.Role.CHROME_POPOVER_SAMPLE
+        }
+        val diagnosticEffects = when (current.role) {
+            ChromeMaterialRole.Navigation -> RenderPipelineDiagnostics.Role.CHROME_NAV_EFFECTS
+            ChromeMaterialRole.Playback -> RenderPipelineDiagnostics.Role.CHROME_PLAYBACK_EFFECTS
+            ChromeMaterialRole.Button -> RenderPipelineDiagnostics.Role.CHROME_BUTTON_EFFECTS
+            ChromeMaterialRole.Lens -> RenderPipelineDiagnostics.Role.CHROME_LENS_EFFECTS
+            ChromeMaterialRole.Popover -> RenderPipelineDiagnostics.Role.CHROME_POPOVER_EFFECTS
+        }
+
+        val high = current.quality == SongChromeQuality.High
+        val weight = current.thickness().coerceIn(0f, 1.8f)
+        val morph = current.morphProgress?.invoke()?.coerceIn(0f, 1f)
+        val fieldWeight = morph?.let(::chromePopoverOpticalThickness) ?: weight
+        val diffusionWeight = if (current.role != ChromeMaterialRole.Lens) {
+            if (weight == 0f) 0f else 1f
+        } else weight
+        val detailDiffusion = current.detailDiffusionProgress?.invoke()?.let {
+            (chromeSmoothPhase(it, .15f, .88f) * 9f).roundToInt() * .5f
+        } ?: 0f
+        val fullBlurRadius = ((optics.diffusionDp + detailDiffusion) * diffusionWeight *
+            if (high) 0.70f else 1f).dp.toPx()
+
+        // High-DPI blurred glass renders its blur+refraction pass into a half/reduced Offscreen
+        // FBO (2.56x–4x fewer GPU fragments) while the outer clip outline and foreground glyphs
+        // remain at crisp 100% native resolution. The clear magnifying Lens stays at 1.0x.
+        val opticalScale = if (current.role != ChromeMaterialRole.Lens &&
+            fullBlurRadius >= 1.5f * density &&
+            size.width <= 4096f && size.height <= 4096f
+        ) {
+            when {
+                density >= 3.25f -> 0.5f
+                density >= 2.5f -> 0.625f
+                else -> 1f
+            }
+        } else 1f
+
+        val bufferWidth = ceil(size.width * opticalScale).toInt().coerceIn(1, 4096)
+        val bufferHeight = ceil(size.height * opticalScale).toInt().coerceIn(1, 4096)
+        val bufferSize = IntSize(bufferWidth, bufferHeight)
+
+        val builtEffect = RenderPipelineDiagnostics.section(diagnosticEffects) {
+            val scaledBlurRadius = fullBlurRadius * opticalScale
+            val baseEffect = BackdropBlurEffects.effect(scaledBlurRadius)
+            val rawSurfaceSize = current.opticalSize?.invoke() ?: size
+            val liveShape = current.opticalShape?.invoke() ?: current.shape
+            if (rawSurfaceSize.width > 0f && rawSurfaceSize.height > 0f) {
+                val maxRadius = rawSurfaceSize.minDimension / 2f
+                val physicalCorners = liveShape is AbsoluteRoundedCornerShape ||
+                    layoutDirection == LayoutDirection.Ltr
+                val topLeft = (if (physicalCorners) liveShape.topStart else liveShape.topEnd)
+                    .toPx(rawSurfaceSize, this).coerceIn(0f, maxRadius) * opticalScale
+                val topRight = (if (physicalCorners) liveShape.topEnd else liveShape.topStart)
+                    .toPx(rawSurfaceSize, this).coerceIn(0f, maxRadius) * opticalScale
+                val bottomRight = (if (physicalCorners) liveShape.bottomEnd else liveShape.bottomStart)
+                    .toPx(rawSurfaceSize, this).coerceIn(0f, maxRadius) * opticalScale
+                val bottomLeft = (if (physicalCorners) liveShape.bottomStart else liveShape.bottomEnd)
+                    .toPx(rawSurfaceSize, this).coerceIn(0f, maxRadius) * opticalScale
+                val surfaceW = rawSurfaceSize.width * opticalScale
+                val surfaceH = rawSurfaceSize.height * opticalScale
+                val refractionPx = (optics.refractionDp * fieldWeight *
+                    (current.refractionScaleAtPose?.invoke() ?: current.refractionScale)).dp.toPx()
+                    .coerceAtMost(if (current.role == ChromeMaterialRole.Lens) maxRadius * .16f
+                        else rawSurfaceSize.minDimension * .84f) * opticalScale
+                val union = current.fusion?.invoke()
+                val fusionEnabled = union != null
+                val fusionAx = (union?.settingsCenterX ?: 0f) * opticalScale
+                val fusionAy = (union?.settingsCenterY ?: 0f) * opticalScale
+                val fusionAr = (union?.settingsRadius ?: 0f) * opticalScale
+                val fusionBx = (union?.accountCenterX ?: 0f) * opticalScale
+                val fusionBy = (union?.accountCenterY ?: 0f) * opticalScale
+                val fusionBr = (union?.accountRadius ?: 0f) * opticalScale
+                val fusionSmooth = (union?.smoothness ?: 0f) * opticalScale
+                val account = current.accountFusion?.invoke()
+                val body = account?.materialBody
+                val accountFusionEnabled = account != null
+                val accountBoxX = (body?.center?.x ?: 0f) * opticalScale
+                val accountBoxY = (body?.center?.y ?: 0f) * opticalScale
+                val accountBoxHalfW = (body?.width ?: 0f) * .5f * opticalScale
+                val accountBoxHalfH = (body?.height ?: 0f) * .5f * opticalScale
+                val accountCornerRadius = (account?.materialCornerRadius ?: 0f) * opticalScale
+                val accountCircleX = (account?.sourceCenter?.x ?: 0f) * opticalScale
+                val accountCircleY = (account?.sourceCenter?.y ?: 0f) * opticalScale
+                val accountCircleR = (account?.materialSourceRadius ?: 0f) * opticalScale
+                val accountSmooth = (account?.smoothness ?: 0f) * opticalScale
+                val offset = current.opticalOffset?.invoke() ?: Offset.Zero
+                val originX = offset.x * opticalScale
+                val originY = offset.y * opticalScale
+                val bevelPx = ((morph?.let(::chromePopoverOpticalBevelDp) ?: optics.bevelDp) * fieldWeight)
+                    .dp.toPx().coerceAtMost(maxRadius * 0.96f) * opticalScale
+                val soften = current.rimSoftening?.invoke()?.coerceIn(0f, 1f) ?: 0f
+                val travelRefraction = if (account == null) 1f else 1f - .82f * soften
+                val fieldRefractionPx = refractionPx * travelRefraction
+                val rimWidthX = (0.7f + 0.50f * soften).dp.toPx() * opticalScale
+                val rimWidthY = 2.8.dp.toPx() * opticalScale
+                val rimLightX = 1f - .80f * soften
+                val rimLightY = 1f - .68f * soften
+                val rimLightZ = 1f - .67f * soften
+                val rimStrengthVal = if (current.renderEdges) optics.rimStrength * weight * if (high) 1.1f else 1f else 0f
+                val magnificationVal = (morph?.let(::chromePopoverOpticalMagnification) ?: optics.magnification) *
+                    fieldWeight * travelRefraction
+                val bulgeVal = (morph?.let(::chromePopoverOpticalBulge) ?: 0f) * travelRefraction
+                val dispersionVal = if (high) 0.075f * travelRefraction else 0f
+                val fixedAppearance = current.appearancePolicy == ChromeAppearancePolicy.FixedAppearance
+                val washLight = optics.lightWash * weight
+                val washDark = optics.darkWash * weight
+                val adaptationVal = (if (current.role == ChromeMaterialRole.Lens) 0.02f else 0.06f) * weight
+                val protectFg = current.role != ChromeMaterialRole.Lens && current.protectForeground
+                val commonState = current.adaptiveAppearance?.stateShaderSnapshot
+                val stateGeneration = current.adaptiveAppearance?.stateGeneration ?: 0L
+                val stateRowVal = current.adaptiveAppearance?.stateRow?.toFloat() ?: 0f
+                val protEdgeX = .7.dp.toPx() * opticalScale
+                val protEdgeY = 3.dp.toPx() * opticalScale
+                val cached = effectCache.match(
+                    baseEffect = baseEffect,
+                    blurRadius = scaledBlurRadius,
+                    width = surfaceW,
+                    height = surfaceH,
+                    originX = originX,
+                    originY = originY,
+                    topLeft = topLeft,
+                    topRight = topRight,
+                    bottomRight = bottomRight,
+                    bottomLeft = bottomLeft,
+                    bevelPx = bevelPx,
+                    refractionPx = fieldRefractionPx,
+                    rimWidthX = rimWidthX,
+                    rimWidthY = rimWidthY,
+                    rimLightX = rimLightX,
+                    rimLightY = rimLightY,
+                    rimLightZ = rimLightZ,
+                    rimStrength = rimStrengthVal,
+                    magnification = magnificationVal,
+                    bulge = bulgeVal,
+                    dispersion = dispersionVal,
+                    dark = current.dark,
+                    fixedAppearance = fixedAppearance,
+                    high = high,
+                    washLight = washLight,
+                    washDark = washDark,
+                    adaptation = adaptationVal,
+                    protectFg = protectFg,
+                    appearanceState = commonState,
+                    stateGeneration = stateGeneration,
+                    stateRow = stateRowVal,
+                    protEdgeX = protEdgeX,
+                    protEdgeY = protEdgeY,
+                    fusionEnabled = fusionEnabled,
+                    fusionAx = fusionAx,
+                    fusionAy = fusionAy,
+                    fusionAr = fusionAr,
+                    fusionBx = fusionBx,
+                    fusionBy = fusionBy,
+                    fusionBr = fusionBr,
+                    fusionSmooth = fusionSmooth,
+                    accountFusionEnabled = accountFusionEnabled,
+                    accountBoxX = accountBoxX,
+                    accountBoxY = accountBoxY,
+                    accountBoxHalfW = accountBoxHalfW,
+                    accountBoxHalfH = accountBoxHalfH,
+                    accountCornerRadius = accountCornerRadius,
+                    accountCircleX = accountCircleX,
+                    accountCircleY = accountCircleY,
+                    accountCircleR = accountCircleR,
+                    accountSmooth = accountSmooth,
+                )
+                if (cached != null) {
+                    cached
+                } else {
+                    val shader = SharedTransmittedOpticsShader.get()
+                    shader.setFloatUniform("fieldFusionEnabled", if (fusionEnabled) 1f else 0f)
+                    shader.setFloatUniform("fusionCircleA", fusionAx, fusionAy, fusionAr)
+                    shader.setFloatUniform("fusionCircleB", fusionBx, fusionBy, fusionBr)
+                    shader.setFloatUniform("fusionSmoothness", fusionSmooth)
+                    shader.setFloatUniform("fieldAccountFusionEnabled", if (accountFusionEnabled) 1f else 0f)
+                    shader.setFloatUniform("accountFusionBox", accountBoxX, accountBoxY, accountBoxHalfW, accountBoxHalfH)
+                    shader.setFloatUniform("accountFusionCornerRadius", accountCornerRadius)
+                    shader.setFloatUniform("accountFusionCircle", accountCircleX, accountCircleY, accountCircleR)
+                    shader.setFloatUniform("accountFusionSmoothness", accountSmooth)
+                    shader.setFloatUniform("fieldSize", surfaceW, surfaceH)
+                    shader.setFloatUniform("origin", originX, originY)
+                    shader.setFloatUniform("fieldRadii", topLeft, topRight, bottomRight, bottomLeft)
+                    shader.setFloatUniform("fieldBevel", bevelPx)
+                    shader.setFloatUniform("fieldRefraction", fieldRefractionPx)
+                    shader.setFloatUniform("rimWidth", rimWidthX, rimWidthY)
+                    shader.setFloatUniform("rimLighting", rimLightX, rimLightY, rimLightZ)
+                    shader.setFloatUniform("rimStrength", rimStrengthVal)
+                    shader.setFloatUniform("fieldMagnification", magnificationVal)
+                    shader.setFloatUniform("fieldBulge", bulgeVal)
+                    shader.setFloatUniform("dispersion", dispersionVal)
+                    shader.setFloatUniform("appearance", if (current.dark) 1f else 0f)
+                    shader.setFloatUniform("fixedAppearance", if (fixedAppearance) 1f else 0f)
+                    shader.setFloatUniform("highSampling", if (high) 1f else 0f)
+                    shader.setFloatUniform("wash", washLight, washDark)
+                    shader.setFloatUniform("adaptation", adaptationVal)
+                    shader.setFloatUniform("foregroundProtection", if (protectFg) 1f else 0f)
+                    shader.setInputBuffer("appearanceState", commonState ?: EmptyAppearanceState.shader)
+                    shader.setFloatUniform("hasAppearanceState", if (commonState != null) 1f else 0f)
+                    shader.setFloatUniform("stateRow", stateRowVal)
+                    shader.setFloatUniform("protectionEdge", protEdgeX, protEdgeY)
+                    val shaderEffect = android.graphics.RenderEffect.createRuntimeShaderEffect(shader, "content")
+                    val currentBase = baseEffect?.asAndroidRenderEffect()
+                    val built = (if (currentBase != null) {
+                        android.graphics.RenderEffect.createChainEffect(shaderEffect, currentBase)
+                    } else shaderEffect).asComposeRenderEffect()
+                    effectCache.store(
+                        built = built,
+                        baseEffect = baseEffect,
+                        blurRadius = scaledBlurRadius,
+                        width = surfaceW,
+                        height = surfaceH,
+                        originX = originX,
+                        originY = originY,
+                        topLeft = topLeft,
+                        topRight = topRight,
+                        bottomRight = bottomRight,
+                        bottomLeft = bottomLeft,
+                        bevelPx = bevelPx,
+                        refractionPx = fieldRefractionPx,
+                        rimWidthX = rimWidthX,
+                        rimWidthY = rimWidthY,
+                        rimLightX = rimLightX,
+                        rimLightY = rimLightY,
+                        rimLightZ = rimLightZ,
+                        rimStrength = rimStrengthVal,
+                        magnification = magnificationVal,
+                        bulge = bulgeVal,
+                        dispersion = dispersionVal,
+                        dark = current.dark,
+                        fixedAppearance = fixedAppearance,
+                        high = high,
+                        washLight = washLight,
+                        washDark = washDark,
+                        adaptation = adaptationVal,
+                        protectFg = protectFg,
+                        appearanceState = commonState,
+                        stateGeneration = stateGeneration,
+                        stateRow = stateRowVal,
+                        protEdgeX = protEdgeX,
+                        protEdgeY = protEdgeY,
+                        fusionEnabled = fusionEnabled,
+                        fusionAx = fusionAx,
+                        fusionAy = fusionAy,
+                        fusionAr = fusionAr,
+                        fusionBx = fusionBx,
+                        fusionBy = fusionBy,
+                        fusionBr = fusionBr,
+                        fusionSmooth = fusionSmooth,
+                        accountFusionEnabled = accountFusionEnabled,
+                        accountBoxX = accountBoxX,
+                        accountBoxY = accountBoxY,
+                        accountBoxHalfW = accountBoxHalfW,
+                        accountBoxHalfH = accountBoxHalfH,
+                        accountCornerRadius = accountCornerRadius,
+                        accountCircleX = accountCircleX,
+                        accountCircleY = accountCircleY,
+                        accountCircleR = accountCircleR,
+                        accountSmooth = accountSmooth,
+                    )
+                    built
+                }
+            } else baseEffect
+        }
+
+        val effectChanged = layer.renderEffect !== builtEffect
+        if (effectChanged) {
+            layer.renderEffect = builtEffect
+        }
+
+        // Observe geometry changes through Compose's snapshot draw scope (zero writes when settled).
+        positionedRevision
+        val coords = layoutCoordinates?.takeIf { it.isAttached }
+        val cacheable = current.backdrop as? ChromeBackdropRecordingCache
+        val sizeMatches = layer.size == bufferSize
+        val fingerprintMatches = cacheable != null && with(cacheable) {
+            canReuseRecordedBackdrop(recordingState, coords, bufferSize, opticalScale, size, fullBlurRadius)
+        }
+        val canReuse = sizeMatches && fingerprintMatches
+        if (!canReuse) {
+            effectScope.update(this, size, fullBlurRadius)
+            val recordScale = opticalScale
+            val backdrop = current.backdrop
+            layer.record(size = bufferSize) {
+                RenderPipelineDiagnostics.section(diagnosticSample, width = bufferSize.width, height = bufferSize.height) {
+                    if (recordScale != 1f) {
+                        scale(recordScale, recordScale, Offset.Zero) {
+                            with(backdrop) {
+                                drawBackdrop(density = effectScope, coordinates = coords, layerBlock = null)
+                            }
+                        }
+                    } else {
+                        with(backdrop) {
+                            drawBackdrop(density = effectScope, coordinates = coords, layerBlock = null)
+                        }
+                    }
+                }
+            }
+        }
+        if (!canReuse || effectChanged || cachedOutput.size != bufferSize || lastOutputEffect !== builtEffect) {
+            cachedOutput.record(size = bufferSize) {
+                drawLayer(layer)
+            }
+            lastOutputEffect = builtEffect
+        }
+
+        if (opticalScale != 1f) {
+            scale(1f / opticalScale, 1f / opticalScale, Offset.Zero) {
+                drawLayer(cachedOutput)
+            }
+        } else {
+            drawLayer(cachedOutput)
+        }
+
+        RenderPipelineDiagnostics.mark(diagnosticDraw, size.width.toInt(), size.height.toInt())
+        if (current.role != ChromeMaterialRole.Lens && weight > 0f) {
+            drawRect(if (current.dark) Color.White.copy(alpha = .010f) else Color.Black.copy(alpha = .035f))
+        }
+        val tint = current.surfaceTint()
+        if (tint.alpha > 0f) drawRect(tint)
+        drawContent()
+    }
+}
+
+private class ChromeBackdropEffectScopeBridge : ChromeClippedBackdropScope {
+    override var density: Float = 1f
+        private set
+    override var fontScale: Float = 1f
+        private set
+    override var contentSize: Size = Size.Zero
+        private set
+    override var apronPadding: Float = 0f
+        private set
+
+    fun update(drawScope: DrawScope, size: Size, pad: Float) {
+        density = drawScope.density
+        fontScale = drawScope.fontScale
+        contentSize = size
+        apronPadding = pad
+    }
 }

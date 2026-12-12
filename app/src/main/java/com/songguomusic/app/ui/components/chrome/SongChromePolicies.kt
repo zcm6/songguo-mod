@@ -136,15 +136,15 @@ else layout { measurable, constraints ->
     val root = rootDockProgress?.invoke()?.takeIf { it.isFinite() }?.coerceIn(0f, 1f)
         ?: if (rootDock) 1f else 0f
     val horizontal = if (root <= 0f) legacyHorizontal.roundToPx() else (legacyHorizontal.toPx() +
-        62.dp.toPx() * motion.horizontalProgress.coerceIn(0f, 1f) * root).toInt()
+        62.dp.toPx() * motion.horizontalProgress.coerceIn(0f, 1f) * root).roundToInt()
     val top = 8.dp.roundToPx()
     // Keep the expanded player a small, consistent distance above the dock;
     // both still converge to the existing compact row when progress reaches 1.
     val rootBottom = songChromeMiniBottomPadding(motion.verticalProgress).toPx()
     val bottom = when {
         root <= 0f -> legacyBottom.roundToPx()
-        root >= 1f -> rootBottom.toInt()
-        else -> lerp(legacyBottom.toPx(), rootBottom, root).toInt()
+        root >= 1f -> rootBottom.roundToInt()
+        else -> lerp(legacyBottom.toPx(), rootBottom, root).roundToInt()
     }
     val child = measurable.measure(constraints.offset(horizontal = -2 * horizontal, vertical = -top - bottom))
     layout(constraints.constrainWidth(child.width + 2 * horizontal), constraints.constrainHeight(child.height + top + bottom)) {

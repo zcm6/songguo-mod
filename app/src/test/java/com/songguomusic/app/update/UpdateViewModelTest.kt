@@ -42,8 +42,75 @@ class UpdateViewModelTest {
 
     private fun assertLatestVersion(result: UpdateCheckResult) {
         gateway.checkResult = { result }
+        viewModel.check(manual = true, showDialog = true)
+        assertEquals(UpdateUiState(hasCheckedOnce = true, dialogVisible = true, status = "当前已是最新版本"), state)
+    }
+
+    @Test
+    fun manualPanelCheckDoesNotRequireADialog() {
+        gateway.checkResult = { UpdateCheckResult.NotPublished }
         viewModel.check(manual = true)
-        assertEquals(UpdateUiState(dialogVisible = true, status = "当前已是最新版本"), state)
+        assertEquals(UpdateUiState(hasCheckedOnce = true, status = "当前已是最新版本"), state)
+    }
+
+    @Test
+    fun cachedApkAndFullNotesAreRestoredUntilReleaseDisappears() {
+        val notes = CompletableDeferred<String>()
+        gateway.cached = File("cached.apk")
+        gateway.notes = { version ->
+            assertEquals("1.0.36-mod1", version)
+            notes.await()
+        }
+        viewModel.check(manual = true)
+        assertTrue(state.readyToInstall)
+        assertTrue(state.loadingFullNotes)
+        assertEquals("摘要", state.effectiveReleaseNotes)
+        viewModel.openNotesDialog()
+        assertTrue(state.notesDialogVisible)
+        notes.complete("完整说明")
+        assertEquals("完整说明", state.effectiveReleaseNotes)
+        assertFalse(state.loadingFullNotes)
+        assertEquals(0, gateway.downloads)
+        assertLatestVersion(UpdateCheckResult.NotPublished)
+        viewModel.install { throw AssertionError("Withdrawn APK reached installer") }
+        assertEquals(0, gateway.preparations)
+    }
+
+    @Test
+    fun recheckWithoutVerifiedApkDropsOldFileAndAllowsRedownload() {
+        gateway.cached = File("cached.apk")
+        viewModel.check(manual = true)
+        assertTrue(state.readyToInstall)
+        gateway.cached = null
+        viewModel.check(manual = true)
+        assertFalse(state.readyToInstall)
+        viewModel.install { throw AssertionError("Stale APK reached installer") }
+        assertEquals(0, gateway.preparations)
+        viewModel.download()
+        assertTrue(state.readyToInstall)
+    }
+
+    @Test
+    fun notesFailureKeepsSummaryWithoutOfferingBackup() {
+        gateway.notes = { throw UpdateNetworkException("offline") }
+        viewModel.check(manual = true)
+        assertEquals("摘要", state.effectiveReleaseNotes)
+        assertFalse(state.loadingFullNotes)
+        assertNull(state.backupReason)
+        assertNull(state.error)
+    }
+
+    @Test
+    fun manualCheckQueuedDuringAutomaticThrottleStillRuns() {
+        val automatic = CompletableDeferred<UpdateCheckResult>()
+        gateway.checkResult = { manual ->
+            if (manual) UpdateCheckResult.UpToDate else automatic.await()
+        }
+        viewModel.check(manual = false)
+        viewModel.check(manual = true)
+        automatic.complete(UpdateCheckResult.Throttled)
+        assertEquals(listOf(false, true), gateway.checks)
+        assertEquals(UpdateUiState(hasCheckedOnce = true, status = "当前已是最新版本"), state)
     }
 
     @Test
@@ -51,7 +118,7 @@ class UpdateViewModelTest {
         gateway.checkResult = { throw UpdateNetworkException("offline") }
         viewModel.check(manual = true)
         assertFalse(state.checking)
-        assertEquals("GitHub 检查失败，可使用备用下载", state.error)
+        assertEquals("GitHub 检查失败，可使用蓝奏云下载", state.error)
         assertEquals(UpdateFallbackReason.CHECK_UNAVAILABLE, state.backupReason)
     }
 
@@ -171,19 +238,22 @@ class UpdateViewModelTest {
         private val available = UpdateCheckResult.Available(
             UpdateManifest(
                 schemaVersion = 1,
-                versionCode = 36,
-                versionName = "1.0.28-mod4",
+                versionCode = 41,
+                versionName = "1.0.36-mod1",
                 minSdk = 26,
                 packageName = "com.songguomusic.app.mod",
-                apkUrl = "$RELEASES_URL/download/v1.0.28-mod4/SONG-v1.0.28-mod4.apk",
+                apkUrl = "$RELEASES_URL/download/v1.0.36-mod1/SONG-v1.0.36-mod1.apk",
                 sizeBytes = 1024,
                 sha256 = "a".repeat(64),
                 signingCertificateSha256 = RELEASE_CERTIFICATE_SHA256,
-                releaseNotes = "",
+                releaseNotes = "摘要",
             ),
             installBlockReason = null,
         )
-        var checkResult: () -> UpdateCheckResult = { available }
+        val checks = mutableListOf<Boolean>()
+        var checkResult: suspend (Boolean) -> UpdateCheckResult = { available }
+        var cached: File? = null
+        var notes: suspend (String) -> String? = { null }
         var transfer: suspend ((Int) -> Unit) -> Unit = {}
         var prepare: () -> Intent = { throw AssertionError("Unexpected install") }
         var downloads = 0
@@ -191,9 +261,13 @@ class UpdateViewModelTest {
         var preparations = 0
 
         override suspend fun check(manual: Boolean): UpdateCheckResult {
-            assertTrue(manual)
-            return checkResult()
+            checks += manual
+            return checkResult(manual)
         }
+
+        override suspend fun verifiedDownloadOrNull(release: UpdateManifest): File? = cached
+
+        override suspend fun fetchReleaseNotesBody(versionName: String): String? = notes(versionName)
 
         override suspend fun download(release: UpdateManifest, onProgress: (Int) -> Unit): File {
             downloads++

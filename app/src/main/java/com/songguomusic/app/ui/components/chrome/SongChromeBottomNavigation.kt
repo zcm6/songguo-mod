@@ -20,6 +20,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
+import kotlin.math.roundToInt
 import com.songguomusic.app.ui.components.GlassIconButton
 import com.songguomusic.app.ui.components.MusicSourceAccountMark
 import com.songguomusic.app.ui.components.onboardingAnchor
@@ -108,7 +109,7 @@ internal fun SongChromeBottomNavigation(
         val circlePx = with(density) { 54.dp.roundToPx() }
         val expandedCirclePx = with(density) { SongChromeExpandedDockHeight.roundToPx() }
         val gapPx = with(density) { 8.dp.roundToPx() }
-        val diameterPx = { lerp(expandedCirclePx, circlePx, verticalCollapse().coerceIn(0f, 1f)) }
+        val diameterPx = { lerp(expandedCirclePx.toFloat(), circlePx.toFloat(), verticalCollapse().coerceIn(0f, 1f)).roundToInt() }
         val expandedWidth = (fullWidthPx - expandedCirclePx - gapPx).coerceAtLeast(circlePx)
         // Only the two visible glass surfaces own this observer. A full-width
         // observer here would hit-test the empty space over the compact player.
@@ -129,7 +130,7 @@ internal fun SongChromeBottomNavigation(
             layout(fullWidthPx, height) { child.place(0, 0) }
         }, verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.layout { measurable, _ ->
-                val width = lerp(expandedWidth, circlePx, collapse().coerceIn(0f, 1f))
+                val width = lerp(expandedWidth.toFloat(), circlePx.toFloat(), collapse().coerceIn(0f, 1f)).roundToInt()
                 val height = diameterPx()
                 val child = measurable.measure(Constraints.fixed(width, height))
                 layout(width, height) { child.place(0, 0) }
@@ -141,6 +142,7 @@ internal fun SongChromeBottomNavigation(
                     collapse = collapse,
                     verticalCollapse = verticalCollapse,
                     expandedWidthPx = expandedWidth,
+                    compactWidthPx = circlePx,
                     enabled = enabled,
                     selectionIsSettled = selectionIsSettled,
                     pagePosition = pagePosition,

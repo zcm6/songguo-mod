@@ -34,6 +34,7 @@ import com.songguomusic.app.data.model.*
 import com.songguomusic.app.data.remote.catalog.CatalogLoadException
 import com.songguomusic.app.data.remote.catalog.MusicCatalogRepository
 import com.songguomusic.app.data.remote.catalog.knownCatalogReferences
+import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.supportsSongComments
 import com.songguomusic.app.ui.components.GlassDialogPageHandoff
 import com.songguomusic.app.ui.components.GlassPanelInputHandoff
@@ -53,14 +54,20 @@ import kotlinx.coroutines.launch
 
 /** Opaque request-scoped handle; current geometry and pixels remain owned by the initiating control. */
 class CatalogReturnTarget internal constructor(
-    internal val anchor: () -> SurfaceAnchor?,
+    internal val anchor: (() -> SurfaceAnchor?)? = null,
     internal val menuHandoff: SurfaceHandoff? = null,
     internal val bodyBackdrop: CoverBackdrop? = null,
+    internal val onPageOpened: (() -> Unit)? = null,
 )
+
+/** The selected artist page takes geometry from the picker and retains the caller's commit callback. */
+internal fun CatalogReturnTarget?.artistPickerReturn(): CatalogReturnTarget =
+    CatalogReturnTarget(onPageOpened = this?.onPageOpened)
 
 data class CatalogNavigationActions(
     val openArtist: (CatalogArtist) -> Unit = {},
     val openAlbum: (CatalogAlbum) -> Unit = {},
+    val openPublicPlaylist: (PlatformPlaylist) -> Unit = {},
     val viewSongArtists: (Song, CatalogReturnTarget?) -> Unit = { _, _ -> },
     val viewSongAlbum: (Song, CatalogReturnTarget?) -> Unit = { _, _ -> },
     val viewSongComments: (Song) -> Unit = {},
@@ -105,6 +112,7 @@ fun rememberSourceCatalogNavigation(): CatalogNavigationActions {
         actions.copy(
             openArtist = { if (valid()) actions.openArtist(it) },
             openAlbum = { if (valid()) actions.openAlbum(it) },
+            openPublicPlaylist = { if (valid()) actions.openPublicPlaylist(it) },
             viewSongArtists = { song, returnTarget -> if (valid()) actions.viewSongArtists(song, returnTarget) },
             viewSongAlbum = { song, returnTarget -> if (valid()) actions.viewSongAlbum(song, returnTarget) },
             viewSongComments = { if (valid()) actions.viewSongComments(it) },
@@ -201,6 +209,7 @@ class CatalogEntryViewModel @Inject constructor(private val repository: MusicCat
 internal fun CatalogNavigationHost(
     onOpenArtist: (CatalogArtist) -> Unit,
     onOpenAlbum: (CatalogAlbum) -> Unit,
+    onOpenPublicPlaylist: (PlatformPlaylist) -> Unit,
     onPrepareSongOpen: (Song, Boolean, GlassDialogPageHandoff?, CatalogReturnTarget?) -> ((CatalogArtist?) -> Unit),
     routeKey: String?,
     entryKeyProvider: () -> String?,
@@ -215,6 +224,7 @@ internal fun CatalogNavigationHost(
 ) {
     val currentArtist by rememberUpdatedState(onOpenArtist)
     val currentAlbum by rememberUpdatedState(onOpenAlbum)
+    val currentPublicPlaylist by rememberUpdatedState(onOpenPublicPlaylist)
     val prepareSongOpen by rememberUpdatedState(onPrepareSongOpen)
     val currentEntryKey by rememberUpdatedState(entryKeyProvider)
     val currentDetail by rememberUpdatedState(currentDetailMatches)
@@ -226,7 +236,7 @@ internal fun CatalogNavigationHost(
     var pendingArtistOpen by remember { mutableStateOf<((CatalogArtist?) -> Unit)?>(null) }
     var artistMenuHandoff by remember { mutableStateOf<SurfaceHandoff?>(null) }
     var artistPickerBackdrop by remember { mutableStateOf<CoverBackdrop?>(null) }
-    var artistPickerInstance by remember { mutableStateOf<Any?>(null) }
+    var artistPickerInstance by remember { mutableStateOf<CatalogReturnTarget?>(null) }
     var artistPickerInput by remember { mutableStateOf(GlassPanelInputHandoff()) }
     var artistPickerPanel by remember { mutableStateOf<GlassPanelMotion?>(null) }
     val source = LocalSurfaceSource.current
@@ -237,6 +247,7 @@ internal fun CatalogNavigationHost(
         }
         artistMenuHandoff = null
         artistPickerBackdrop = null
+        artistPickerInstance = null
     }
     DisposableEffect(Unit) { onDispose { cancelArtistMenu() } }
     var commentsSong by remember { mutableStateOf<Song?>(null) }
@@ -281,6 +292,7 @@ internal fun CatalogNavigationHost(
             isCurrentDetail = { currentDetail(it) },
             openArtist = { currentArtist(it) },
             openAlbum = { currentAlbum(it) },
+            openPublicPlaylist = { currentPublicPlaylist(it) },
             viewSongArtists = artists@{ song, returnTarget ->
                 val owner = currentEntryKey()
                 val retained = artistPickerPanel
@@ -308,7 +320,7 @@ internal fun CatalogNavigationHost(
                     artistRequestOwner = null
                     return@artists
                 }
-                artistPickerInstance = Any()
+                artistPickerInstance = returnTarget.artistPickerReturn()
                 artistPickerInput = GlassPanelInputHandoff()
                 artistPickerPanel = null
                 artistMenuHandoff = menu
@@ -316,14 +328,16 @@ internal fun CatalogNavigationHost(
                 artistSourceHasPlaybackBar = currentHasSourcePlaybackBar(owner)
                 artistPickerBackdrop = returnTarget?.bodyBackdrop
                 val target = if (menu == null) returnTarget else CatalogReturnTarget(
-                    menu.returnAnchor ?: returnTarget?.anchor ?: source.recentAnchorReturnTarget(), menu, returnTarget?.bodyBackdrop)
+                    menu.returnAnchor ?: returnTarget?.anchor ?: source.recentAnchorReturnTarget(), menu,
+                    returnTarget?.bodyBackdrop, onPageOpened = returnTarget?.onPageOpened)
                 pendingArtistOpen = prepareSongOpen(song, false, null, target)
                 artistPicker.viewArtists(song)
             },
             viewSongAlbum = { song, returnTarget ->
                 val menu = source.claimHandoff()
                 val target = if (menu == null) returnTarget else CatalogReturnTarget(
-                    menu.returnAnchor ?: returnTarget?.anchor ?: source.recentAnchorReturnTarget(), menu, returnTarget?.bodyBackdrop)
+                    menu.returnAnchor ?: returnTarget?.anchor ?: source.recentAnchorReturnTarget(), menu,
+                    returnTarget?.bodyBackdrop, onPageOpened = returnTarget?.onPageOpened)
                 prepareSongOpen(song, true, null, target)(null)
             },
             viewSongComments = { if (it.supportsSongComments()) commentsSong = it },
@@ -339,6 +353,7 @@ internal fun CatalogNavigationHost(
             // Ownership transfers to the destination entry, not this resolver's cleanup.
             artistMenuHandoff = null
             artistPickerBackdrop = null
+            artistPickerInstance = null
             artistPicker.dismiss()
             artistRequestOwner = null
             open?.invoke(artist)
@@ -395,7 +410,6 @@ internal fun CatalogNavigationHost(
                     pendingArtistOpen = null
                     artistPicker.dismiss()
                     artistRequestOwner = null
-                    artistPickerInstance = null
                     artistPickerPanel = null
                     cancelArtistMenu()
                 }
@@ -412,9 +426,15 @@ internal fun CatalogNavigationHost(
                     artistRequestOwner == shownPickerOwner && artistRequestOwner == currentEntryKey() &&
                     artistPicker.state.value.artists.any { it.stableKey == artist.stableKey }) {
                     val single = artistPicker.state.value.singleArtist != null
-                    val open = if (single) pendingArtistOpen else prepareSongOpen(song, false, pickerHandoff, null)
+                    val open = if (single) pendingArtistOpen else prepareSongOpen(song, false, pickerHandoff, shownPickerInstance)
                     pendingArtistOpen = null
-                    if (single) { artistPicker.dismiss(); artistRequestOwner = null; artistMenuHandoff = null; artistPickerBackdrop = null }
+                    if (single) {
+                        artistPicker.dismiss()
+                        artistRequestOwner = null
+                        artistMenuHandoff = null
+                        artistPickerBackdrop = null
+                        artistPickerInstance = null
+                    }
                     open?.invoke(artist)
                 }
             })
@@ -425,9 +445,22 @@ internal fun CatalogNavigationHost(
     }
 }
 
+internal data class CatalogSongLinks(val artist: Boolean, val album: Boolean) {
+    val any: Boolean get() = artist || album
+}
+
+internal fun Song.catalogSongLinks(known: SongCatalogReferences = knownCatalogReferences()): CatalogSongLinks {
+    val canReadCredits = source != MusicSource.QISHUI || remoteId?.let(::isQishuiCatalogId) == true
+    return CatalogSongLinks(
+        artist = source.supportsArtistCatalog && (canReadCredits || known.artists.isNotEmpty()),
+        album = source.supportsAlbumCatalog && (canReadCredits || known.album != null),
+    )
+}
+
 /** Used by all account playlists and mixed-source saved lists. Playback permissions do not hide metadata. */
 @Composable
-fun CatalogSongMenuItems(song: Song, onDismiss: () -> Unit, includeComments: Boolean = true) {
+fun CatalogSongMenuItems(song: Song, onDismiss: () -> Unit, includeComments: Boolean = true,
+    preparePageReturn: (() -> (() -> Unit)?)? = null) {
     if (!song.source.supportsArtistCatalog) return
     val navigation = rememberSourceCatalogNavigation()
     val menuReturn = LocalGlassMenuReturnTarget.current
@@ -435,32 +468,35 @@ fun CatalogSongMenuItems(song: Song, onDismiss: () -> Unit, includeComments: Boo
     // Dropdown supplies its body-only capture here; never capture an ancestor
     // NavHost containing this picker or persist this live GraphicsLayer handle.
     val bodyBackdrop = LocalCoverBackdrop.current
-    // Capture this opening's callback value. A later menu opening must not retarget this request.
-    val returnTarget = remember(menuReturn, bodyBackdrop) {
-        menuReturn?.let { CatalogReturnTarget(it, bodyBackdrop = bodyBackdrop) }
+    fun openPage(open: (Song, CatalogReturnTarget?) -> Unit) {
+        val onPageOpened = preparePageReturn?.let { prepare -> prepare() ?: return }
+        val target = if (menuReturn == null && onPageOpened == null) null else
+            CatalogReturnTarget(menuReturn, bodyBackdrop = bodyBackdrop.takeIf { menuReturn != null }, onPageOpened = onPageOpened)
+        open(song, target)
     }
     val known = remember(song) { song.knownCatalogReferences() }
+    val links = remember(song, known) { song.catalogSongLinks(known) }
     val knownArtistsComplete = song.source != MusicSource.KUGOU ||
         song.platformData["catalog_artists_complete"] == "true"
     val sameArtist = knownArtistsComplete &&
         known.artists.singleOrNull()?.stableKey?.let(navigation.isCurrentDetail) == true
     val sameAlbum = known.album?.stableKey?.let(navigation.isCurrentDetail) == true
     if (includeComments) CatalogSongCommentsMenuItem(song, onDismiss)
-    DropdownMenuItem(
+    if (links.artist) DropdownMenuItem(
         // Keep the clicked row alive while resolution and the actual child expansion run.
         opensCatalogSurface = !sameArtist,
         text = { Text("查看歌手") }, leadingIcon = { Icon(Icons.Filled.Person, null) },
         onClick = {
             if (!retainMenu || sameArtist) onDismiss()
-            if (!sameArtist) navigation.viewSongArtists(song, returnTarget)
+            if (!sameArtist) openPage(navigation.viewSongArtists)
         },
     )
-    DropdownMenuItem(
+    if (links.album) DropdownMenuItem(
         opensCatalogSurface = !sameAlbum,
         text = { Text("查看专辑") }, leadingIcon = { Icon(Icons.Filled.Album, null) },
         onClick = {
             if (!retainMenu || sameAlbum) onDismiss()
-            if (!sameAlbum) navigation.viewSongAlbum(song, returnTarget)
+            if (!sameAlbum) openPage(navigation.viewSongAlbum)
         },
     )
 }
@@ -486,7 +522,8 @@ fun Modifier.catalogArtistLink(song: Song?): Modifier {
     val navigation = rememberSourceCatalogNavigation()
     val source = LocalSurfaceSource.current
     val bodyBackdrop = LocalPopupCoverBackdrop.current ?: LocalGlassBackgroundBackdrop.current
-    return if (song?.source?.supportsArtistCatalog == true) {
+    val artistLink = remember(song) { song?.catalogSongLinks()?.artist == true }
+    return if (song != null && artistLink) {
         surfaceReturnTarget("artist:${song.stableKey}").trackSurfaceSource(captureBounds = true)
             .clickable(role = Role.Button, onClickLabel = "查看歌手") {
                 // Semantic clicks have no DOWN sample; seed the same actual card before preparation.

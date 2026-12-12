@@ -130,7 +130,7 @@ internal fun <T, K : Any> ReorderableCardColumn(
     onMove: (Int, Int) -> Unit,
     modifier: Modifier = Modifier,
     dragWholeCard: Boolean = false,
-    autoScrollCompensation: Float = 0f,
+    autoScrollCompensation: () -> Float = { 0f },
     onDragPositionInWindow: (Float) -> Unit = {},
     reorderEnabled: Boolean = true,
     dragHandleOnDown: Boolean = false,
@@ -207,7 +207,7 @@ internal fun <T, K : Any> ReorderableCardColumn(
     fun leftOf(session: CardDrag<K>) = session.startLeft + session.pointer.x - session.startPointer.x
 
     fun topOf(session: CardDrag<K>, clampToSlots: Boolean = !freeDrag): Float {
-        val top = session.startTop + session.pointer.y - session.startPointer.y + latestScroll - session.startScroll
+        val top = session.startTop + session.pointer.y - session.startPointer.y + latestScroll() - session.startScroll
         if (!clampToSlots) return top
         val totalHeight = baseSlots.values.maxOfOrNull { it.top + it.height } ?: 0f
         val maxTop = (totalHeight - (heights[session.key] ?: 0)).coerceAtLeast(0f)
@@ -283,10 +283,14 @@ internal fun <T, K : Any> ReorderableCardColumn(
     }
 
     // A stationary finger at the screen edge must still advance through slots as the page scrolls.
-    LaunchedEffect(autoScrollCompensation) {
-        drag?.takeIf { it.releaseTop == null }?.let {
-            drag = updateTarget(it)
-            releaseMotion.sample(topOf(it) - latestScroll, SystemClock.uptimeMillis())
+    val draggingCard = drag?.releaseTop == null && drag != null
+    LaunchedEffect(draggingCard) {
+        if (!draggingCard) return@LaunchedEffect
+        snapshotFlow { latestScroll() }.collect { scroll ->
+            drag?.takeIf { it.releaseTop == null }?.let {
+                drag = updateTarget(it)
+                releaseMotion.sample(topOf(it) - scroll, SystemClock.uptimeMillis())
+            }
         }
     }
     LaunchedEffect(keys, reorderEnabled) {
@@ -356,9 +360,10 @@ internal fun <T, K : Any> ReorderableCardColumn(
                     if (canStart) {
                         val from = caughtIndex ?: index
                         val left = if (!horizontalStarted.value && releaseLeft != null) releaseLeft else horizontal?.value ?: 0f
-                        drag = CardDrag(sessionOwner.begin(), id, latestKeys, from, from, top, left, point, point, latestScroll,
+                        val currentScroll = latestScroll()
+                        drag = CardDrag(sessionOwner.begin(), id, latestKeys, from, from, top, left, point, point, currentScroll,
                             lift.takeIf { freeDrag })
-                        releaseMotion.begin(top - latestScroll, (heights[id] ?: 0).toFloat(), SystemClock.uptimeMillis())
+                        releaseMotion.begin(top - currentScroll, (heights[id] ?: 0).toFloat(), SystemClock.uptimeMillis())
                         if (!catching) {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             latestStart?.invoke()
@@ -373,7 +378,7 @@ internal fun <T, K : Any> ReorderableCardColumn(
                             (point - it.startPointer).getDistance() >= touchSlop
                         val updated = updateTarget(it.copy(pointer = point, dropActivated = dropActivated))
                         drag = updated
-                        releaseMotion.sample(topOf(updated) - latestScroll, SystemClock.uptimeMillis())
+                        releaseMotion.sample(topOf(updated) - latestScroll(), SystemClock.uptimeMillis())
                         publishPoint(point)
                     }
                 })

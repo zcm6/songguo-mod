@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.neteaseServiceId
 import com.songguomusic.app.data.plugins.MusicPluginRepository
 import com.songguomusic.app.data.plugins.PluginAppRepository
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
@@ -11,10 +12,12 @@ import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.repository.CreateAndCollectOperation
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -40,49 +43,62 @@ class CloudPlaylistCreationViewModel @Inject constructor(
             )
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
-    // The dialog's saved operation id survives activity recreation; an in-flight cloud write
-    // stays owned by this ViewModel instead of being re-posted when Compose mounts again.
+
     private val operations = mutableMapOf<String, CreateAndCollectOperation<CreatedCollection>>()
-    internal fun operation(id: String, song: Song) = operations.getOrPut(id) {
+
+    internal fun operation(id: String, song: Song, expectedOwner: String, restoredSubmission: Boolean) = operations.getOrPut(id) {
         require(canCreateCloudPlaylist(song.source))
-        var pluginOwner: String? = null
-        var pluginScope: String? = null
-        CreateAndCollectOperation(
-            account = {
-                if (song.source == MusicSource.PLUGIN) {
-                    val source = pluginApp.source(checkNotNull(song.pluginId))
-                    if (source.accountId.isNullOrBlank() && "signIn" in source.capabilities) null
-                    else platforms.pluginSongAccountOwner(song)?.also { currentOwner ->
-                        if (pluginOwner == null) {
-                            pluginOwner = currentOwner
-                            pluginScope = source.scope
-                        }
+        val neteaseId = song.neteaseServiceId()
+        CreateAndCollectOperation<CreatedCollection>(
+            expectedOwner = expectedOwner,
+            account = { currentOwner(song) },
+            validationError = if (song.source == MusicSource.NETEASE && neteaseId == null) "缺少有效的网易云歌曲标识" else null,
+            restoredSubmission = restoredSubmission,
+            create = { name, owner, confirmed ->
+                when (song.source) {
+                    MusicSource.PLUGIN -> {
+                        val source = pluginApp.source(checkNotNull(song.pluginId))
+                        check(platforms.pluginSongAccountOwner(song) == owner) { "音源账号已变化，请重新打开" }
+                        val created = pluginApp.createPlaylist(source.id, name, expectedScope = source.scope)
+                        confirmed(CreatedCollection(created.id, created))
                     }
-                } else if (song.source == MusicSource.NETEASE) netease.session.first()?.profile?.userId?.toString()
-                else platforms.session(song.source).first()?.takeIf { it.loggedIn }?.userId
-            },
-            create = { name, confirmed ->
-                if (song.source == MusicSource.PLUGIN) {
-                    check(platforms.pluginSongAccountOwner(song) == pluginOwner) { "音源账号已变化，请重新打开" }
-                    val created = pluginApp.createPlaylist(checkNotNull(song.pluginId), name, expectedScope = checkNotNull(pluginScope))
-                    confirmed(CreatedCollection(created.id, created))
-                } else if (song.source == MusicSource.NETEASE) netease.createPlaylist(name) { confirmed(CreatedCollection(it.id.toString())) }
-                else platforms.createPlaylist(song.source, name) { confirmed(CreatedCollection(it.id, it)) }
-                Unit
-            },
-            add = { target ->
-                if (song.source == MusicSource.NETEASE) {
-                    netease.addSongToPlaylist(target.id.toLong(), song.remoteId?.toLongOrNull() ?: song.id, song)
-                    // Populate the confirmed new playlist's artwork/count as well as its contents.
-                    runCatching { netease.loadPlaylistSongs(target.id.toLong(), forceRefresh = true) }
-                } else {
-                    platforms.addToPlaylist(checkNotNull(target.platform), song, expectedOwner = pluginOwner)
-                    runCatching { platforms.loadPlaylists(song.source, forceRefresh = true, pluginId = song.pluginId) }
+                    MusicSource.NETEASE -> netease.createPlaylist(name, expectedOwner = owner) { confirmed(CreatedCollection(it.id.toString())) }
+                    else -> platforms.createPlaylist(song.source, name, expectedOwner = owner) { confirmed(CreatedCollection(it.id, it)) }
                 }
-                Unit
+            },
+            add = { target, owner ->
+                if (song.source == MusicSource.NETEASE) {
+                    check(netease.addSongToPlaylistConfirmed(target.id.toLong(), checkNotNull(neteaseId), song, expectedOwner = owner))
+                } else {
+                    platforms.addToPlaylist(checkNotNull(target.platform), song, expectedOwner = owner)
+                }
+                // The mutation is confirmed. A catalogue refresh only supplies the updated count and artwork.
+                try {
+                    if (song.source == MusicSource.NETEASE) {
+                        netease.loadPlaylistSongs(target.id.toLong(), forceRefresh = true, expectedOwner = owner)
+                    } else if (currentOwner(song) == owner) {
+                        platforms.loadPlaylists(song.source, forceRefresh = true, pluginId = song.pluginId)
+                    }
+                } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
+                }
             },
         )
     }
-    internal fun submit(id: String, song: Song, name: String) { viewModelScope.launch { operation(id, song).submit(name) } }
-    internal fun forget(id: String) { if (operations[id]?.state?.value?.busy != true) operations.remove(id) }
+
+    private suspend fun currentOwner(song: Song): String? = when (song.source) {
+        MusicSource.NETEASE -> netease.session.first()?.profile?.userId?.toString()
+        MusicSource.PLUGIN -> {
+            val source = pluginApp.source(checkNotNull(song.pluginId))
+            if (source.accountId.isNullOrBlank() && "signIn" in source.capabilities) null else platforms.pluginSongAccountOwner(song)
+        }
+        else -> platforms.session(song.source).first()?.takeIf { it.loggedIn }?.userId
+    }
+
+    internal fun submit(id: String, name: String) {
+        val operation = operations[id] ?: return
+        viewModelScope.launch { operation.submit(name) }
+    }
+
+    internal fun forget(id: String) { operations.remove(id) }
 }

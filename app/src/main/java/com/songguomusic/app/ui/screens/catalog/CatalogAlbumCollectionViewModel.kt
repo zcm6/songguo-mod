@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.songguomusic.app.data.model.CatalogAlbum
 import com.songguomusic.app.data.remote.catalog.AlbumCollectionRepository
 import com.songguomusic.app.data.remote.catalog.CatalogLoadException
+import com.songguomusic.app.ui.components.AppNoticeCenter
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
@@ -63,7 +64,10 @@ class CatalogAlbumCollectionViewModel @Inject constructor(
                         if (current(request, target, owner)) {
                             val message = safeMessage(error, "暂时无法读取专辑收藏状态，点击重试")
                             mutableState.update { it.copy(collected = null, checking = false, error = message) }
-                            if (binding.revision > 0) mutableNotice.value = message
+                            if (binding.revision > 0) {
+                                mutableNotice.value = message
+                                AppNoticeCenter.post(message, failure = true)
+                            }
                         }
                     }
                 }
@@ -84,7 +88,9 @@ class CatalogAlbumCollectionViewModel @Inject constructor(
         if (target.stableKey != expectedAlbumKey || before.albumKey != expectedAlbumKey ||
             before.checking || mutation != null) return
         val owner = before.owner ?: run {
-            mutableNotice.value = "请先在音乐库登录${target.source.displayName}，再同步专辑收藏"
+            val message = "请先在音乐库登录${target.source.displayName}，再同步专辑收藏"
+            mutableNotice.value = message
+            AppNoticeCenter.post(message, failure = true)
             refresh.value++
             return
         }
@@ -102,7 +108,9 @@ class CatalogAlbumCollectionViewModel @Inject constructor(
                 repository.setCollected(target, desired, owner)
                 if (current(request, target, owner)) {
                     mutableState.update { it.copy(collected = desired, checking = false, error = null) }
-                    mutableNotice.value = if (desired) "已收藏到${target.source.displayName}的专辑" else "已取消${target.source.displayName}专辑收藏"
+                    val message = if (desired) "已收藏到${target.source.displayName}的专辑" else "已取消${target.source.displayName}专辑收藏"
+                    mutableNotice.value = message
+                    AppNoticeCenter.post(message)
                 }
             } catch (cancelled: CancellationException) {
                 if (current(request, target, owner)) mutableState.update {
@@ -114,6 +122,7 @@ class CatalogAlbumCollectionViewModel @Inject constructor(
                     val message = safeMessage(error, "操作结果尚未确认，请重新读取收藏状态")
                     mutableState.update { it.copy(collected = null, checking = false, error = message) }
                     mutableNotice.value = message
+                    AppNoticeCenter.post(message, failure = true)
                 }
             } finally {
                 if (mutation === token) {

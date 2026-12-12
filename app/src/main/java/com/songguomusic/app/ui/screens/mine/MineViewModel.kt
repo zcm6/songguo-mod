@@ -24,12 +24,16 @@ import com.songguomusic.app.data.remote.PlatformQrLoginTicket
 import com.songguomusic.app.data.remote.PlatformQrLoginType
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.PlatformSession
+import com.songguomusic.app.data.remote.QishuiLibraryCollectionState
+import com.songguomusic.app.data.remote.QishuiVerificationException
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.LibraryCategory
 import com.songguomusic.app.data.plugins.PluginAppRepository
 import com.songguomusic.app.ui.VisibilityWorkGate
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -44,6 +48,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -80,8 +85,11 @@ class MineViewModel @Inject constructor(
     private enum class AccountWork(val catalog: MusicSource? = null, val profile: MusicSource? = null) {
         NETEASE_SESSION, NETEASE_PLAYLISTS(catalog = MusicSource.NETEASE), NETEASE_LIKES,
         QQ_PLAYLISTS(catalog = MusicSource.QQ), KUGOU_PLAYLISTS(catalog = MusicSource.KUGOU),
-        QISHUI_PLAYLISTS(catalog = MusicSource.QISHUI), QQ_PROFILE(profile = MusicSource.QQ),
+        QISHUI_PLAYLISTS(catalog = MusicSource.QISHUI), QISHUI_COLLECTION(catalog = MusicSource.QISHUI),
+        BODIAN_PLAYLISTS(catalog = MusicSource.BODIAN),
+        QQ_PROFILE(profile = MusicSource.QQ),
         KUGOU_PROFILE(profile = MusicSource.KUGOU), QISHUI_PROFILE(profile = MusicSource.QISHUI),
+        BODIAN_PROFILE(profile = MusicSource.BODIAN),
     }
 
     private val visibilityWork = VisibilityWorkGate<AccountWork>()
@@ -89,6 +97,7 @@ class MineViewModel @Inject constructor(
     private var accountSurfaceActive = false
     private val platformRefreshJobs = mutableMapOf<MusicSource, Job>()
     private val platformProfileJobs = mutableMapOf<MusicSource, Job>()
+    private var qishuiCollectionJob: Job? = null
     private val platformRefreshGenerations = mutableMapOf<MusicSource, Long>()
     private var cloudRefreshGeneration = 0L
     private var neteaseValidationJob: Job? = null
@@ -110,21 +119,25 @@ class MineViewModel @Inject constructor(
         platformAccountRepository.catalogRefreshState(MusicSource.QQ),
         platformAccountRepository.catalogRefreshState(MusicSource.KUGOU),
         platformAccountRepository.catalogRefreshState(MusicSource.QISHUI),
-    ) { netease, qq, kugou, qishui ->
+        platformAccountRepository.catalogRefreshState(MusicSource.BODIAN),
+    ) { netease, qq, kugou, qishui, bodian ->
         mapOf(MusicSource.NETEASE to netease, MusicSource.QQ to qq,
-            MusicSource.KUGOU to kugou, MusicSource.QISHUI to qishui)
+            MusicSource.KUGOU to kugou, MusicSource.QISHUI to qishui, MusicSource.BODIAN to bodian)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(60_000L), emptyMap())
 
     val playlists: StateFlow<List<PlaylistEntity>> = playlistRepository.playlists
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    val favoriteCount: StateFlow<Int> = playlistRepository.favoriteIds
-        .map { it.size }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
-
-    val localPlaylistSongCounts: StateFlow<Map<Long, Int>> = playlistRepository.playlistSongCounts
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
-    val localSongCount = MutableStateFlow(0)
+    private val mutableLocalMusic = MutableStateFlow(LocalMusicReadState())
+    internal val localMusic: StateFlow<LocalMusicReadState> = mutableLocalMusic
+    private var localMusicJob: Job? = null
+    internal val localPlaylistSongCounts: StateFlow<LocalPlaylistCounts?> = combine(
+        localMusic.map { it.directory }.distinctUntilChanged(),
+        playlistRepository.favoriteIdsForUi,
+        playlistRepository.playlistMemberships,
+    ) { directory, favorites, memberships ->
+        directory?.let { LocalPlaylistCounts(it, readableLocalPlaylistCounts(it.songIds, favorites, memberships)) }
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     val neteaseSession: StateFlow<NeteaseSession?> = neteaseAccountRepository.session
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -138,6 +151,8 @@ class MineViewModel @Inject constructor(
     val loginStatus = MutableStateFlow("")
     val platformQrTicket = MutableStateFlow<PlatformQrLoginTicket?>(null)
     val platformQrStatus = MutableStateFlow("")
+    internal val qishuiVerification = platformQrLoginRepository.qishuiVerification
+    internal val qishuiQrRetryRequired = MutableStateFlow(false)
     val platformPlaylists = MutableStateFlow<Map<MusicSource, List<PlatformPlaylist>>>(emptyMap())
     val platformPlaylistLoading = MutableStateFlow<Set<MusicSource>>(emptySet())
     val notice = MutableStateFlow<String?>(null)
@@ -152,6 +167,10 @@ class MineViewModel @Inject constructor(
     private var savedKugouJob: Job? = null
     val qishuiSession: StateFlow<PlatformSession?> = platformAccountRepository.session(MusicSource.QISHUI)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val bodianSession: StateFlow<PlatformSession?> = platformAccountRepository.session(MusicSource.BODIAN)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    internal val qishuiLibraryCollection: StateFlow<QishuiLibraryCollectionState?> = platformAccountRepository.qishuiLibraryCollection
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(60_000L), null)
     private var loginPollingJob: Job? = null
     private var platformQrPollingJob: Job? = null
     private var cloudRefreshJob: Job? = null
@@ -259,22 +278,37 @@ class MineViewModel @Inject constructor(
                     }
             }
         }
+        viewModelScope.launch {
+            qishuiSession.map { session -> session?.takeIf { it.hasQishuiLibraryIdentity() }?.let {
+                it.userId to it.credentialGeneration
+            } }.distinctUntilChanged().collectLatest { identity ->
+                qishuiCollectionJob?.cancel()
+                visibilityWork.cancel(AccountWork.QISHUI_COLLECTION)
+                if (identity != null) {
+                    runCatching { platformAccountRepository.restoreQishuiLibraryCollection() }
+                        .onFailure { if (it is CancellationException) throw it }
+                    requestAccountWork(AccountWork.QISHUI_COLLECTION)
+                }
+            }
+        }
         listOf(
             MusicSource.QQ to qqSession,
             MusicSource.KUGOU to kugouSession,
             MusicSource.QISHUI to qishuiSession,
+            MusicSource.BODIAN to bodianSession,
         ).forEach { (source, sessionFlow) ->
             viewModelScope.launch {
-                sessionFlow.map { it?.takeIf(PlatformSession::loggedIn)?.userId }
-                    .distinctUntilChanged().collectLatest { accountId ->
+                sessionFlow.map { session -> session?.takeIf(PlatformSession::loggedIn)?.let {
+                    if (source == MusicSource.QISHUI) it.credentialGeneration else it.userId
+                } }.distinctUntilChanged().collectLatest { identity ->
                         platformRefreshJobs[source]?.cancel()
                         platformProfileJobs[source]?.cancel()
                         val work = platformAccountWork(source)
                         val profile = AccountWork.entries.first { it.profile == source }
                         visibilityWork.cancel(work)
                         visibilityWork.cancel(profile)
-                        if (accountId == null) {
-                            platformPlaylists.value = platformPlaylists.value - source
+                        if (identity == null) {
+                            if (source != MusicSource.QISHUI) platformPlaylists.value = platformPlaylists.value - source
                         } else {
                             runCatching { platformAccountRepository.restoreCachedPlaylists(source) }
                                 .onFailure { if (it is CancellationException) throw it }
@@ -404,9 +438,10 @@ class MineViewModel @Inject constructor(
                         .onFailure { if (it is CancellationException) throw it }
                 }
             }
-            AccountWork.QQ_PLAYLISTS, AccountWork.KUGOU_PLAYLISTS, AccountWork.QISHUI_PLAYLISTS ->
+            AccountWork.QQ_PLAYLISTS, AccountWork.KUGOU_PLAYLISTS, AccountWork.QISHUI_PLAYLISTS, AccountWork.BODIAN_PLAYLISTS ->
                 refreshPlatformPlaylists(checkNotNull(work.catalog), forceRefresh = false, refreshProfile = false)
-            AccountWork.QQ_PROFILE, AccountWork.KUGOU_PROFILE, AccountWork.QISHUI_PROFILE ->
+            AccountWork.QISHUI_COLLECTION -> refreshQishuiCollection(forceRefresh = false)
+            AccountWork.QQ_PROFILE, AccountWork.KUGOU_PROFILE, AccountWork.QISHUI_PROFILE, AccountWork.BODIAN_PROFILE ->
                 refreshPlatformProfile(checkNotNull(work.profile))
         }
     }
@@ -415,6 +450,7 @@ class MineViewModel @Inject constructor(
         MusicSource.QQ -> AccountWork.QQ_PLAYLISTS
         MusicSource.KUGOU -> AccountWork.KUGOU_PLAYLISTS
         MusicSource.QISHUI -> AccountWork.QISHUI_PLAYLISTS
+        MusicSource.BODIAN -> AccountWork.BODIAN_PLAYLISTS
         else -> error("Unsupported account refresh source")
     }
 
@@ -430,11 +466,13 @@ class MineViewModel @Inject constructor(
                     MusicSource.NETEASE -> {
                         neteasePlaylists.value = neteaseAccountRepository.createPlaylist(name)
                     }
-                    MusicSource.QQ, MusicSource.KUGOU -> {
+                    MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> {
                         val updated = platformAccountRepository.createPlaylist(source, name)
-                        platformPlaylists.value = platformPlaylists.value + (source to updated)
+                        if (source != MusicSource.QISHUI) {
+                            platformPlaylists.value = platformPlaylists.value + (source to updated)
+                        }
                     }
-                    MusicSource.QISHUI, MusicSource.SPOTIFY, MusicSource.PLUGIN -> {
+                    MusicSource.SPOTIFY, MusicSource.PLUGIN -> {
                         error("${source.displayName}暂不支持在应用内创建歌单")
                     }
                 }
@@ -546,6 +584,7 @@ class MineViewModel @Inject constructor(
         delay(500L)
         while (currentCoroutineContext().isActive) {
             platformAccountRepository.maintainKugouConceptBenefit()
+            platformAccountRepository.maintainBodianDailyCheckIn()
             val now = ZonedDateTime.now(zone)
             val nextDay = now.toLocalDate().plusDays(1).atStartOfDay(zone)
             delay(Duration.between(now, nextDay).toMillis().coerceIn(1L, 20 * 60_000L))
@@ -556,12 +595,27 @@ class MineViewModel @Inject constructor(
         platformQrPollingJob?.cancel()
         platformQrLoginRepository.discard(platformQrTicket.value)
         platformQrTicket.value = null
+        qishuiQrRetryRequired.value = false
+        platformQrStatus.value = "正在生成二维码…"
         platformQrPollingJob = viewModelScope.launch {
-            platformQrStatus.value = "正在生成二维码…"
+            fun stopAttempt(message: String, ticket: PlatformQrLoginTicket? = null) {
+                platformQrLoginRepository.discard(ticket)
+                if (type == PlatformQrLoginType.QISHUI) {
+                    platformQrTicket.value = null
+                    qishuiQrRetryRequired.value = true
+                }
+                platformQrStatus.value = message
+            }
             val ticket = runCatching { platformQrLoginRepository.create(type) }.getOrElse {
-                platformQrStatus.value = it.message ?: "二维码生成失败，请检查网络"
+                currentCoroutineContext().ensureActive()
+                stopAttempt(when {
+                    it is QishuiVerificationException -> it.userMessage
+                    type == PlatformQrLoginType.QISHUI -> "汽水二维码生成失败，请检查网络或系统 WebView 后刷新"
+                    else -> it.message ?: "二维码生成失败，请检查网络"
+                })
                 return@launch
             }
+            currentCoroutineContext().ensureActive()
             platformQrTicket.value = ticket
             platformQrStatus.value = when (type) {
                 PlatformQrLoginType.QQ -> "请使用手机 QQ 扫码"
@@ -569,17 +623,27 @@ class MineViewModel @Inject constructor(
                 PlatformQrLoginType.KUGOU -> "请使用酷狗音乐扫码"
                 PlatformQrLoginType.KUGOU_CONCEPT -> "请使用酷狗概念版扫码"
                 PlatformQrLoginType.QISHUI -> "请使用汽水音乐扫码并确认"
+                PlatformQrLoginType.BODIAN -> "请使用波点音乐扫码并确认"
             }
-            // Qishui applies account/IP throttling to repeated Passport checks. Use the current
-            // conservative cadence so an untouched QR does not consume the scan-time allowance.
-            var nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 6_000L else 2_000L
+            // Keep the same Passport session while the user confirms in the Qishui app.
+            var nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 2_500L else 2_000L
             while (System.currentTimeMillis() < ticket.expiresAt) {
                 delay(nextPollDelay)
-                when (val result = runCatching { platformQrLoginRepository.check(ticket) }
-                    .getOrElse { PlatformQrLoginResult.Failed(it.message ?: "网络异常，正在重试…") }) {
+                val result = runCatching { platformQrLoginRepository.check(ticket) }
+                    .getOrElse {
+                        currentCoroutineContext().ensureActive()
+                        if (it is QishuiVerificationException) {
+                            PlatformQrLoginResult.Failed(it.userMessage, retryable = false)
+                        } else {
+                            PlatformQrLoginResult.Failed(if (type == PlatformQrLoginType.QISHUI)
+                                "汽水登录暂未确认，正在重试…" else it.message ?: "网络异常，正在重试…")
+                        }
+                    }
+                currentCoroutineContext().ensureActive()
+                when (result) {
                     PlatformQrLoginResult.Waiting -> {
                         platformQrStatus.value = "等待扫码…"
-                        nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 10_000L else 2_000L
+                        nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 3_000L else 2_000L
                     }
                     PlatformQrLoginResult.Scanned -> {
                         platformQrStatus.value = when (type) {
@@ -588,11 +652,12 @@ class MineViewModel @Inject constructor(
                             PlatformQrLoginType.KUGOU -> "已扫码，请在酷狗音乐中确认"
                             PlatformQrLoginType.KUGOU_CONCEPT -> "已扫码，请在酷狗概念版中确认"
                             PlatformQrLoginType.QISHUI -> "已扫码，请在汽水音乐中确认"
+                            PlatformQrLoginType.BODIAN -> "已扫码，请在波点音乐中确认"
                         }
                         nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 2_400L else 2_000L
                     }
                     PlatformQrLoginResult.Expired -> {
-                        platformQrStatus.value = "二维码已过期，请刷新"
+                        stopAttempt("二维码已过期，请刷新", ticket)
                         return@launch
                     }
                     is PlatformQrLoginResult.Success -> {
@@ -602,16 +667,16 @@ class MineViewModel @Inject constructor(
                         return@launch
                     }
                     is PlatformQrLoginResult.Failed -> {
-                        platformQrStatus.value = result.message
-                        nextPollDelay = when {
-                            type != PlatformQrLoginType.QISHUI -> 2_000L
-                            "限流" in result.message || "频繁" in result.message -> 90_000L
-                            else -> 12_000L
+                        if (!result.retryable) {
+                            stopAttempt(result.message, ticket)
+                            return@launch
                         }
+                        platformQrStatus.value = result.message
+                        nextPollDelay = if (type == PlatformQrLoginType.QISHUI) 5_000L else 2_000L
                     }
                 }
             }
-            platformQrStatus.value = "二维码已过期，请刷新"
+            stopAttempt("二维码已过期，请刷新", ticket)
         }
     }
 
@@ -621,6 +686,12 @@ class MineViewModel @Inject constructor(
         platformQrLoginRepository.discard(platformQrTicket.value)
         platformQrTicket.value = null
         platformQrStatus.value = ""
+        qishuiQrRetryRequired.value = false
+    }
+
+    override fun onCleared() {
+        cancelPlatformQrLogin()
+        super.onCleared()
     }
 
     fun refreshCloudPlaylists() {
@@ -664,6 +735,21 @@ class MineViewModel @Inject constructor(
         refreshPlatformPlaylists(source, forceRefresh = true)
     }
 
+    private fun refreshQishuiCollection(forceRefresh: Boolean) {
+        if (qishuiSession.value?.hasQishuiLibraryIdentity() != true || !forceRefresh && qishuiCollectionJob?.isActive == true) return
+        qishuiCollectionJob?.cancel()
+        qishuiCollectionJob = viewModelScope.launch {
+            try {
+                platformAccountRepository.loadQishuiLibraryCollection(forceRefresh)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                // The collection flow retains its own rows and publishes its failure independently of playlists.
+                Log.w("MineViewModel", "Qishui collection refresh failed (${error::class.java.simpleName})")
+            }
+        }
+    }
+
     private fun refreshPlatformProfile(source: MusicSource) {
         if (platformProfileJobs[source]?.isActive == true) return
         platformProfileJobs[source] = viewModelScope.launch {
@@ -673,7 +759,8 @@ class MineViewModel @Inject constructor(
     }
 
     private fun refreshPlatformPlaylists(source: MusicSource, forceRefresh: Boolean, refreshProfile: Boolean = true) {
-        if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI)) return
+        if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN)) return
+        if (source == MusicSource.QISHUI && refreshProfile) refreshQishuiCollection(forceRefresh)
         if (!forceRefresh && platformRefreshJobs[source]?.isActive == true) return
         val generation = (platformRefreshGenerations[source] ?: 0L) + 1L
         platformRefreshGenerations[source] = generation
@@ -687,7 +774,8 @@ class MineViewModel @Inject constructor(
                 runCatching { platformAccountRepository.loadPlaylists(source, forceRefresh) }
                     .onSuccess {
                         ensureActive()
-                        platformPlaylists.value = platformPlaylists.value + (source to it)
+                        // Qishui publishes through its credential-checked catalogue, including empty results.
+                        if (source != MusicSource.QISHUI) platformPlaylists.value = platformPlaylists.value + (source to it)
                     }
                     .onFailure {
                         if (it is CancellationException) throw it
@@ -723,8 +811,36 @@ class MineViewModel @Inject constructor(
         }
     }
 
-    fun refreshLocalSongCount(): Job = viewModelScope.launch {
-        localSongCount.value = runCatching { musicRepository.loadSongs().size }.getOrDefault(0)
+    internal fun refreshLocalLibrary(force: Boolean = false) {
+        if (!musicRepository.canReadSongs) {
+            localMusicJob?.cancel()
+            musicRepository.invalidate()
+            mutableLocalMusic.value = LocalMusicReadState(LocalMusicReadStatus.PERMISSION_REQUIRED)
+            return
+        }
+        if (localMusicJob?.isActive == true && localMusic.value.status == LocalMusicReadStatus.LOADING && !force) return
+        localMusicJob?.cancel()
+        mutableLocalMusic.value = LocalMusicReadState(LocalMusicReadStatus.LOADING, localMusic.value.directory)
+        localMusicJob = viewModelScope.launch {
+            musicRepository.observeSongs(forceRefresh = force).collectLatest { result ->
+                val previous = localMusic.value.directory
+                try {
+                    val songs = result.getOrThrow()
+                    val directory = previous?.takeIf { it.songs === songs } ?: withContext(Dispatchers.Default) {
+                        LocalMusicDirectory(songs)
+                    }
+                    mutableLocalMusic.value = if (musicRepository.canReadSongs) {
+                        LocalMusicReadState(LocalMusicReadStatus.READY, directory)
+                    } else LocalMusicReadState(LocalMusicReadStatus.PERMISSION_REQUIRED)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    mutableLocalMusic.value = if (musicRepository.canReadSongs) {
+                        LocalMusicReadState(LocalMusicReadStatus.UNAVAILABLE, previous)
+                    } else LocalMusicReadState(LocalMusicReadStatus.PERMISSION_REQUIRED)
+                }
+            }
+        }
     }
 
     fun logoutNetease() {
@@ -738,7 +854,7 @@ class MineViewModel @Inject constructor(
     fun logoutPlatform(source: MusicSource) {
         viewModelScope.launch {
             platformAccountRepository.logout(source)
-            platformPlaylists.value = platformPlaylists.value - source
+            if (source != MusicSource.QISHUI) platformPlaylists.value = platformPlaylists.value - source
             notice.value = "已退出${source.displayName}"
         }
     }

@@ -3,6 +3,7 @@ package com.songguomusic.app.data.model
 import android.content.ContentUris
 import android.net.Uri
 import android.provider.MediaStore
+import com.songguomusic.app.data.cache.hasQqFavoriteIdentity
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 
@@ -14,6 +15,7 @@ enum class MusicSource {
     KUGOU,
     SPOTIFY,
     QISHUI,
+    BODIAN,
     PLUGIN,
     ;
 
@@ -25,11 +27,12 @@ enum class MusicSource {
             KUGOU -> "酷狗音乐"
             SPOTIFY -> "Spotify"
             QISHUI -> "汽水音乐"
+            BODIAN -> "波点音乐"
             PLUGIN -> "插件"
         }
 
     companion object {
-        val onlineSearchSources = listOf(NETEASE, QQ, KUGOU, QISHUI, PLUGIN)
+        val onlineSearchSources = listOf(NETEASE, QQ, KUGOU, QISHUI, BODIAN, PLUGIN)
     }
 }
 
@@ -40,7 +43,7 @@ val MusicSource.accountWriteTarget: AccountWriteTarget
     get() = when (this) {
         MusicSource.LOCAL -> AccountWriteTarget.LOCAL_DATABASE
         MusicSource.NETEASE -> AccountWriteTarget.NETEASE_ACCOUNT
-        MusicSource.QQ, MusicSource.KUGOU, MusicSource.SPOTIFY, MusicSource.QISHUI, MusicSource.PLUGIN -> AccountWriteTarget.SOURCE_ACCOUNT
+        MusicSource.QQ, MusicSource.KUGOU, MusicSource.SPOTIFY, MusicSource.QISHUI, MusicSource.BODIAN, MusicSource.PLUGIN -> AccountWriteTarget.SOURCE_ACCOUNT
     }
 
 /** 一首歌曲；本地歌曲使用 MediaStore，在线歌曲携带短期有效的播放地址。 */
@@ -60,7 +63,7 @@ data class Song(
     val remoteId: String? = null,
     val remoteArtworkUrl: String? = null,
     val remoteStreamUrl: String? = null,
-    /** 平台解析播放地址所需的附加标识，例如酷狗的 album_audio_id 与候选音质 Hash。 */
+    /** 来源提供的附加信息，例如 MediaStore 歌手标识、专辑艺人和酷狗音质 Hash。 */
     val platformData: Map<String, String> = emptyMap(),
     /** 不向 Media3 暴露音频直链的平台使用其官方 App/网页 URI 播放。 */
     val externalPlaybackUri: String? = null,
@@ -74,6 +77,8 @@ data class Song(
     @Transient val remoteHeaders: Map<String, String> = emptyMap(),
     /** Persistent URI for a local file outside the MediaStore ID namespace. */
     val localContentUri: String? = null,
+    /** Single-response media authorization. Never part of saved queues, backups or network headers. */
+    @Transient internal val qishuiPlayback: QishuiPlaybackSession? = null,
 ) {
     @Transient
     private var cachedAlbumArtUri: Uri? = null
@@ -111,12 +116,23 @@ data class Song(
         get() = artist.ifBlank { UNKNOWN_ARTIST }
 
     companion object {
-        private const val ARTWORK_URI_BASE = "content://media/external/audio/albumart"
+        internal const val ARTWORK_URI_BASE = "content://media/external/audio/albumart"
         internal val ARTWORK_BASE_URI: Uri by lazy(LazyThreadSafetyMode.PUBLICATION) { Uri.parse(ARTWORK_URI_BASE) }
         const val UNKNOWN_ARTIST = "未知歌手"
         const val UNKNOWN_ALBUM = "未知专辑"
     }
 }
+
+/** Older NetEase rows store the service ID in id. A supplied remote ID must itself be valid. */
+internal fun Song.neteaseServiceId(): Long? {
+    if (source != MusicSource.NETEASE) return null
+    val providerId = remoteId?.takeIf(String::isNotBlank)
+    return (if (providerId == null) id else providerId.toLongOrNull())?.takeIf { it > 0L }
+}
+
+/** A device-local surrogate ID cannot establish membership in a QQ account's favorites. */
+internal fun Song.hasPlatformFavoriteKey(liked: Set<String>): Boolean =
+    if (source == MusicSource.QQ) hasQqFavoriteIdentity(liked, this) else stableKey in liked
 
 /** 专辑（由歌曲聚合而来） */
 data class Album(

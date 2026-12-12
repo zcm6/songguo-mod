@@ -1,5 +1,7 @@
 package com.songguomusic.app.ui.screens.playlist
 
+import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.util.artworkDisplayIdentity
 import com.songguomusic.app.util.artworkMemoryMatchIdentity
 import org.junit.Assert.assertEquals
@@ -9,6 +11,49 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaylistWallAnimationAndMatchingTest {
+    @Test fun refreshedQqRowsKeepSelectionAndScrollKeysWithTheSameOfficialTrack() {
+        val original = Song(
+            id = 42, title = "Track", artist = "Artist", album = "Album", albumId = 1, durationMs = 180_000,
+            path = null, dateAddedSec = 0, track = 1, source = MusicSource.QQ, remoteId = "003TrackA",
+            platformData = mapOf("songid" to "42", "fileid" to "first-file"),
+        )
+        val changedTitle = original.copy(title = "Updated title")
+        val conflict = original.copy(platformData = original.platformData + ("songid" to "43"))
+        val otherFile = original.copy(platformData = original.platformData + ("fileid" to "other-file"))
+        assertEquals(original.stableKey, conflict.stableKey)
+
+        val selection = PlaylistBatchSelection().apply { start(); toggle(0, original) }
+        val refreshed = listOf(changedTitle, conflict)
+        selection.retain(refreshed)
+        assertEquals(listOf(changedTitle), selection.selectedSongs(refreshed))
+        selection.retain(listOf(conflict, changedTitle))
+        assertEquals(0, selection.selectedCount)
+
+        val keys = songCollectionRowKeys(listOf(original, conflict, original, otherFile))
+        assertEquals(4, keys.toSet().size)
+        assertEquals(listOf(keys[3], keys[1], keys[0], keys[2]),
+            songCollectionRowKeys(listOf(otherFile, conflict, changedTitle, changedTitle)))
+    }
+
+    @Test fun scrollingSearchResultsPreservesTheNormalHeaderPosition() {
+        val browsing = PlaylistHeaderCollapseState().apply {
+            title = "本地音乐"
+            measureHero(64f)
+            configure(wall = 180f, hero = 64f)
+            setOffset(212f)
+        }
+        val searching = browsing.copyForSearch()
+        assertEquals(browsing.title, searching.title)
+        assertEquals(browsing.measuredHeroPx, searching.measuredHeroPx, 0f)
+        assertEquals(212f, searching.offsetPx, 0f)
+        assertEquals(-32f, searching.consume(-100f), 0f)
+        assertEquals(1f, searching.titleProgress, 0f)
+        assertEquals(244f, searching.consume(300f), 0f)
+        assertEquals(0f, searching.offsetPx, 0f)
+        assertEquals(212f, browsing.offsetPx, 0f)
+        assertEquals(.5f, browsing.titleProgress, 0f)
+    }
+
     @Test fun memoryMatchIdentityAlignsSizeBucketsAcrossPublicCdns() {
         val neteaseOriginal = "https://p2.music.126.net/abcDEF123==/10995116999.jpg"
         val neteaseThumb = "https://p4.music.126.net/abcDEF123==/10995116999.jpg?param=160y160"

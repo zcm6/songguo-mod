@@ -132,7 +132,7 @@ object ListeningRecordCodec {
     private fun validateTime(time: ListeningTime) { require(time.monotonicMs >= 0); ZoneId.of(time.zoneId); Instant.ofEpochMilli(time.epochMs) }
 }
 
-private val ONLINE_LISTENING_SOURCES = setOf("NETEASE", "QQ", "KUGOU", "QISHUI", "SPOTIFY")
+private val ONLINE_LISTENING_SOURCES = setOf("NETEASE", "QQ", "KUGOU", "QISHUI", "BODIAN", "SPOTIFY")
 private val PLUGIN_SOURCE_ID_REGEX = Regex("[A-Za-z0-9._-]{1,128}")
 
 internal fun isOnlineListeningSource(source: String): Boolean =

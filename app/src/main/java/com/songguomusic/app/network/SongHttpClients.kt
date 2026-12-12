@@ -58,7 +58,7 @@ class SongHttpClients @Inject constructor() {
     }
 
     /** Same artwork budget/timeouts; Coil continues to own its memory/disk cache. */
-    val artwork: OkHttpClient by lazy { artworkHttpClient(transport) }
+    val artwork: OkHttpClient by lazy { artworkHttpClient(transport, api.dispatcher.executorService) }
 
     /** Anonymous update transport; no account/API interceptor may be inherited here. */
     val updates: OkHttpClient by lazy {
@@ -78,9 +78,9 @@ class SongHttpClients @Inject constructor() {
     val playback: OkHttpClient by lazy {
         val platformUserAgent = System.getProperty("http.agent")
         transport.newBuilder()
-            .dispatcher(Dispatcher())
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
+            .dispatcher(Dispatcher(api.dispatcher.executorService))
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(18, TimeUnit.SECONDS)
             .followSslRedirects(false)
             .addInterceptor { chain ->
                 val original = chain.request()
@@ -100,9 +100,12 @@ class SongHttpClients @Inject constructor() {
 }
 
 /** Default remains available for isolated loaders; production supplies the shared transport. */
-internal fun artworkHttpClient(transport: OkHttpClient = OkHttpClient.Builder().build()): OkHttpClient =
+internal fun artworkHttpClient(
+    transport: OkHttpClient = OkHttpClient.Builder().build(),
+    executorService: java.util.concurrent.ExecutorService? = null,
+): OkHttpClient =
     transport.newBuilder()
-        .dispatcher(Dispatcher().apply {
+        .dispatcher((if (executorService != null) Dispatcher(executorService) else Dispatcher()).apply {
             maxRequests = 32
             maxRequestsPerHost = 12
         })

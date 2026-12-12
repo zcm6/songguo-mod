@@ -17,8 +17,18 @@ import androidx.media3.exoplayer.source.MediaSource
 import com.songguomusic.app.BuildConfig
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.QishuiPlaybackSession
+import com.songguomusic.app.data.model.hasPlatformFavoriteKey
+import com.songguomusic.app.data.model.isQishuiCatalogId
+import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.data.model.neteaseServiceId
+import com.songguomusic.app.ui.queueFavoriteStates
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.PlatformAccountRepository
+import com.songguomusic.app.data.remote.PlatformSession
+import com.songguomusic.app.data.remote.QishuiSongProvider
+import com.songguomusic.app.data.remote.RemoteMusicRepository.PlaybackResolution
+import com.songguomusic.app.data.remote.withoutAccountPlaybackResolution
 import com.songguomusic.app.data.repository.FAVORITES_PLAYLIST_ID
 import com.songguomusic.app.data.repository.PlaylistRepository
 import com.songguomusic.app.network.SongHttpClients
@@ -26,13 +36,31 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 
 internal data class EmilyRhythmEvent(val generation: Long, val outputStreamOffsetUs: Long, val frame: RhythmTransientFrame)
@@ -84,13 +112,13 @@ class StartupFavoriteRestorer @Inject constructor(
         try {
             when (song.source) {
                 MusicSource.NETEASE -> netease.restoreLikedSongs()
-                MusicSource.QQ, MusicSource.KUGOU -> platform.restoreLiked(song.source)
+                MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platform.restoreLiked(song.source)
                 else -> Unit
             }
             if (BuildConfig.DEBUG) {
                 val cached = when (song.source) {
-                    MusicSource.NETEASE -> netease.cachedLiked(song.id)
-                    MusicSource.QQ, MusicSource.KUGOU -> platform.cachedLiked(song)
+                    MusicSource.NETEASE -> song.neteaseServiceId()?.let(netease::cachedLiked)
+                    MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platform.cachedLiked(song)
                     else -> null
                 }
                 Log.d("StartupFavorite", "local index ready before song publication: source=${song.source}, " +
@@ -104,36 +132,164 @@ class StartupFavoriteRestorer @Inject constructor(
     }
 }
 
-internal data class SystemFavoriteState(val songKey: String?, val liked: Boolean)
+internal const val SYSTEM_FAVORITE_ROW_KEY = "com.songguomusic.app.FAVORITE_ROW_KEY"
+
+internal data class SystemFavoriteTarget(val songKey: String, val rowKey: String, val owner: String?, val generation: String?)
+internal data class SystemFavoriteState(val target: SystemFavoriteTarget?, val liked: Boolean?) {
+    fun matches(song: Song?, mediaId: String?, mediaRow: String?): Boolean = target != null && song != null &&
+        song.stableKey == target.songKey && mediaId == target.songKey &&
+        song.platformRowKey() == target.rowKey && mediaRow == target.rowKey
+
+    fun needsWrite(displayed: SystemFavoriteTarget, desired: Boolean): Boolean {
+        check(target == displayed && liked != null) { "歌曲或收藏账号已变化" }
+        return liked != desired
+    }
+
+    companion object { val Empty = SystemFavoriteState(null, null) }
+}
+
+/** Standard ratings carry no account token; only accept an unambiguous target on this connection. */
+internal class SystemRatingHistory {
+    private val firstByMediaId = mutableMapOf<String, SystemFavoriteTarget>()
+    private val ambiguous = mutableSetOf<String>()
+    private var latest: SystemFavoriteTarget? = null
+
+    fun publish(target: SystemFavoriteTarget) {
+        latest = target
+        val existing = firstByMediaId[target.songKey]
+        if (existing == null) {
+            firstByMediaId[target.songKey] = target
+        } else if (existing != target) {
+            if (target.songKey !in ambiguous && isMonotonicQqEnrichment(existing, target)) {
+                firstByMediaId[target.songKey] = target
+            } else {
+                ambiguous.add(target.songKey)
+            }
+        }
+    }
+
+    private fun isMonotonicQqEnrichment(
+        previous: SystemFavoriteTarget,
+        next: SystemFavoriteTarget,
+    ): Boolean {
+        if (previous.songKey != next.songKey || previous.owner != next.owner ||
+            previous.generation != next.generation) return false
+        if (!previous.rowKey.startsWith("QQ:") || !next.rowKey.startsWith("QQ:")) return false
+        val prevParts = previous.rowKey.split(':')
+        val nextParts = next.rowKey.split(':')
+        if (prevParts.size != 3 || nextParts.size != 3) return false
+        val (prevId, prevMid) = prevParts[1] to prevParts[2]
+        val (nextId, nextMid) = nextParts[1] to nextParts[2]
+        val idEnriched = prevId.isEmpty() && nextId.isNotEmpty() && prevMid.isNotEmpty() && prevMid == nextMid
+        val midEnriched = prevMid.isEmpty() && nextMid.isNotEmpty() && prevId.isNotEmpty() && prevId == nextId
+        return idEnriched || midEnriched
+    }
+
+    fun accepts(mediaId: String?, target: SystemFavoriteTarget): Boolean =
+        latest == target && (mediaId == null || mediaId == target.songKey) && target.songKey !in ambiguous
+}
 
 internal fun systemSongIsFavorite(
     song: Song?, local: Set<Long>, netease: Set<Long>, platform: Set<String>,
 ): Boolean = song != null && when (song.source) {
     MusicSource.LOCAL -> song.id in local
-    MusicSource.NETEASE -> song.id in netease
-    else -> song.stableKey in platform
+    MusicSource.NETEASE -> song.neteaseServiceId()?.let { it in netease } == true
+    else -> song.hasPlatformFavoriteKey(platform)
 }
 
-/** System buttons share the app's existing favorite stores and account write APIs. */
+private fun SystemFavoriteTarget.canReadMembership(song: Song): Boolean {
+    if (owner.isNullOrBlank() || songKey != song.stableKey || rowKey != song.platformRowKey()) return false
+    return when (song.source) {
+        MusicSource.NETEASE -> song.neteaseServiceId() != null
+        MusicSource.QISHUI -> !generation.isNullOrBlank() && isQishuiCatalogId(song.remoteId.orEmpty())
+        MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN -> true
+        else -> false
+    }
+}
+
+/** Service lifetime is independent of the activity. Only repository observations can set a rating. */
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+internal fun observeSystemFavorites(
+    songs: Flow<Song?>,
+    states: (Song) -> Flow<SystemFavoriteState>,
+    restore: suspend (Song) -> Unit,
+    refresh: suspend (Song) -> Unit,
+    waitForForeground: suspend () -> Unit = { delay(1_200L) },
+): Flow<SystemFavoriteState> = songs.distinctUntilChanged { old, new ->
+    old?.stableKey == new?.stableKey && old?.platformRowKey() == new?.platformRowKey()
+}.flatMapLatest { song ->
+    if (song == null) return@flatMapLatest flowOf(SystemFavoriteState.Empty)
+    channelFlow {
+        send(SystemFavoriteState.Empty)
+        val latest = MutableStateFlow(SystemFavoriteState.Empty)
+        var lookup: Job? = null
+        states(song).distinctUntilChanged().collect { state ->
+            if (latest.value.target != state.target) {
+                lookup?.cancel()
+                lookup = null
+            }
+            latest.value = state
+            send(state)
+            // Keep the completed job as a one-attempt marker until this item or login leaves.
+            // A confirmation for the same target must not cancel its own disk persistence.
+            if (lookup == null && state.liked == null && state.target?.canReadMembership(song) == true) {
+                lookup = launch {
+                    try {
+                        restore(song)
+                    } catch (_: Exception) {
+                        currentCoroutineContext().ensureActive()
+                    }
+                    // The foreground player's normal check starts at 700 ms. In-flight reads
+                    // additionally share the repositories' per-account/recording freshness locks.
+                    waitForForeground()
+                    if (latest.value != state) return@launch
+                    try {
+                        refresh(song)
+                    } catch (_: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        // Keep observing. Failure does not establish a negative rating.
+                    }
+                }
+            }
+        }
+    }
+}.buffer(0).distinctUntilChanged()
+
 class MediaSessionFavorites @Inject constructor(
     private val local: PlaylistRepository,
     private val netease: NeteaseAccountRepository,
     private val platform: PlatformAccountRepository,
 ) {
-    internal fun observe(song: Flow<Song?>): Flow<SystemFavoriteState> =
-        combine(song, local.favoriteIds, netease.likedSongIds, platform.likedKeys) { current, a, b, c ->
-            SystemFavoriteState(current?.stableKey, systemSongIsFavorite(current, a, b, c))
-        }.distinctUntilChanged()
+    private fun stateFor(song: Song): Flow<SystemFavoriteState> =
+        queueFavoriteStates(flowOf(listOf(song)), local.favoriteIdsForUi, netease, platform, includePending = false).map { frame ->
+            val row = frame[song] ?: return@map SystemFavoriteState.Empty
+            SystemFavoriteState(SystemFavoriteTarget(song.stableKey, song.platformRowKey(), row.owner, row.credentialGeneration), row.liked)
+        }
 
-    suspend fun setLiked(song: Song, liked: Boolean) {
+    internal fun observe(song: Flow<Song?>): Flow<SystemFavoriteState> = observeSystemFavorites(
+        songs = song,
+        states = ::stateFor,
+        restore = { current ->
+            if (current.source == MusicSource.NETEASE) netease.restoreLikedSongs()
+            else platform.restoreLiked(current.source)
+        },
+        refresh = { current ->
+            if (current.source == MusicSource.NETEASE) netease.refreshLikedSongs()
+            else platform.refreshLiked(current)
+        },
+    )
+
+    internal suspend fun setLiked(song: Song, displayed: SystemFavoriteTarget, liked: Boolean, stillCurrent: () -> Boolean) {
+        val current = stateFor(song).first()
+        check(stillCurrent()) { "当前播放歌曲已变化" }
+        if (!current.needsWrite(displayed, liked)) return
         when (song.source) {
-            MusicSource.LOCAL -> if (liked) {
-                local.addSongToPlaylist(FAVORITES_PLAYLIST_ID, song.id)
-            } else {
-                local.removeSongFromPlaylist(FAVORITES_PLAYLIST_ID, song.id)
-            }
-            MusicSource.NETEASE -> netease.setSongLiked(song.id, liked, song)
-            else -> platform.toggleLiked(song, currentlyLiked = !liked)
+            MusicSource.LOCAL -> if (liked) local.addSongToPlaylist(FAVORITES_PLAYLIST_ID, song.id)
+                else local.removeSongFromPlaylist(FAVORITES_PLAYLIST_ID, song.id)
+            MusicSource.NETEASE -> check(netease.setSongLikedConfirmed(checkNotNull(song.neteaseServiceId()), liked, song,
+                expectedOwner = checkNotNull(displayed.owner)))
+            else -> check(platform.toggleLiked(song, currentlyLiked = !liked, expectedOwner = displayed.owner,
+                expectedCredentialGeneration = displayed.generation) == liked)
         }
     }
 }
@@ -147,6 +303,9 @@ internal val mediaSessionQueueCommands = intArrayOf(
 
 internal fun isMediaSessionQueueCommand(command: Int): Boolean =
     command in mediaSessionQueueCommands
+
+internal fun mediaSessionHasQueueItem(queueSize: Int, playerHasItem: Boolean): Boolean =
+    queueSize > 0 || playerHasItem
 
 @UnstableApi
 internal fun Player.Commands.withQueueNavigation(): Player.Commands =
@@ -174,8 +333,17 @@ class MediaSessionPlayer(
     override fun getAvailableCommands(): Player.Commands =
         super.getAvailableCommands().withQueueNavigation()
 
+    override fun transformAvailableCommands(commands: Player.Commands): Player.Commands =
+        commands.withQueueNavigation()
+
     override fun isCommandAvailable(command: Int): Boolean =
         isMediaSessionQueueCommand(command) || super.isCommandAvailable(command)
+
+    override fun hasNextMediaItem(): Boolean =
+        mediaSessionHasQueueItem(controller.queue.value.size, super.hasNextMediaItem())
+
+    override fun hasPreviousMediaItem(): Boolean =
+        mediaSessionHasQueueItem(controller.queue.value.size, super.hasPreviousMediaItem())
 
     override fun seekToNextMediaItem() = controller.next()
 
@@ -184,25 +352,58 @@ class MediaSessionPlayer(
     override fun seekToPreviousMediaItem() = controller.previous()
 
     override fun seekToPrevious() = controller.previous()
+
+    override fun seekTo(positionMs: Long) = controller.seekTo(positionMs)
+
+    override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+        if (mediaItemIndex == currentMediaItemIndex) {
+            controller.seekTo(positionMs)
+        } else {
+            controller.playAt(mediaItemIndex)
+            if (positionMs > 0L) controller.seekTo(positionMs)
+        }
+    }
+
+    override fun seekBack() = controller.seekBy(-10_000L)
+
+    override fun seekForward() = controller.seekBy(10_000L)
 }
 
 /** Observe the sink's media clock; all audio operations and buffers delegate unchanged. */
 @UnstableApi
-internal class VisualClockAudioSink(sink: AudioSink, private val spectrum: SpectrumProcessor) : ForwardingAudioSink(sink) {
+internal class VisualClockAudioSink(
+    sink: AudioSink,
+    private val spectrum: SpectrumProcessor,
+    private val isActiveDeck: () -> Boolean = { true },
+) : ForwardingAudioSink(sink) {
     private var input: ByteBuffer? = null
     private var inputTimeUs = Long.MIN_VALUE
+    private var lastOffsetUs = 0L
+    private var offsetSyncedForActive = false
     init { spectrum.usePresentationClock() }
 
     override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
-        spectrum.setOutputStreamOffsetUs(outputStreamOffsetUs)
+        lastOffsetUs = outputStreamOffsetUs
+        if (isActiveDeck()) {
+            spectrum.setOutputStreamOffsetUs(outputStreamOffsetUs)
+            offsetSyncedForActive = true
+        } else {
+            offsetSyncedForActive = false
+        }
         super.setOutputStreamOffsetUs(outputStreamOffsetUs)
     }
 
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
-        if (input !== buffer || inputTimeUs != presentationTimeUs) {
-            spectrum.beginSinkBuffer(presentationTimeUs)
-            input = buffer
-            inputTimeUs = presentationTimeUs
+        if (isActiveDeck()) {
+            if (!offsetSyncedForActive) {
+                spectrum.setOutputStreamOffsetUs(lastOffsetUs)
+                offsetSyncedForActive = true
+            }
+            if (input !== buffer || inputTimeUs != presentationTimeUs) {
+                spectrum.beginSinkBuffer(presentationTimeUs)
+                input = buffer
+                inputTimeUs = presentationTimeUs
+            }
         }
         val consumed = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
         if (consumed) input = null
@@ -210,7 +411,7 @@ internal class VisualClockAudioSink(sink: AudioSink, private val spectrum: Spect
     }
 
     override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
-        if (!spectrum.hasActiveObserver) return super.getCurrentPositionUs(sourceEnded)
+        if (!isActiveDeck() || !spectrum.hasActiveObserver) return super.getCurrentPositionUs(sourceEnded)
         val epoch = spectrum.presentationClockEpoch()
         val before = SystemClock.elapsedRealtimeNanos() / 1_000_000.0
         val position = super.getCurrentPositionUs(sourceEnded)
@@ -221,13 +422,13 @@ internal class VisualClockAudioSink(sink: AudioSink, private val spectrum: Spect
 
     override fun flush() {
         input = null
-        spectrum.clearPresentationClock()
+        if (isActiveDeck()) spectrum.clearPresentationClock()
         super.flush()
     }
 
     override fun reset() {
         input = null
-        spectrum.clearPresentationClock()
+        if (isActiveDeck()) spectrum.clearPresentationClock()
         super.reset()
     }
 }
@@ -290,6 +491,220 @@ internal fun playbackResolutionFailureNotice(
     externalStarted: Boolean,
     fallback: String,
 ): String? = if (externalStarted) null else message?.trim()?.takeIf(String::isNotEmpty) ?: fallback
+
+internal fun Song.conflictsWithQishuiPlaylist(playlistKey: String?): Boolean =
+    source != MusicSource.QISHUI && playlistKey?.startsWith("QISHUI:") == true
+
+internal fun queuePlaybackUnavailableReason(song: Song, conflictingQishuiSource: Boolean = false): String? =
+    if (conflictingQishuiSource) "歌曲来源与已保存的汽水歌单不一致，请从歌曲原音源重新选择"
+    else QishuiSongProvider.playbackUnavailableReason(song)
+
+/** Keep the saved occurrence and position. A named Qishui playlist cannot authenticate another source's audio. */
+internal fun Song.restoredQueueMetadata(playlistKey: String? = null): Song =
+    if (source == MusicSource.QQ || source == MusicSource.QISHUI || conflictsWithQishuiPlaylist(playlistKey)) {
+        withoutAccountPlaybackResolution().copy(remoteHeaders = emptyMap(), externalPlaybackUri = null)
+    } else this
+
+/** A stored selection can resume later even when it never qualified for a timestamped recent play. */
+internal fun canRecordRecentQueueSelection(song: Song, conflictingQishuiSource: Boolean, mediaId: String?, mediaRow: String?): Boolean =
+    queuePlaybackUnavailableReason(song, conflictingQishuiSource) == null && (song.source != MusicSource.QQ ||
+        song.remoteStreamUrl?.toHttpUrlOrNull() != null && mediaId == song.stableKey && mediaRow == song.platformRowKey())
+
+/** Only new queues filter catalog-only neighbors. A restored queue retains every saved occurrence and index. */
+internal fun inAppQueueSelection(
+    songs: List<Song>, index: Int, playlistKey: String? = null, restoringSavedQueue: Boolean = false, onUnavailable: (String) -> Unit,
+): Pair<List<Song>, Int>? {
+    val selected = songs.getOrNull(index) ?: return null
+    queuePlaybackUnavailableReason(selected, selected.conflictsWithQishuiPlaylist(playlistKey))?.let { reason ->
+        onUnavailable(reason)
+        return null
+    }
+    if (restoringSavedQueue || songs.none { queuePlaybackUnavailableReason(it, it.conflictsWithQishuiPlaylist(playlistKey)) != null }) {
+        return songs to index
+    }
+    val newIndex = songs.subList(0, index).count {
+        queuePlaybackUnavailableReason(it, it.conflictsWithQishuiPlaylist(playlistKey)) == null
+    }
+    return songs.filter {
+        queuePlaybackUnavailableReason(it, it.conflictsWithQishuiPlaylist(playlistKey)) == null
+    } to newIndex
+}
+
+/** A QQ metadata row without a stream would otherwise fall back to a local MediaStore URI. */
+internal fun authorizedQqQueueSong(row: Song, resolved: Song, queue: List<Song>): Song? =
+    resolved.takeIf { row.source == MusicSource.QQ && it.remoteStreamUrl?.toHttpUrlOrNull() != null }
+        ?.let { resolvedQueueSong(row, it, queue) }
+
+internal fun PlaybackResolution.qqVipDeniedMetadata(row: Song, queue: List<Song>): Song? {
+    if (row.source != MusicSource.QQ || !vipRequired || song != null || externalStarted) return null
+    val observed = observedSong ?: return null
+    return resolvedQueueSong(row, observed, queue)?.restoredQueueMetadata()
+}
+
+internal fun PlaybackResolution.deniesQqVip(row: Song, queue: List<Song>): Boolean =
+    qqVipDeniedMetadata(row, queue) != null
+
+internal fun sameQishuiPlaybackAccount(first: PlatformSession?, second: PlatformSession?): Boolean =
+    first?.loggedIn == second?.loggedIn && first?.credentialGeneration == second?.credentialGeneration &&
+        first?.userId == second?.userId
+
+internal fun sameQqPlaybackAccount(first: PlatformSession?, second: PlatformSession?): Boolean =
+    first?.userId == second?.userId && first?.loggedIn == second?.loggedIn &&
+        first?.credentialGeneration == second?.credentialGeneration && first?.vipKnown == second?.vipKnown &&
+        first?.vipType == second?.vipType && first?.writeReady == second?.writeReady
+
+/** Prefetched online stream URLs expire in background playlists; TTL varies by platform CDN. */
+internal const val ONLINE_PREFETCH_URL_MAX_AGE_MS = 10 * 60_000L
+
+internal fun sourceOnlineUrlMaxAgeMs(source: MusicSource): Long = when (source) {
+    MusicSource.NETEASE -> 10 * 60_000L
+    MusicSource.QQ -> 6 * 60_000L
+    MusicSource.KUGOU, MusicSource.BODIAN, MusicSource.QISHUI -> 4 * 60_000L
+    MusicSource.PLUGIN -> 3 * 60_000L
+    MusicSource.LOCAL, MusicSource.SPOTIFY -> ONLINE_PREFETCH_URL_MAX_AGE_MS
+}
+
+internal val ONLINE_RESOLUTION_RETRY_DELAYS_MS = longArrayOf(1_200L, 2_500L, 4_500L)
+
+internal fun isPrefetchedOnlineUrlFresh(
+    resolvedAtMs: Long?,
+    nowMs: Long,
+    maxAgeMs: Long = ONLINE_PREFETCH_URL_MAX_AGE_MS,
+): Boolean {
+    if (resolvedAtMs == null || maxAgeMs <= 0L) return false
+    val age = nowMs - resolvedAtMs
+    return age in 0L until maxAgeMs
+}
+
+/**
+ * Distinguishes transient network/vkey outages during background playback from authoritative
+ * terminal rejections (VIP/rights denial, expired login, rate limit, unavailable/copyright track).
+ */
+internal fun shouldRetryOnlinePlaybackResolution(
+    resolution: PlaybackResolution,
+    source: MusicSource,
+): Boolean {
+    if (source == MusicSource.LOCAL || source == MusicSource.SPOTIFY) return false
+    if (resolution.song != null || resolution.externalStarted || resolution.vipRequired) return false
+    if (resolution.observedSong != null) return false
+    val message = resolution.message.orEmpty()
+    if (message.isBlank()) return true
+    val terminalMarkers = listOf(
+        "会员", "绿钻", "VIP", "vip", "登录", "版权", "下架", "试听", "无权",
+        "频率受限", "429", "401", "403", "暂未提供", "暂未向", "未提供", "已停用",
+        "需要另行适配", "插件未返回", "缺少有效", "缺少歌曲标识", "未提供这首歌的音频",
+        "不符", "不可播放", "账号或播放设置正在变化",
+    )
+    return terminalMarkers.none { it in message }
+}
+
+/** The same visible occurrence must still own this request when its account-scoped resolver returns. */
+internal class PendingQueueSelection(private val request: Long, private val itemUid: String, private val qqAccountRevision: Long?) {
+    fun index(liveRequest: Long, liveQqAccount: Long, uids: List<String>, currentIndex: Int?): Int? {
+        if (request != liveRequest || qqAccountRevision != null && qqAccountRevision != liveQqAccount) return null
+        return currentQueueItemIndex(uids, currentIndex, itemUid)
+    }
+}
+
+/** Main-thread reads retry for a new QQ session while their original queue occurrence still owns playback. */
+internal class QqPlaybackAccountReads {
+    var revision = 0L
+        private set
+
+    private class Attempt(
+        val owner: Job,
+        val read: Job,
+        val selected: () -> Boolean,
+        val changed: CompletableDeferred<Unit> = CompletableDeferred(),
+    )
+
+    private var pending: Attempt? = null
+
+    fun accountChanged(): Boolean {
+        revision++
+        val attempt = pending ?: return false
+        if (!attempt.owner.isActive || !attempt.selected()) return false
+        if (!attempt.read.isActive && !attempt.changed.isCompleted) return false
+        attempt.changed.complete(Unit)
+        attempt.read.cancel()
+        return true
+    }
+
+    fun finishRead(job: Job?) {
+        if (pending?.read === job) pending = null
+    }
+
+    suspend fun read(selected: () -> Boolean, resolve: suspend (Long) -> Unit) = supervisorScope {
+        while (selected()) {
+            val account = revision
+            val work = async(start = CoroutineStart.LAZY) { resolve(account) }
+            val attempt = Attempt(coroutineContext.job, work, selected)
+            pending = attempt
+            try {
+                work.start()
+                val retry = select {
+                    attempt.changed.onAwait { true }
+                    work.onAwait { false }
+                }
+                if (!retry) break
+            } finally {
+                if (pending === attempt) pending = null
+            }
+        }
+    }
+}
+
+/** One playback action owns its notice, three-second grace and any subsequent denied queue entries. */
+internal class QqVipQueueAdvance(allowAdvance: Boolean = true) {
+    private val denied = mutableSetOf<String>()
+    private var job: Job? = null
+    private var cancelled = !allowAdvance
+    val canAdvance: Boolean get() = !cancelled
+
+    fun attach(resolution: Job?) { job = resolution }
+
+    fun cancel(wholeSelection: Boolean = false) {
+        cancelled = true
+        if (wholeSelection || denied.isNotEmpty()) job?.cancel()
+    }
+
+    suspend fun nextAfterDenial(
+        itemUid: String,
+        itemUids: List<String>,
+        selectedIndex: () -> Int?,
+        enabled: suspend () -> Boolean,
+        mode: PlayMode,
+        navigator: ShuffleQueueNavigator,
+        postNotice: () -> Unit,
+        wait: suspend (Long) -> Unit = { delay(it) },
+    ): Int? {
+        if (selectedIndex() == null) return null
+        val first = denied.isEmpty()
+        if (!denied.add(itemUid)) return null
+        if (first) postNotice()
+        if (cancelled || denied.size >= itemUids.size || denied.size >= MAX_CONSECUTIVE_AUTO_SKIPS || !enabled()) return null
+        if (first) wait(3_000L) else yield()
+        if (!enabled() || cancelled) return null
+        var index = selectedIndex() ?: return null
+        // A denied item cannot repeat. Like explicit Next, leave Repeat One active for the next playable item.
+        val shuffle = navigator.takeIf { mode == PlayMode.SHUFFLE }
+        fun advance(): Boolean {
+            index = shuffle?.next(itemUids.size, index) ?: nextOnlineQueueIndex(itemUids.size, index)
+            return index in itemUids.indices && itemUids[index] !in denied
+        }
+        if (advance()) return index
+        // A rewound shuffle cursor can have repeated entries in its retained forward history.
+        // Consume that real path and its current bag. The next full bag contains every other row.
+        val retained = shuffle?.knownNeighbors(itemUids.size, index, Int.MAX_VALUE)?.next?.size ?: 0
+        repeat(retained) { if (advance()) return index }
+        repeat(itemUids.size) { if (advance()) return index }
+        return null
+    }
+
+    companion object {
+        internal const val MAX_CONSECUTIVE_AUTO_SKIPS = 10
+    }
+}
 
 /** Identity comes from the released player's actual MediaItem, never early UI metadata. */
 internal data class PlaybackRecoveryDuration(val songKey: String, val durationMs: Long)
@@ -363,14 +778,33 @@ internal data class PlaybackRecoveryProgressSnapshot(
     val complete: Boolean = false,
 )
 
-/** Shared HTTP transport; DefaultDataSource retains content/file/data and other local sources. */
+/** Shared HTTP transport; allows safe http->https CDN upgrades while blocking https->http downgrades. */
 @UnstableApi
 internal fun playbackDataSourceFactory(context: Context, clients: SongHttpClients): DataSource.Factory =
-    DefaultDataSource.Factory(context, OkHttpDataSource.Factory(clients.playback))
+    DefaultDataSource.Factory(context, OkHttpDataSource.Factory(scopedPlaybackRequestClient(clients, emptySet())))
 
 /** Kept only in the live MediaItem; account headers never enter saved queues. */
-internal class PlaybackHttpRequest(val headers: Map<String, String>) {
+internal class PlaybackHttpRequest(
+    val headers: Map<String, String>,
+    val qishuiPlayback: QishuiPlaybackSession? = null,
+) {
     override fun toString(): String = "PlaybackHttpRequest(redacted)"
+}
+
+/**
+ * Forces Media3 to recreate the [MediaSource] (and any ClearKey DRM session manager / custom HTTP
+ * headers) whenever [PlaybackHttpRequest] changes even if the underlying stream URI matches.
+ */
+@UnstableApi
+private class TransportScopedMediaSource(
+    delegate: MediaSource,
+    private val transport: PlaybackHttpRequest,
+) : androidx.media3.exoplayer.source.WrappingMediaSource(delegate) {
+    override fun canUpdateMediaItem(mediaItem: MediaItem): Boolean {
+        val next = mediaItem.localConfiguration?.tag as? PlaybackHttpRequest ?: return false
+        if (transport.qishuiPlayback != null || next.qishuiPlayback != null) return false
+        return transport.headers == next.headers && super.canUpdateMediaItem(mediaItem)
+    }
 }
 
 @UnstableApi
@@ -389,14 +823,23 @@ internal fun playbackMediaSourceFactory(context: Context, clients: SongHttpClien
                 DefaultDataSource.Factory(context, OkHttpDataSource.Factory(client)
                     .setDefaultRequestProperties(transport.headers))
             }
+            transport?.qishuiPlayback?.let {
+                return TransportScopedMediaSource(authorizedQishuiMediaSource(mediaItem, upstream, it), transport)
+            }
             val source = if (cacheKey == null) upstream else neighborCachedPlaybackSource(context, cacheKey, upstream)
-            return DefaultMediaSourceFactory(context).setDataSourceFactory(source)
+            val created = DefaultMediaSourceFactory(context).setDataSourceFactory(source)
                 .createMediaSource(mediaItem)
+            return if (transport != null) TransportScopedMediaSource(created, transport) else created
         }
     }
 }
 
-/** Reuse the plugin stream's origin boundaries for reads from an authorized neighbor URL. */
+/**
+ * Follows up to 5 HTTP 30x redirects (allowing http->https upgrades while blocking https->http
+ * downgrades). Across different origins, strips sensitive credential headers while preserving
+ * non-credential headers such as `User-Agent` (and allowlisted `Referer` for verified CDN mirrors)
+ * so YouTube Music, Bilibili, Qishui, and Bodian edge redirects never fail with HTTP 403.
+ */
 internal fun scopedPlaybackRequestClient(clients: SongHttpClients, requestHeaderNames: Set<String>): OkHttpClient =
     clients.playback.newBuilder()
         .followRedirects(false)
@@ -414,7 +857,11 @@ internal fun scopedPlaybackRequestClient(clients: SongHttpClients, requestHeader
                 }
                 val nextRequest = request.newBuilder().url(next).apply {
                     if (!sameOrigin(request.url, next)) {
-                        requestHeaderNames.forEach { removeHeader(it) }
+                        requestHeaderNames.forEach { name ->
+                            if (shouldStripHeaderOnCrossOriginRedirect(name, request.url, next)) {
+                                removeHeader(name)
+                            }
+                        }
                         removeHeader("Authorization")
                         removeHeader("Cookie")
                         removeHeader("Proxy-Authorization")
@@ -428,6 +875,36 @@ internal fun scopedPlaybackRequestClient(clients: SongHttpClients, requestHeader
         }
         .build()
 
+internal fun shouldStripHeaderOnCrossOriginRedirect(
+    headerName: String,
+    from: HttpUrl,
+    to: HttpUrl,
+): Boolean {
+    if (headerName.equals("User-Agent", ignoreCase = true) ||
+        headerName.equals("Accept", ignoreCase = true) ||
+        headerName.equals("Accept-Language", ignoreCase = true) ||
+        headerName.equals("Range", ignoreCase = true)
+    ) {
+        return false
+    }
+    if (headerName.equals("Referer", ignoreCase = true)) {
+        val targetHost = to.host.lowercase()
+        val bilibiliCdn = targetHost.endsWith(".bilivideo.com") ||
+            targetHost.endsWith(".bilivideo.cn") ||
+            targetHost.endsWith(".hdslb.com") ||
+            targetHost.endsWith(".akamaized.net")
+        return !(bilibiliCdn || sameRegistrableDomain(from.host, to.host))
+    }
+    return true
+}
+
+private fun sameRegistrableDomain(firstHost: String, secondHost: String): Boolean {
+    val a = firstHost.lowercase().split('.')
+    val b = secondHost.lowercase().split('.')
+    if (a.size < 2 || b.size < 2) return firstHost.equals(secondHost, ignoreCase = true)
+    return a[a.lastIndex] == b[b.lastIndex] && a[a.lastIndex - 1] == b[b.lastIndex - 1]
+}
+
 private val playbackRedirectCodes = setOf(300, 301, 302, 303, 307, 308)
 
 private fun sameOrigin(first: HttpUrl, second: HttpUrl): Boolean =
@@ -440,6 +917,7 @@ internal fun pluginStreamMimeType(type: String?): String? = when (type?.lowercas
     "wav" -> MimeTypes.AUDIO_WAV
     "m4a" -> MimeTypes.AUDIO_MP4
     "aac" -> MimeTypes.AUDIO_AAC
+    "webm" -> MimeTypes.AUDIO_WEBM
     else -> null
 }
 

@@ -62,9 +62,11 @@ data class SongCatalogReferences(
     val artistsComplete: Boolean = true,
 )
 
-val MusicSource.supportsArtistCatalog: Boolean
-    get() = this == MusicSource.NETEASE || this == MusicSource.QQ || this == MusicSource.KUGOU
+val MusicSource.supportsArtistSearch: Boolean
+    get() = this == MusicSource.NETEASE || this == MusicSource.QQ || this == MusicSource.KUGOU ||
+        this == MusicSource.QISHUI || this == MusicSource.BODIAN
 
-/** Album search is a distinct capability; unsupported sources never borrow song results. */
-val MusicSource.supportsAlbumCatalog: Boolean
-    get() = this == MusicSource.NETEASE || this == MusicSource.QQ || this == MusicSource.KUGOU
+val MusicSource.supportsAlbumSearch: Boolean get() = supportsArtistSearch
+
+val MusicSource.supportsArtistCatalog: Boolean get() = supportsArtistSearch
+val MusicSource.supportsAlbumCatalog: Boolean get() = supportsAlbumSearch

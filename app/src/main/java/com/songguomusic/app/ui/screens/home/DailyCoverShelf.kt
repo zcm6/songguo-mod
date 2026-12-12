@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.ui.components.*
 import com.songguomusic.app.ui.miniPlayerBottomPaddingTargetDp
 import com.songguomusic.app.ui.components.chrome.ProvideSongChromePlaybackMaterial
@@ -142,7 +143,7 @@ internal fun DailyCoverShelf(
     playBusy: Boolean,
     favoritePendingKeys: Set<String>,
     canStartPlayback: () -> Boolean,
-    likedSongIds: Set<Long>,
+    favoriteFor: (Song) -> Boolean?,
     onPlay: (Int) -> Unit,
     onToggleFavorite: (Song) -> Unit,
     onShowList: () -> Unit,
@@ -442,10 +443,10 @@ internal fun DailyCoverShelf(
             )
             DailyShelfControls(
                 song = song,
-                isFavorite = song.id in likedSongIds,
+                isFavorite = favoriteFor(song),
                 busy = busy,
                 playBusy = playBusy,
-                favoriteBusy = song.stableKey in favoritePendingKeys,
+                favoriteBusy = song.platformRowKey() in favoritePendingKeys,
                 canStartPlayback = canStartPlayback,
                 onPlay = playSelected,
                 onToggleFavorite = { onToggleFavorite(song) },

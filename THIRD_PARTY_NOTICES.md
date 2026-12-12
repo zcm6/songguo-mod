@@ -45,7 +45,13 @@ SONG's plugin management subsystem (`app/src/main/java/com/songguomusic/app/data
 The Android Qishui login bridge interoperates with official Qishui/ByteDance Passport Web QR endpoints for the user's own official account login session.
 The request shape and interoperability behavior were independently adapted for Android from the public `Wx2yZx/Mineradio-Qishui-QR-Login` reference (GPL-3.0-only), via the pinned reference used by `XxHuberrr/Mineradio`. No Electron or desktop UI source from that project is bundled here.
 
-To respect third-party proprietary rights, ByteDance/Qishui proprietary web security scripts (`sdk-glue.js` and `bdms.js`) are **not** bundled in this public source repository or public release APK; only the open HTML bridge host (`security_host.html`, `security_seed.html`) is retained, with graceful WebView fallback.
+The login WebView loads the two versioned Passport dependencies from the provider's HTTPS CDN on demand. SONG checks their size and SHA-256 before use. The scripts remain the property of their respective rights holders.
+
+The in-app verification dialog loads the provider's interactive security component over HTTPS when the account requires it. The component remains hosted by the provider. The Android integration uses the [lane128/mygo-music-qishui verification flow](https://github.com/lane128/mygo-music-qishui/tree/dfdc0083f90d668947bb9f83fb1f2f6cb356863e/native/login/page) as an interoperability reference (AGPL-3.0-only, see its [upstream notices](https://github.com/lane128/mygo-music-qishui/blob/dfdc0083f90d668947bb9f83fb1f2f6cb356863e/NOTICE.md)).
+
+The verification page includes [React 18.3.1](app/src/main/assets/licenses/react-18.3.1-MIT.txt) and [React DOM 18.3.1](app/src/main/assets/licenses/react-dom-18.3.1-MIT.txt), Copyright (c) Facebook, Inc. and its affiliates, under the MIT License. The React DOM bundle retains its Modernizr notice.
+
+Qishui playback response handling incorporates work from [xTreeRoot/mygo-music-soda 0.4.11](https://github.com/xTreeRoot/mygo-music-soda/tree/9261e54a9f775d19c26768ffbc352f7c55d6295f) under the MIT License. See [the full copyright and license notice](app/src/main/assets/licenses/Shanhai-soda-MIT.txt).
 
 ---
 

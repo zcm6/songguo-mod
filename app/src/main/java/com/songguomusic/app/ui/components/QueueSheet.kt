@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.songguomusic.app.R
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.rememberSurfaceVisual
 import com.songguomusic.app.ui.glass.GlassParameters
@@ -73,7 +74,7 @@ private val AnchoredQueueBottomSpacing = 6.dp
 internal fun buildQueueItemKeys(queue: List<Song>): List<String> {
     val occurrences = HashMap<String, Int>()
     return queue.map { song ->
-        val stableKey = song.stableKey
+        val stableKey = song.platformRowKey()
         val occurrence = occurrences[stableKey] ?: 0
         occurrences[stableKey] = occurrence + 1
         "$occurrence:$stableKey"
@@ -140,23 +141,21 @@ private fun QueueTrackMetadata(
     }
 }
 
-internal fun findCurrentQueueIndex(queue: List<Song>, currentSongKey: String?): Int =
-    queue.indexOfFirst { it.stableKey == currentSongKey }
-
 /** 播放页内嵌队列：只占歌词/封面上半区，不创建 Dialog 或 BottomSheet。 */
 @Composable
 fun NowPlayingQueueStage(
     queue: List<Song>,
-    currentSongKey: String?,
+    currentIndex: Int,
     isPlaying: Boolean,
     barColor: Color,
-    favoriteKeys: Set<String>,
+    favoriteKeys: Map<String, Boolean>,
     onPauseToggle: (Int) -> Unit,
     onToggleFavorite: (Song) -> Unit,
     onRemove: (Int) -> Unit,
     onMove: (Int, Int) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    playbackControlShowsPause: Boolean = isPlaying,
 ) {
     Column(
         modifier = modifier
@@ -181,8 +180,9 @@ fun NowPlayingQueueStage(
         )
         QueueSongList(
             queue = queue,
-            currentSongKey = currentSongKey,
+            currentIndex = currentIndex,
             isPlaying = isPlaying,
+            playbackControlShowsPause = playbackControlShowsPause,
             barColor = barColor,
             dragStyle = QueueDragStyle.NOW_PLAYING,
             favoriteKeys = favoriteKeys,
@@ -201,10 +201,10 @@ fun NowPlayingQueueStage(
 @Composable
 internal fun AnchoredQueueCard(
     queue: List<Song>,
-    currentSongKey: String?,
+    currentIndex: Int,
     isPlaying: Boolean,
     barColor: Color,
-    favoriteKeys: Set<String>,
+    favoriteKeys: Map<String, Boolean>,
     onPauseToggle: (Int) -> Unit,
     onToggleFavorite: (Song) -> Unit,
     onRemove: (Int) -> Unit,
@@ -213,6 +213,7 @@ internal fun AnchoredQueueCard(
     modifier: Modifier = Modifier,
     foregroundAlpha: (() -> Float)? = null,
     referenceExpansion: ButtonGlassExpansion? = null,
+    playbackControlShowsPause: Boolean = isPlaying,
 ) {
     val sharedTrack = LocalQueueTrackMorph.current.takeIf { referenceExpansion != null }
     val shape = RoundedCornerShape(26.dp)
@@ -238,7 +239,7 @@ internal fun AnchoredQueueCard(
             30.dp + AnchoredQueueHeaderVerticalPadding * 2
         val compactLayout = queueCardLayout(
             queueSize = queue.size,
-            currentIndex = findCurrentQueueIndex(queue, currentSongKey),
+            currentIndex = currentIndex,
             maxListHeightDp = (maxHeight - compactHeaderHeight - AnchoredQueueBottomSpacing).value,
             rowHeightDp = QueueSongRowHeight.value,
             maxVisibleRows = AnchoredQueueVisibleRows,
@@ -285,8 +286,9 @@ internal fun AnchoredQueueCard(
             )
             QueueSongList(
                 queue = queue,
-                currentSongKey = currentSongKey,
+                currentIndex = currentIndex,
                 isPlaying = isPlaying,
+                playbackControlShowsPause = playbackControlShowsPause,
                 barColor = barColor,
                 dragStyle = QueueDragStyle.PLAYBACK_BAR,
                 favoriteKeys = favoriteKeys,
@@ -335,11 +337,12 @@ private fun QueueHeader(
 @Composable
 private fun QueueSongList(
     queue: List<Song>,
-    currentSongKey: String?,
+    currentIndex: Int,
     isPlaying: Boolean,
+    playbackControlShowsPause: Boolean,
     barColor: Color,
     dragStyle: QueueDragStyle,
-    favoriteKeys: Set<String>,
+    favoriteKeys: Map<String, Boolean>,
     onPauseToggle: (Int) -> Unit,
     onToggleFavorite: (Song) -> Unit,
     onRemove: (Int) -> Unit,
@@ -348,7 +351,6 @@ private fun QueueSongList(
     sharedTrack: QueueTrackMorph? = null,
     compactLayout: QueueCardLayout? = null,
 ) {
-    val currentIndex = findCurrentQueueIndex(queue, currentSongKey)
     // The compact card knows its endpoint before LazyColumn's first measure.
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = compactLayout?.initialScrollIndex ?: 0)
     val queueItemKeys = remember(queue) { buildQueueItemKeys(queue) }
@@ -366,12 +368,12 @@ private fun QueueSongList(
         scrolling = listState.isScrollInProgress,
         motionAllowed = LocalSongMotion.current.spatialMotionEnabled,
     )
-    val playbackPhase = rememberQueuePlaybackPhase(animatePlayback, currentSongKey)
+    val playbackPhase = rememberQueuePlaybackPhase(animatePlayback, currentItemKey)
     val horizontalLayout = remember(dragStyle) { queueHorizontalLayout(dragStyle) }
     val readabilityParameters = if (dragStyle == QueueDragStyle.PLAYBACK_BAR) playbackGlassParameters()
         else glassReadabilityParameters()
 
-    LaunchedEffect(currentSongKey, queue.size, compactLayout?.visibleRows) {
+    LaunchedEffect(currentIndex, currentItemKey, queue.size, compactLayout?.visibleRows) {
         if (queue.isEmpty()) return@LaunchedEffect
         val target = compactLayout?.initialScrollIndex ?: (currentIndex - 1).coerceAtLeast(0)
         if (compactLayout != null) {
@@ -416,7 +418,7 @@ private fun QueueSongList(
                 }
             },
         ) { song, index, isDragging ->
-            val isCurrent = song.stableKey == currentSongKey
+            val isCurrent = index == currentIndex
             val dividerColor = lerp(CreamText, barColor, 0.44f).copy(alpha = 0.24f)
             val sharedDragMaterial = isDragging && LocalLiquidGlassMaterialMode.current != null
             QueueDragMaterialSurface(enabled = sharedDragMaterial, style = dragStyle) {
@@ -439,7 +441,11 @@ private fun QueueSongList(
                     }
                     .semantics {
                         selected = isCurrent
-                        if (isCurrent) stateDescription = if (isPlaying) "正在播放" else "当前歌曲，已暂停"
+                        if (isCurrent) stateDescription = when {
+                            isPlaying -> "正在播放"
+                            playbackControlShowsPause -> "等待播放，可点击暂停"
+                            else -> "当前歌曲，已暂停"
+                        }
                     }
                     .clickable { onPauseToggle(index) }
                     .height(QueueSongRowHeight)
@@ -473,8 +479,9 @@ private fun QueueSongList(
                 QueueTrackMetadata(song, isCurrent, isDragging, dragStyle, listState.isScrollInProgress,
                     readabilityParameters, currentTrack, Modifier.weight(1f), sharedTargetToken)
                 }
-                val isFavorite = song.stableKey in favoriteKeys
-                val favoriteFeedback = rememberFavoriteCelebration(song.stableKey, isFavorite)
+                val rowKey = song.platformRowKey()
+                val isFavorite = favoriteKeys[rowKey]
+                val favoriteFeedback = rememberFavoriteCelebration(rowKey, isFavorite)
                 Box(
                     modifier = Modifier
                         .size(40.dp)
@@ -483,14 +490,18 @@ private fun QueueSongList(
                     contentAlignment = Alignment.Center,
                 ) {
                     SoftLiquidIcon(
-                        glyph = if (isFavorite) {
+                        glyph = if (isFavorite == true) {
                             SoftLiquidGlyph.FAVORITE_FILLED
                         } else {
                             SoftLiquidGlyph.FAVORITE_OUTLINE
                         },
-                        contentDescription = if (isFavorite) "取消收藏" else "收藏",
-                        tint = if (isFavorite) SoftLiquidActiveTint
-                        else SoftLiquidPearlWhite.copy(alpha = 0.75f),
+                        contentDescription = when (isFavorite) {
+                            true -> "取消收藏"
+                            false -> "收藏"
+                            null -> stringResource(R.string.favorite_unknown)
+                        },
+                        tint = if (isFavorite == true) SoftLiquidActiveTint
+                        else SoftLiquidPearlWhite.copy(alpha = if (isFavorite == null) .55f else .75f),
                         modifier = Modifier.size(20.dp).offset(x = horizontalLayout.actionGlyphOffset)
                             .favoriteCelebration(favoriteFeedback),
                     )

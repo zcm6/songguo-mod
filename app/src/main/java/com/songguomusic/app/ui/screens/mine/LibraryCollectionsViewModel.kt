@@ -6,7 +6,9 @@ import com.songguomusic.app.data.model.*
 import com.songguomusic.app.data.prefs.LibraryHistoryRepository
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.PlatformAccountRepository
+import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.catalog.AlbumCollectionRepository
+import com.songguomusic.app.data.remote.catalog.ArtistCollectionRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.*
@@ -18,6 +20,12 @@ internal data class LibraryCollectionState(
     val loading: Boolean = false,
     val messages: List<String> = emptyList(),
 )
+internal fun onlineCollectionAccounts(accounts: Map<MusicSource, String>, selected: MusicSource?): Map<MusicSource, String> =
+    accounts.filter { (source, owner) ->
+        source in setOf(MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN) && owner.isNotBlank() &&
+            (selected == null || source == selected)
+    }
+
 internal fun libraryCollectionKey(category: LibraryCategory, accounts: Map<MusicSource, String>) =
     category.name + accounts.entries.sortedBy { it.key.name }.joinToString { "${it.key.name}:${it.value}" }
 
@@ -50,24 +58,33 @@ class LibraryCollectionsViewModel @Inject constructor(
     private val netease: NeteaseAccountRepository,
     private val platforms: PlatformAccountRepository,
     private val albumCollections: AlbumCollectionRepository,
+    private val artistCollections: ArtistCollectionRepository,
 ) : ViewModel() {
     val category = history.category.stateIn(viewModelScope, SharingStarted.Eagerly, LibraryCategory.RECENT)
     val visits = history.visits.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     internal val state = MutableStateFlow(LibraryCollectionState())
-    internal val collectionRevision = albumCollections.revision
+    internal val collectionRevision: StateFlow<Pair<Long, Long>> = combine(
+        albumCollections.revision,
+        artistCollections.revision,
+        ::Pair,
+    ).stateIn(viewModelScope, SharingStarted.Eagerly, albumCollections.revision.value to artistCollections.revision.value)
     private var job: Job? = null
     private var generation = 0
     private var refreshedAt = 0L
     private var lastCategory = LibraryCategory.RECENT
     private var albumRevisionAtLoad = -1L
+    private var artistRevisionAtLoad = -1L
     init {
         viewModelScope.launch {
             var seen = collectionRevision.value
-            collectionRevision.collect { revision ->
-                if (revision != seen) {
-                    seen = revision
-                    if (lastCategory == LibraryCategory.ALBUMS && albumRevisionAtLoad != revision) {
-                        // An old in-flight directory cannot make a just-mutated album cache fresh.
+            collectionRevision.collect { revisions ->
+                if (revisions != seen) {
+                    val (albumRev, artistRev) = revisions
+                    seen = revisions
+                    val albumsInvalidated = lastCategory == LibraryCategory.ALBUMS && albumRevisionAtLoad != albumRev
+                    val artistsInvalidated = lastCategory == LibraryCategory.ARTISTS && artistRevisionAtLoad != artistRev
+                    if (albumsInvalidated || artistsInvalidated) {
+                        // An old in-flight directory cannot make a just-mutated album/artist cache fresh.
                         ++generation
                         job?.cancel()
                         refreshedAt = 0L
@@ -78,20 +95,35 @@ class LibraryCollectionsViewModel @Inject constructor(
         }
     }
     fun select(category: LibraryCategory) { viewModelScope.launch { history.select(category) } }
+
+    /** Group detail records its own visit. A public detail records this account-scoped library row. */
+    internal fun openQishuiLibraryEntry(row: PlatformPlaylist, openAndConfirmCatalog: () -> Boolean) {
+        val openedAt = System.currentTimeMillis()
+        viewModelScope.launch {
+            val session = platforms.session(MusicSource.QISHUI).first() ?: return@launch
+            if (row.canOpenForQishuiSession(session) && openAndConfirmCatalog()) {
+                history.recordPlaylist(row.source, row.id, session.userId, session.credentialGeneration, openedAt)
+            }
+        }
+    }
+
     internal fun load(category: LibraryCategory, accounts: Map<MusicSource, String>, force: Boolean = false) {
         val key = libraryCollectionKey(category, accounts)
-        val revision = collectionRevision.value
-        val albumsChanged = category == LibraryCategory.ALBUMS && albumRevisionAtLoad != revision
-        if (!force && !albumsChanged && state.value.requestKey == key &&
+        val (albumRev, artistRev) = collectionRevision.value
+        val albumsChanged = category == LibraryCategory.ALBUMS && albumRevisionAtLoad != albumRev
+        val artistsChanged = category == LibraryCategory.ARTISTS && artistRevisionAtLoad != artistRev
+        if (!force && !albumsChanged && !artistsChanged && state.value.requestKey == key &&
             (job?.isActive == true || System.currentTimeMillis() - refreshedAt < 60_000)) return
         val previous = state.value
         val refreshingSameRequest = previous.requestKey == key
         job?.cancel()
         val request = ++generation
         lastCategory = category
-        if (category == LibraryCategory.ALBUMS) albumRevisionAtLoad = revision
+        if (category == LibraryCategory.ALBUMS) albumRevisionAtLoad = albumRev
+        if (category == LibraryCategory.ARTISTS) artistRevisionAtLoad = artistRev
         fun stillCurrent() = generation == request &&
-            (category != LibraryCategory.ALBUMS || collectionRevision.value == revision)
+            (category != LibraryCategory.ALBUMS || collectionRevision.value.first == albumRev) &&
+            (category != LibraryCategory.ARTISTS || collectionRevision.value.second == artistRev)
         state.value = beginLibraryCollectionLoad(previous, key,
             loading = category in listOf(LibraryCategory.ALBUMS, LibraryCategory.ARTISTS) && accounts.isNotEmpty())
         if (!state.value.loading) return
@@ -99,7 +131,6 @@ class LibraryCollectionsViewModel @Inject constructor(
         job = viewModelScope.launch {
             supervisorScope {
                 accounts.map { (source, account) -> async {
-                    if (source == MusicSource.LOCAL) return@async
                     try {
                         // Existing rows (including a confirmed empty source) are fresher than
                         // a disk seed. First/different-key loads keep their original cache path.
@@ -137,10 +168,7 @@ class LibraryCollectionsViewModel @Inject constructor(
                         }
                     } catch (cancel: CancellationException) { throw cancel
                     } catch (_: Exception) {
-                        val message = when {
-                            source == MusicSource.QISHUI -> "汽水暂未接入此目录同步"
-                            else -> "${source.displayName}加载失败，点击右上方刷新重试"
-                        }
+                        val message = "${source.displayName}加载失败，请下拉刷新重试"
                         if (refreshingSameRequest && stillCurrent()) state.update { current ->
                             failLibraryCollectionSource(current, key, request, generation, message)
                         } else if (stillCurrent()) state.update { it.copy(messages = it.messages + message) }

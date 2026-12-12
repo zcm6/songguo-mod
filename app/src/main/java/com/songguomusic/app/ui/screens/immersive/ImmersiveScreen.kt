@@ -547,8 +547,7 @@ fun ImmersiveScreen(
                                     Image(painterResource(resource), current.playlist.sourceLabel,
                                         Modifier.size(15.dp).testTag("immersive_detail_source"))
                                 }
-                                Text(if (current.loading) "正在读取歌曲…" else "${current.songs.size} 首",
-                                    color = StageMuted, fontSize = 12.sp)
+                                Text(current.countLabel, color = StageMuted, fontSize = 12.sp)
                             }
                         }
                     }
@@ -563,8 +562,7 @@ fun ImmersiveScreen(
                         }
                         current.songs.isEmpty() -> Text("歌单中暂无可显示的歌曲", color = StageMuted, modifier = Modifier.padding(24.dp))
                         else -> StagePlaylistRows(current, song?.stableKey, reducedMotion, Color(artworkTint ?: 0xFF859DA8.toInt()), Modifier.weight(1f)) { index ->
-                            viewModel.playDetail(index)
-                            viewModel.setShelfPreference(false)
+                            if (viewModel.playDetail(current, index)) viewModel.setShelfPreference(false)
                         }
                     }
                 }

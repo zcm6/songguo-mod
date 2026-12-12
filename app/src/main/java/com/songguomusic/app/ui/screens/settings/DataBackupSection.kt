@@ -167,7 +167,7 @@ internal fun rememberDataBackupSectionContent(
         Column(Modifier.fillMaxWidth().settingsDetailSurface(RoundedCornerShape(22.dp), touchLight = false).padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("本地备份与恢复", style = MaterialTheme.typography.titleMedium)
-            Text("加密保存听歌记录、藏馆故事与心情、账号信息、本地歌单和设置。音乐文件与封面图片不包含在备份中。",
+            Text("加密保存记录、账号、歌单与设置，不含音频与封面。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 UpdateActionButton(label = "备份", onClick = {

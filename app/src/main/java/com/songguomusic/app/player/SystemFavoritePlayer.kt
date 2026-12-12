@@ -22,13 +22,16 @@ import androidx.media3.common.util.UnstableApi
 /** Publishes the real favorite as standard heart metadata without replacing a playing item. */
 @UnstableApi
 open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
-    private var favorite = SystemFavoriteState(null, false)
+    private var favorite = SystemFavoriteState.Empty
     private val listeners = linkedMapOf<Player.Listener, Player.Listener>()
+
+    /** Subclasses that augment available commands (e.g. online queue navigation) transform listener events too. */
+    protected open fun transformAvailableCommands(commands: Player.Commands): Player.Commands = commands
 
     override fun getCurrentMediaItem(): MediaItem? = super.getCurrentMediaItem()?.withFavoriteRating()
 
     override fun getMediaMetadata(): MediaMetadata =
-        super.getMediaMetadata().withFavoriteRating(super.getCurrentMediaItem()?.mediaId)
+        super.getMediaMetadata().withFavoriteRating(super.getCurrentMediaItem())
 
     internal fun updateFavoriteState(state: SystemFavoriteState) {
         if (favorite == state) return
@@ -64,7 +67,7 @@ open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
 
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
                 listener.onMediaMetadataChanged(
-                    mediaMetadata.withFavoriteRating(this@SystemFavoritePlayer.currentMediaItem?.mediaId)
+                    mediaMetadata.withFavoriteRating(this@SystemFavoritePlayer.currentMediaItem)
                 )
             }
 
@@ -80,7 +83,7 @@ open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
             override fun onLoadingChanged(isLoading: Boolean) = listener.onLoadingChanged(isLoading)
 
             override fun onAvailableCommandsChanged(availableCommands: Player.Commands) =
-                listener.onAvailableCommandsChanged(availableCommands)
+                listener.onAvailableCommandsChanged(transformAvailableCommands(availableCommands))
 
             override fun onTrackSelectionParametersChanged(parameters: TrackSelectionParameters) =
                 listener.onTrackSelectionParametersChanged(parameters)
@@ -163,12 +166,14 @@ open class SystemFavoritePlayer(player: Player) : ForwardingPlayer(player) {
     }
 
     private fun MediaItem.withFavoriteRating(): MediaItem =
-        buildUpon().setMediaMetadata(mediaMetadata.withFavoriteRating(mediaId)).build()
+        buildUpon().setMediaMetadata(mediaMetadata.withFavoriteRating(this)).build()
 
-    private fun MediaMetadata.withFavoriteRating(mediaId: String?): MediaMetadata {
-        // The stable key contains the source, so equal numeric IDs across services never share a heart.
-        val rating = if (mediaId != null && favorite.songKey == mediaId) HeartRating(favorite.liked)
-            else HeartRating()
-        return buildUpon().setUserRating(rating).build()
+    private fun MediaMetadata.withFavoriteRating(item: MediaItem?): MediaMetadata {
+        val target = favorite.target
+        val liked = favorite.liked?.takeIf {
+            target != null && item?.mediaId == target.songKey &&
+                item.mediaMetadata.extras?.getString(SYSTEM_FAVORITE_ROW_KEY) == target.rowKey
+        }
+        return buildUpon().setUserRating(liked?.let(::HeartRating) ?: HeartRating()).build()
     }
 }

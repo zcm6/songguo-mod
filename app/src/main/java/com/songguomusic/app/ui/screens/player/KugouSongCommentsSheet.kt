@@ -32,7 +32,7 @@ import kotlinx.coroutines.launch
 internal fun KugouSongCommentsSheet(
     song: Song,
     glassColor: Color,
-    isFavorite: Boolean,
+    isFavorite: Boolean?,
     onDismiss: () -> Unit,
     onToggleFavorite: () -> Unit,
     rasterizeRepliesBackdrop: Boolean = false,

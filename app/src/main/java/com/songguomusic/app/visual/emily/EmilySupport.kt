@@ -1,6 +1,8 @@
 package com.songguomusic.app.visual.emily
 
 import com.songguomusic.app.data.model.LyricDocument
+import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.player.PlaybackHttpRequest
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -177,3 +179,14 @@ internal fun resolveEmilyVisualSnapshot(
     }
     return EmilyVisualSnapshot("", 0L, 0L, EmilyVisualSnapshotSource.EMPTY)
 }
+
+// Protected audio is decoded only by the player. Emily can still observe its live PCM.
+// The Qishui source factory uses a playback tag even when MediaItem has no DRM configuration.
+internal fun emilyAllowsFileAnalysis(
+    mediaKey: String,
+    drmConfigured: Boolean,
+    playbackTag: Any?,
+    song: Song?,
+): Boolean = mediaKey.isNotBlank() && !drmConfigured &&
+    (playbackTag as? PlaybackHttpRequest)?.qishuiPlayback == null &&
+    (song?.qishuiPlayback == null || song.stableKey != mediaKey)

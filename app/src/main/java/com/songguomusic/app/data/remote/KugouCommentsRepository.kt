@@ -2,6 +2,7 @@ package com.songguomusic.app.data.remote
 
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.isQishuiCatalogId
 import com.songguomusic.app.data.remote.catalog.KugouCatalogProvider
 import java.math.BigInteger
 import java.security.MessageDigest
@@ -31,7 +32,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 
 internal fun Song.supportsSongComments(): Boolean =
-    source == MusicSource.NETEASE || source == MusicSource.KUGOU
+    source == MusicSource.NETEASE || source == MusicSource.KUGOU || source == MusicSource.QQ ||
+        (source == MusicSource.QISHUI && remoteId?.let(::isQishuiCatalogId) == true) ||
+        (source == MusicSource.BODIAN && bodianTrackId(this) != null)
 
 internal data class KugouCommentTarget(val id: String, val name: String)
 
@@ -367,7 +370,7 @@ private fun JsonObject.commentCount(vararg keys: String): Long? {
     return counts.firstOrNull { it > 0L } ?: counts.firstOrNull()
 }
 
-private fun String.commentHttpUrl(): String? {
+internal fun String.commentHttpUrl(): String? {
     val url = (if (startsWith("//")) "https:$this" else this).toHttpUrlOrNull() ?: return null
     if (url.username.isNotEmpty() || url.password.isNotEmpty()) return null
     return if (url.isHttps) url.toString() else url.newBuilder().scheme("https").build().toString()

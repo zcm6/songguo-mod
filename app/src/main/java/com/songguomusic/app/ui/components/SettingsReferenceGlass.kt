@@ -82,7 +82,8 @@ internal fun SettingsReferenceGlassBackground(
     // still applies the native outline if live mapping or the lens is unavailable.
     val opticalOutline = preferOpticalOutline && Build.VERSION.SDK_INT >= 33 &&
         carrierShape is DemoContinuousShape && localConfiguration != null &&
-        LocalLiquidGlassMaterialMode.current != null && LocalDemoGlassRasterScale.current == .75f
+        LocalLiquidGlassMaterialMode.current != null &&
+        (LocalDemoGlassRasterScale.current == .75f || LocalDemoGlassRasterScale.current == .5f)
     CompositionLocalProvider(
         LocalGlassConfiguration provides localConfiguration,
         LocalGlassComponent provides GlassComponent.OTHER,

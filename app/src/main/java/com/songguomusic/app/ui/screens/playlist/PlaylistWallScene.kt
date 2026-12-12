@@ -89,6 +89,13 @@ internal class PlaylistHeaderCollapseState {
         setOffset(if (wasCollapsed) totalRangePx else offsetPx)
     }
 
+    fun copyForSearch() = PlaylistHeaderCollapseState().also { copy ->
+        copy.measureHero(measuredHeroPx)
+        copy.configure(wallRangePx, heroRangePx)
+        copy.setOffset(offsetPx)
+        copy.title = title
+    }
+
     fun titleRestingOffset(lastDeltaY: Float): Float? {
         val progress = titleProgress
         if (progress <= 0f || progress >= 1f) return null
@@ -127,6 +134,9 @@ internal fun PlaylistDetailScene(
     featuredArtworkOnTop: Boolean = false, artworkEntry: AlbumCoverEntry? = null,
     playlistCoverEntry: AlbumCoverEntry? = LocalPlaylistCoverEntry.current,
     artworkDataReady: Boolean = true,
+    localArtworkOnly: Boolean = false,
+    onLocalArtworkChange: (Uri?) -> Unit = {},
+    searching: Boolean = false,
     playlistArrival: Boolean = false,
     catalogArtworkArrival: Boolean = false,
     travelingTitleOnCollapse: Boolean = false,
@@ -140,12 +150,26 @@ internal fun PlaylistDetailScene(
     val density = LocalDensity.current
     val motion = LocalSongMotion.current
     val titleTravels = (playlistArrival || travelingTitleOnCollapse) && hasHeroContent
-    val state = rememberSaveable(saver = PlaylistHeaderCollapseState.Saver) { PlaylistHeaderCollapseState() }
+    val browseHeader = rememberSaveable(saver = PlaylistHeaderCollapseState.Saver) { PlaylistHeaderCollapseState() }
+    val state = if (searching) {
+        rememberSaveable(saver = PlaylistHeaderCollapseState.Saver) { browseHeader.copyForSearch() }
+    } else browseHeader
     val backgroundLayer = key(backdropOwner) { rememberGraphicsLayer() }
     val background = remember(backgroundLayer) { CoverBackdrop(backgroundLayer, allowHalfFilterSampling = true).also { it.backgroundOnly = true } }
     var openingOwner by remember(playlistCoverEntry) { mutableStateOf(backdropOwner) }
     SideEffect { if (openingOwner == null) openingOwner = backdropOwner }
-    val movingPlaylistCover = playlistCoverEntry.takeIf { openingOwner == null || openingOwner == backdropOwner }
+    val ownerCover = playlistCoverEntry.takeIf { openingOwner == null || openingOwner == backdropOwner }
+    val movingPlaylistCover = remember(ownerCover, localArtworkOnly, songs, artworkDataReady) {
+        ownerCover?.takeIf { cover ->
+            !localArtworkOnly || (cover.uri.scheme == "content" && (
+                (songs.isEmpty() && !artworkDataReady) || localPlaylistWallContainsArtwork(songs, cover.uri.toString())
+            ))
+        }
+    }
+    if (localArtworkOnly && ownerCover != null && movingPlaylistCover == null) {
+        // The navigation surface must fall back to its row too when a rescan removes the source.
+        SideEffect { ownerCover.playlistSourceRetired = true }
+    }
     val toolbarLayer = if (playlistArrival && movingPlaylistCover != null) key(backdropOwner) { rememberGraphicsLayer() } else null
     val toolbarBackdrop = remember(toolbarLayer) {
         toolbarLayer?.let { layer -> CoverBackdrop(layer, allowHalfFilterSampling = true).also { it.backgroundOnly = true } }
@@ -261,6 +285,8 @@ internal fun PlaylistDetailScene(
                     featuredArtworkOnTop = featuredArtworkOnTop, artworkEntry = artworkEntry,
                     playlistCoverEntry = movingPlaylistCover,
                     artworkDataReady = artworkDataReady,
+                    localArtworkOnly = localArtworkOnly,
+                    onLocalArtworkChange = onLocalArtworkChange,
                     entranceDelayMs = wallEntranceDelayMs,
                     catalogUnderlay = catalogUnderlay,
                     backdropModifier = captureModifier) }

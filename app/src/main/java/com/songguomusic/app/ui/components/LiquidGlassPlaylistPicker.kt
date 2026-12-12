@@ -165,7 +165,7 @@ internal fun LiquidGlassPlaylistPickerDialog(
     val motion = LocalSongMotion.current
     val lastRefresh = remember(song?.stableKey, title) { longArrayOf(-PlaylistPickerRefreshIntervalMillis) }
     var refreshingItems by remember(song?.stableKey, title) { mutableStateOf(emptyList<PlaylistPickerItem>()) }
-    val visibleItems = if (loading) refreshingItems else items
+    val visibleItems = if (loading && refreshingItems.isNotEmpty()) refreshingItems else items
     val refresh = onRefresh?.let { action ->
         {
             val now = SystemClock.uptimeMillis()

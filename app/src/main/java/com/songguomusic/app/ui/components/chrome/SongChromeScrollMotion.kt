@@ -52,6 +52,7 @@ internal class SongChromeScrollMotion(
     private var reducedMotion = false
     private var direction = 0f
     private var distance = 0f
+    private var topPullDownDistance = 0f
     private var filteredSpeed = 0f
     private var lastSampleNanos = 0L
     private var held = false
@@ -76,8 +77,14 @@ internal class SongChromeScrollMotion(
     fun releaseHold(resumeMotion: Boolean = true) {
         if (!held) return
         held = false
-        if (resumeMotion) {
-            moveTo(compactGoal, force = true, horizontalInitial = heldHorizontalSpeed, verticalInitial = heldVerticalSpeed)
+        val destination = if (compactGoal) 1f else 0f
+        if (resumeMotion || horizontal.value != destination || vertical.value != destination) {
+            moveTo(
+                compact = compactGoal,
+                force = true,
+                horizontalInitial = if (resumeMotion) heldHorizontalSpeed else 0f,
+                verticalInitial = if (resumeMotion) heldVerticalSpeed else 0f,
+            )
         }
         heldHorizontalSpeed = 0f
         heldVerticalSpeed = 0f
@@ -85,15 +92,36 @@ internal class SongChromeScrollMotion(
 
     val nestedScrollConnection = object : NestedScrollConnection {
         override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-            if (consumed.x != 0f || consumed.y != 0f) onSceneMotion()
-            consumeScroll(-consumed.y / density, nowNanos())
+            if (consumed.x != 0f || consumed.y != 0f) {
+                topPullDownDistance = 0f
+                onSceneMotion()
+                consumeScroll(-consumed.y / density, nowNanos())
+            } else if (!held && compactGoal && source == NestedScrollSource.UserInput &&
+                available.y > 0f && atTop()) {
+                // On medium-height pages (e.g. Archive) that fit once the dock compacts,
+                // pulling down at the top still reveals the expanded dock cleanly.
+                topPullDownDistance += available.y / density
+                if (topPullDownDistance >= 8f) {
+                    topPullDownDistance = 0f
+                    reveal()
+                }
+            } else if (available.y < 0f) {
+                topPullDownDistance = 0f
+            }
             return Offset.Zero
         }
     }
 
+    /** Ignore a spurious atTop transition caused solely by bottom padding shrinking while compacting. */
+    fun onReachedTop() {
+        val compactingFromDownScroll = compactGoal && direction > 0f &&
+            (horizontalJob?.isActive == true || verticalJob?.isActive == true)
+        if (!compactingFromDownScroll) reveal()
+    }
+
     private fun consumeScroll(deltaDp: Float, nowNanos: Long) {
         if (held) return
-        if (atTop()) {
+        if (atTop() && deltaDp < 0f) {
             reveal()
             return
         }
@@ -126,6 +154,7 @@ internal class SongChromeScrollMotion(
     fun reveal() {
         direction = 0f
         distance = 0f
+        topPullDownDistance = 0f
         filteredSpeed = 0f
         lastSampleNanos = 0L
         moveTo(compact = false)
@@ -158,15 +187,15 @@ internal class SongChromeScrollMotion(
         horizontalJob = scope.launch {
             if (reducedMotion || !policy.animationsEnabled) horizontal.snapTo(destination)
             else horizontal.animateTo(destination,
-                spring(dampingRatio = if (compact) .875f else 1.125f,
-                    stiffness = policy.springStiffness(if (compact) 1225f else 289f), visibilityThreshold = .0005f),
+                spring(dampingRatio = .96f,
+                    stiffness = policy.springStiffness(if (compact) 1080f else 480f), visibilityThreshold = .0015f),
                 initialVelocity = horizontalSpeed)
         }
         verticalJob = scope.launch {
             if (reducedMotion || !policy.animationsEnabled) vertical.snapTo(destination)
             else vertical.animateTo(destination,
-                spring(dampingRatio = if (compact) .90f else .80f,
-                    stiffness = policy.springStiffness(if (compact) 144f else 1444f), visibilityThreshold = .0005f),
+                spring(dampingRatio = .96f,
+                    stiffness = policy.springStiffness(if (compact) 240f else 960f), visibilityThreshold = .0015f),
                 initialVelocity = verticalSpeed)
         }
     }
@@ -196,7 +225,7 @@ internal fun rememberSongChromeScrollMotion(
     LaunchedEffect(motion, reducedMotion) { motion.setReducedMotion(reducedMotion) }
     LaunchedEffect(motion, resetKey) { motion.reveal() }
     LaunchedEffect(motion) {
-        snapshotFlow { currentAtTop() }.collect { if (it) motion.reveal() }
+        snapshotFlow { currentAtTop() }.collect { if (it) motion.onReachedTop() }
     }
     DisposableEffect(motion) { onDispose { motion.cancel() } }
     return motion

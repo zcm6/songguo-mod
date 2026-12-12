@@ -24,7 +24,7 @@ data class ListeningHistoryQuery(
     }
 
     internal companion object {
-        val SOURCES = setOf("LOCAL", "NETEASE", "QQ", "KUGOU", "QISHUI", "SPOTIFY", "PLUGIN")
+        val SOURCES = setOf("LOCAL", "NETEASE", "QQ", "KUGOU", "QISHUI", "BODIAN", "SPOTIFY", "PLUGIN")
     }
 }
 

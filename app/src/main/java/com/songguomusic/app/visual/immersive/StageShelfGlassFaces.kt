@@ -138,17 +138,39 @@ internal fun StageShelfGlassFaces(
         onDispose { application.unregisterComponentCallbacks(callbacks) }
     }
     DisposableEffect(cache) { onDispose { cache.close() } }
-    LaunchedEffect(active, visible, reducedMotion, motion, playingPlaylistKey) {
-        if (!active || !visible || reducedMotion || !motion.spatialMotionEnabled || playingPlaylistKey == null) return@LaunchedEffect
-        var previous = 0L
-        while (currentCoroutineContext().isActive) {
-            withFrameNanos { now ->
+    val sharedClock = com.songguomusic.app.ui.motion.LocalSharedDecorativeClock.current
+    val animatePhase = active && visible && !reducedMotion && motion.spatialMotionEnabled && playingPlaylistKey != null
+    if (sharedClock != null) {
+        androidx.compose.runtime.DisposableEffect(sharedClock, animatePhase, motion.manualDurationScale, phase) {
+            if (!animatePhase) return@DisposableEffect onDispose { }
+            var previous = 0L
+            val listener: (Long) -> Unit = { now ->
                 if (previous != 0L) {
-                    val elapsed = ((now - previous) / 1_000_000_000f).coerceIn(0f, .05f)
-                    phase.floatValue = (phase.floatValue + elapsed / motion.manualDurationScale.coerceAtLeast(.001f) *
-                        (6.2831853f / 4.8f)) % 6.2831853f
+                    val elapsed = ((now - previous) / 1_000_000_000f).coerceIn(0f, .1f)
+                    if (elapsed > 0f) {
+                        phase.floatValue = (phase.floatValue + elapsed / motion.manualDurationScale.coerceAtLeast(.001f) *
+                            (6.2831853f / 4.8f)) % 6.2831853f
+                    }
                 }
                 previous = now
+            }
+            sharedClock.addDirectListener(listener)
+            onDispose { sharedClock.removeDirectListener(listener) }
+        }
+    } else {
+        LaunchedEffect(animatePhase, motion) {
+            if (!animatePhase) return@LaunchedEffect
+            var previous = withFrameNanos { it }
+            while (currentCoroutineContext().isActive) {
+                delay(33L)
+                withFrameNanos { now ->
+                    val elapsed = ((now - previous) / 1_000_000_000f).coerceIn(0f, .1f)
+                    if (elapsed > 0f) {
+                        phase.floatValue = (phase.floatValue + elapsed / motion.manualDurationScale.coerceAtLeast(.001f) *
+                            (6.2831853f / 4.8f)) % 6.2831853f
+                    }
+                    previous = now
+                }
             }
         }
     }
@@ -220,11 +242,7 @@ internal fun StageShelfGlassFaces(
                     val glass = if (Build.VERSION.SDK_INT >= 31) {
                         Modifier.chromeReferenceGlass(mapped, SongChromeQuality.Balanced, dark, shape,
                             ChromeMaterialRole.Playback, appearancePolicy = ChromeAppearancePolicy.FixedAppearance,
-                            protectForeground = false, surfaceTint = {
-                                val accent = if (card.key != playingPlaylistKey) 0f else if (reducedMotion) .45f
-                                    else .5f + sin(phase.floatValue) * .5f
-                                light.copy(alpha = accent * .06f)
-                            })
+                            protectForeground = false)
                     } else Modifier.clip(shape).drawWithContent {
                         with(mapped) { drawBackdrop(this@drawWithContent, coordinates = null) }
                         drawContent()
@@ -236,16 +254,26 @@ internal fun StageShelfGlassFaces(
                             if (mapped.isReady(mapped.coordinates)) {
                                 withTransform({ transform(geometry.glass) }) { this@drawWithContent.drawContent() }
                             }
-                        }.then(glass))
+                        }.then(glass)) {
+                        if (card.key == playingPlaylistKey) {
+                            Box(Modifier.matchParentSize().clip(shape).drawWithContent {
+                                val accent = if (reducedMotion) .45f else .5f + sin(phase.floatValue) * .5f
+                                drawRect(light.copy(alpha = accent * .06f))
+                            })
+                        }
+                    }
                     val image = remember(bitmap) { bitmap.asImageBitmap() }
-                    val brightness = .68f + exp(-distance * distance * 2.1f) * .32f
-                    val colorMatrix = ColorMatrix().apply {
-                        this[0, 0] = brightness; this[1, 1] = brightness; this[2, 2] = brightness
+                    val brightnessBucket = ((.68f + exp(-distance * distance * 2.1f) * .32f) * 100f).roundToInt()
+                    val colorFilter = remember(brightnessBucket) {
+                        val brightness = brightnessBucket / 100f
+                        ColorFilter.colorMatrix(ColorMatrix().apply {
+                            this[0, 0] = brightness; this[1, 1] = brightness; this[2, 2] = brightness
+                        })
                     }
                     Canvas(Modifier.size(with(density) { localWidth.toDp() }, with(density) { localHeight.toDp() })
                         .drawWithContent { withTransform({ transform(geometry.foreground) }) { this@drawWithContent.drawContent() } }) {
                         drawImage(image, dstSize = IntSize(localWidth, localHeight), alpha = opacity,
-                            colorFilter = ColorFilter.colorMatrix(colorMatrix))
+                            colorFilter = colorFilter)
                     }
                 }
             } }

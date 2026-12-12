@@ -182,7 +182,7 @@ fun deriveBarColor(colors: List<Color>): Color {
 internal fun MiniPlayer(
     song: Song?,
     isPlaying: Boolean,
-    isFavorite: Boolean,
+    isFavorite: Boolean?,
     barColor: Color,
     progressProvider: () -> Float,
     onClick: () -> Unit,

@@ -37,46 +37,48 @@ internal enum class SettingsCategory(
     val description: String,
     val sectionKeys: Set<String>,
 ) {
-    APPEARANCE(
-        title = "外观与动效",
-        description = "页面背景、字体颜色与动画速率",
-        sectionKeys = setOf("home-background", "font-color", "animation-speed"),
+    PLAYBACK(
+        title = "播放与搜索",
+        description = "过渡、解码、焦点与搜索",
+        sectionKeys = setOf(
+            "audio-fade", "audio-crossfade-duration", "audio-automix-style", "audio-decoder", "auto-adapt-quality",
+            "resume-after-interruption", "concurrent-playback", "background-playback",
+            "neighbor-prefetch", "auto-skip-vip-songs", "logged-in-sources",
+        ),
     ),
     DEDICATED_SOURCE_DOWNLOAD(
         title = "专属音源与下载",
         description = "专属网易云音源、下载目录与下载管理",
         sectionKeys = setOf("dedicated-netease-source", "song-download"),
     ),
-    PLAYBACK(
-        title = "播放与搜索",
-        description = "音质、续播、预加载与搜索源",
-        sectionKeys = setOf("auto-adapt-quality",
-            "resume-after-interruption", "concurrent-playback",
-            "neighbor-prefetch", "background-playback", "logged-in-sources"),
-    ),
-    PLUGINS(
-        title = "插件管理",
-        description = "导入插件、启用音源与管理插件账号",
-        sectionKeys = setOf("music-plugins"),
+    APPEARANCE(
+        title = "外观与动效",
+        description = "背景、字体、帧率与动效",
+        sectionKeys = setOf("home-background", "font-color", "refresh-rate", "animation-speed"),
     ),
     LISTENING(
         title = "聆听与藏馆",
-        description = "聆听记录、短试听与计入音源",
+        description = "记录规则与统计音源",
         sectionKeys = setOf("listening-record", "archive-short-previews", "listening-calendar-sources"),
+    ),
+    PLUGINS(
+        title = "插件管理",
+        description = "插件与音源账号",
+        sectionKeys = setOf("music-plugins"),
     ),
     BACKUP(
         title = "备份与恢复",
-        description = "加密备份与恢复本地数据",
+        description = "本地数据备份与恢复",
         sectionKeys = setOf("data-backup"),
     ),
     UPDATES(
-        title = "更新与下载",
-        description = "版本更新与备用下载",
+        title = "软件更新",
+        description = "检查更新与备用下载",
         sectionKeys = setOf("version-update", "backup-downloads"),
     ),
     STATEMENT(
         title = "使用声明",
-        description = "免责说明、防骗提示与开源致谢",
+        description = "免责说明与开源致谢",
         sectionKeys = setOf("app-statement"),
     );
 

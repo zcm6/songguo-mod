@@ -13,15 +13,13 @@ import org.junit.Test
 class UpdatePolicyAndBackupTest {
     private val releases = "https://github.com/zcm6/songguo-mod/releases"
     private val certificate = "f7a8c42013ba1842c62be99b605bc409aaaecd1d57c79608e8ef7822d49dcb29"
-    private val upstreamCertificate =
-        "48:F8:72:31:FB:0D:A0:DB:F6:77:5A:AA:07:24:21:BC:ED:99:67:C9:1C:93:C4:11:88:D7:CB:E8:2B:93:05:F8"
-            .replace(":", "").lowercase()
+    private val otherCertificate = "ab".repeat(32)
     private val share = "https://wwbaj.lanzouw.com/b01jtmjx0f"
     private val shareText = "$share\n提取码：ljhzcm999"
 
-    private fun manifest(version: String = "1.0.28-mod3", prefix: String = "SONG") = UpdateManifest(
+    private fun manifest(version: String = "1.0.36-mod1", prefix: String = "SONG") = UpdateManifest(
         schemaVersion = 1,
-        versionCode = 35,
+        versionCode = 41,
         versionName = version,
         minSdk = 26,
         packageName = "com.songguomusic.app.mod",
@@ -48,6 +46,10 @@ class UpdatePolicyAndBackupTest {
         ).forEach {
             val parsed = parse(it)
             assertEquals(it, parsed)
+            assertEquals(
+                "https://api.github.com/repos/zcm6/songguo-mod/releases/tags/v" + it.versionName,
+                UpdatePolicy.releaseNotesApiUrl(it.versionName),
+            )
             assertEquals("$releases/tag/v${it.versionName}", parsed.releaseUrl)
         }
     }
@@ -55,7 +57,10 @@ class UpdatePolicyAndBackupTest {
     @Test
     fun rejectsInvalidVersionsEvenWithMatchingTagAndFilename() {
         listOf("1.0", "1.0.28-", "1.0.28-a..b", "1.0.28-rc/1", "1.0.28+1", "1.0.0-" + "a".repeat(27))
-            .forEach { reject(manifest(it)) }
+            .forEach {
+                reject(manifest(it))
+                assertNull(UpdatePolicy.releaseNotesApiUrl(it))
+            }
     }
 
     @Test
@@ -72,8 +77,8 @@ class UpdatePolicyAndBackupTest {
             url.replace("github.com", "github.com:"),
             url.replace("/download/", "/other/../download/"),
             url.replace("SONG-v", "%53ONG-v"),
-            url.replaceFirst("mod3/", "mod2/"),
-            url.replace("mod3.apk", "mod4.apk"),
+            url.replaceFirst("mod1/", "mod2/"),
+            url.replace("mod1.apk", "mod4.apk"),
             url.replace("SONG-v", "other-v"),
             "$url?download=1", "$url#fragment",
         ).forEach { reject(release.copy(apkUrl = it)) }
@@ -83,7 +88,7 @@ class UpdatePolicyAndBackupTest {
     fun rejectsWrongApplicationSignerOrHash() {
         val release = manifest()
         reject(release.copy(packageName = "com.songguomusic.app"))
-        reject(release.copy(signingCertificateSha256 = upstreamCertificate))
+        reject(release.copy(signingCertificateSha256 = otherCertificate))
         reject(release.copy(sha256 = "a".repeat(63)))
         reject(release.copy(sha256 = "z".repeat(64)))
         reject(release.copy(sha256 = "b".repeat(65)))
@@ -114,7 +119,7 @@ class UpdatePolicyAndBackupTest {
         verify(apk = setOf(certificate.take(16).uppercase() + certificate.drop(16)),
             installed = setOf(certificate.uppercase()))
         val debug = "d".repeat(64)
-        listOf(emptySet(), setOf(debug), setOf(upstreamCertificate), setOf(certificate, debug)).forEach {
+        listOf(emptySet(), setOf(debug), setOf(otherCertificate), setOf(certificate, debug)).forEach {
             assertThrows(IllegalArgumentException::class.java) { verify(apk = it) }
             assertThrows(IllegalArgumentException::class.java) { verify(installed = it) }
             assertThrows(IllegalArgumentException::class.java) { verify(apk = it, installed = it) }
@@ -125,9 +130,9 @@ class UpdatePolicyAndBackupTest {
 
     @Test
     fun onlyHigherVersionCodesAreUpdates() {
-        assertTrue(UpdatePolicy.isNewer(35, 34))
-        assertFalse(UpdatePolicy.isNewer(35, 35))
-        assertFalse(UpdatePolicy.isNewer(34, 35))
+        assertTrue(UpdatePolicy.isNewer(41, 40))
+        assertFalse(UpdatePolicy.isNewer(41, 41))
+        assertFalse(UpdatePolicy.isNewer(40, 41))
     }
 
     @Test

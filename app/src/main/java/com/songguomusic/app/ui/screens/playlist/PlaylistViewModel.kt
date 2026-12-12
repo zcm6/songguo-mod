@@ -13,12 +13,14 @@ import com.songguomusic.app.player.PlayerController
 import com.songguomusic.app.player.collectionPlaybackStartIndex
 import com.songguomusic.app.ui.components.AppNoticeCenter
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
@@ -36,6 +38,19 @@ internal fun mergeLocalPlaylistSongsById(
     mediaStoreSongs.forEach { song -> put(song.id, song) }
 }
 
+internal fun observeLocalPlaylistSongs(
+    catalog: Flow<List<Song>?>,
+    membership: Flow<List<Long>>,
+    completedDownloadedSongs: Flow<List<Song>> = kotlinx.coroutines.flow.flowOf(emptyList()),
+): Flow<List<Song>> = combine(
+    catalog.filterNotNull(),
+    completedDownloadedSongs,
+) { mediaStoreSongs, downloadedSongs ->
+    mergeLocalPlaylistSongsById(mediaStoreSongs, downloadedSongs)
+}.combine(membership) { byId, ids ->
+    ids.mapNotNull(byId::get)
+}
+
 @HiltViewModel
 class PlaylistViewModel @Inject constructor(
     private val libraryHistory: com.songguomusic.app.data.prefs.LibraryHistoryRepository,
@@ -48,7 +63,7 @@ class PlaylistViewModel @Inject constructor(
 
     val playlistId: Long = savedStateHandle.get<Long>("playlistId") ?: FAVORITES_PLAYLIST_ID
 
-    private val allSongs = MutableStateFlow<List<Song>>(emptyList())
+    private val allSongs = MutableStateFlow<List<Song>?>(null)
     private var loadJob: Job? = null
     val loading = MutableStateFlow(false)
     val refreshing = MutableStateFlow(false)
@@ -64,18 +79,12 @@ class PlaylistViewModel @Inject constructor(
     val playlists: StateFlow<List<PlaylistEntity>> = playlistRepository.playlists
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    private val songsById = combine(
-        allSongs,
-        downloadRepository.completedPlayableSongs,
-    ) { mediaStoreSongs, downloadedSongs ->
-        mergeLocalPlaylistSongsById(mediaStoreSongs, downloadedSongs)
-    }.flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
-
-    /** 歌单内歌曲（保持歌单添加顺序）；ID变化不重新索引整个MediaStore。 */
-    val songs: StateFlow<List<Song>> = combine(songsById, playlistRepository.observeSongIds(playlistId)) { byId, ids ->
-        ids.mapNotNull { byId[it] }
-    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    /** 曲库、已完成下载曲目（含 SAF 负哈希 ID）与 Room 成员均返回后才确定封面归属与曲序。成员变动复用已有媒体索引。 */
+    val songs: StateFlow<List<Song>?> = observeLocalPlaylistSongs(
+        catalog = allSongs,
+        membership = playlistRepository.observeSongIds(playlistId),
+        completedDownloadedSongs = downloadRepository.completedPlayableSongs,
+    ).flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     init {
         viewModelScope.launch { kotlinx.coroutines.delay(420L); libraryHistory.recordPlaylist(com.songguomusic.app.data.model.MusicSource.LOCAL, playlistId.toString()) }
@@ -89,17 +98,16 @@ class PlaylistViewModel @Inject constructor(
     }
 
     private fun loadSongs(forceRefresh: Boolean = false) {
-        if (loadJob?.isActive == true) return
+        if (loadJob?.isActive == true && loading.value) return
+        loadJob?.cancel()
         loading.value = true
         refreshing.value = forceRefresh
         loadJob = viewModelScope.launch {
-            try {
-                allSongs.value = musicRepository.loadSongs(forceRefresh, reportUnavailable = forceRefresh)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                if (forceRefresh) AppNoticeCenter.post("本地歌单暂未刷新，请检查音乐权限后重试", failure = true)
-            } finally {
+            musicRepository.observeSongs(forceRefresh = forceRefresh).collect { result ->
+                result.onSuccess { allSongs.value = it }.onFailure {
+                    if (allSongs.value == null || !musicRepository.canReadSongs) allSongs.value = emptyList()
+                    if (refreshing.value) AppNoticeCenter.post("本地歌单暂未刷新，请检查音乐权限后重试", failure = true)
+                }
                 loading.value = false
                 refreshing.value = false
             }
@@ -107,13 +115,12 @@ class PlaylistViewModel @Inject constructor(
     }
 
     fun playAll(shuffle: Boolean? = null) {
-        val list = songs.value
+        val list = songs.value.orEmpty()
         val index = collectionPlaybackStartIndex(list.size, playerController.playMode.value, shuffle) ?: return
         playerController.playQueue(list, index, shuffle = shuffle, source = sourceLabel(), playlistKey = "LOCAL:$playlistId")
     }
 
-    fun playAt(index: Int) {
-        val list = songs.value
+    fun playAt(list: List<Song>, index: Int) {
         if (index in list.indices) playerController.playQueue(list, index, source = sourceLabel(), playlistKey = "LOCAL:$playlistId")
     }
 

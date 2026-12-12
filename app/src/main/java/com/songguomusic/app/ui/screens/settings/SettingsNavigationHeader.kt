@@ -72,8 +72,12 @@ internal fun SettingsNavigationHeader(
         }
     Row(
         Modifier.fillMaxWidth()
-            .padding(start = if (pageHeader) 0.dp else 18.dp, end = if (pageHeader) 0.dp else 9.dp,
-                top = 15.dp, bottom = 14.dp),
+            .padding(
+                start = if (pageHeader) 4.dp else 18.dp,
+                end = if (pageHeader) 4.dp else 9.dp,
+                top = if (pageHeader) 10.dp else 15.dp,
+                bottom = if (pageHeader) 10.dp else 14.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.weight(1f).heightIn(min = 40.dp), contentAlignment = Alignment.CenterStart) {

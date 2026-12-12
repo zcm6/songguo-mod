@@ -66,6 +66,28 @@ class SongDownloadRepositoryTest {
     private val treeB = "content://documents/tree/primary%3AMusic%2FB"
     private val full = NeteasePlaybackData(id = 7, code = 200, url = "https://example.invalid/song.bin", type = "bin", size = 3)
 
+    @Test fun downloadMatchesTheServiceIdAndRejectsInvalidOrMismatchedRemoteIds() = runBlocking {
+        val remote = song().copy(id = 99, remoteId = full.id.toString())
+        val resolved = resolveFullNeteaseDownload(remote, quality) { _, _ ->
+            NeteasePlaybackResponse(listOf(full), 200)
+        }
+        assertEquals(full, resolved)
+        val mismatched = runCatching {
+            resolveFullNeteaseDownload(remote, quality) { _, _ ->
+                NeteasePlaybackResponse(listOf(full.copy(id = remote.id)), 200)
+            }
+        }
+        assertTrue(mismatched.exceptionOrNull() is IllegalStateException)
+        for (badId in listOf("0", "-1", "not-a-number")) {
+            val invalid = runCatching {
+                resolveFullNeteaseDownload(song().copy(remoteId = badId), quality) { _, _ ->
+                    throw AssertionError("Invalid service ID reached the playback endpoint")
+                }
+            }
+            assertTrue(invalid.exceptionOrNull() is IllegalArgumentException)
+        }
+    }
+
     @Test fun rejectedPlaybackNeverStartsCdnOrStagesAudio() = runBlocking {
         val rejected = listOf(
             NeteasePlaybackResponse(listOf(full.copy(freeTrialInfo = NeteaseFreeTrialInfo(0, 30_000))), 200),

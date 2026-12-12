@@ -79,6 +79,27 @@ internal fun kugouQrSessionCookie(fields: Map<String, String>): String = fields.
 
 private fun isCookieOctet(c: Int): Boolean = c in 0x21..0x7e && c != 0x22 && c != 0x2c && c != 0x3b && c != 0x5c
 
+// Profile text fields from QQ/WeChat QR responses (often containing Chinese/emoji) must never
+// be sent raw in OkHttp Cookie headers (which throw IllegalArgumentException on non-ASCII).
+private val qqExcludedProfileCookieFields = setOf(
+    "nick", "nickname", "name", "ptnick", "qq_nickname", "headpic", "avatar", "avatarurl", "headimg",
+)
+
+/**
+ * Produces an ASCII-safe QQ Music `Cookie` header by dropping non-ASCII profile text fields
+ * (e.g. raw Chinese/emoji `nickname` stored by QR login) and percent-encoding any stray non-ASCII
+ * octets so OkHttp header validation never throws `IllegalArgumentException`.
+ */
+internal fun qqRequestCookie(cookie: String): String = cookieMap(cookie).entries.asSequence()
+    .filter { (name, value) ->
+        val lower = name.lowercase()
+        value.isNotBlank() &&
+            cookieFieldName.matches(name) &&
+            lower !in qqExcludedProfileCookieFields &&
+            !lower.startsWith("ptnick_")
+    }
+    .joinToString("; ") { (name, value) -> "$name=${encodeKugouCookieValue(value)}" }
+
 private fun encodeKugouCookieValue(value: String): String {
     if (value.all { isCookieOctet(it.code) }) return value
     return buildString {

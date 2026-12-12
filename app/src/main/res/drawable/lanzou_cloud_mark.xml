@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Sculpted Soft Liquid 3D Lanzou sky-blue cloud with transparent cut-out download glyph. -->
+    <path
+        android:fillType="evenOdd"
+        android:pathData="M6.4,19.6H17.3C20.06,19.6 22.2,17.44 22.2,14.72C22.2,12.24 20.38,10.18 17.96,9.86C17.22,6.68 14.38,4.35 11.0,4.35C7.05,4.35 3.88,7.48 3.85,11.42C2.58,12.22 1.8,13.62 1.8,15.18C1.8,17.64 3.84,19.6 6.4,19.6ZM12,9.25C12.64,9.25 13.15,9.76 13.15,10.4V13.45L14.32,12.28C14.76,11.84 15.48,11.84 15.92,12.28C16.36,12.72 16.36,13.44 15.92,13.88L12.8,17.0C12.36,17.44 11.64,17.44 11.2,17.0L8.08,13.88C7.64,13.44 7.64,12.72 8.08,12.28C8.52,11.84 9.24,11.84 9.68,12.28L10.85,13.45V10.4C10.85,9.76 11.36,9.25 12,9.25Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="4"
+                android:startY="4.5"
+                android:endX="20"
+                android:endY="20"
+                android:startColor="#FFA4ECFF"
+                android:centerColor="#FF35A3FF"
+                android:endColor="#FF1465E8" />
+        </aapt:attr>
+    </path>
+    <!-- Soft Soft-Liquid top-left specular cloud dome highlight -->
+    <path
+        android:pathData="M5.6,10.3C6.1,7.6 8.3,5.8 11.2,5.65"
+        android:fillColor="#00000000"
+        android:strokeWidth="0.75"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="5.4"
+                android:startY="6"
+                android:endX="11.4"
+                android:endY="9.8"
+                android:startColor="#E0FFFFFF"
+                android:endColor="#00FFFFFF" />
+        </aapt:attr>
+    </path>
+</vector>

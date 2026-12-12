@@ -515,8 +515,10 @@ private data class ObserveGlassGeometryElement(
     override fun create(): ObserveGlassGeometryNode = ObserveGlassGeometryNode(state)
     override fun update(node: ObserveGlassGeometryNode) {
         if (node.state !== state) {
+            val attached = node.state.coordinates?.takeIf { it.isAttached }
             node.state.detach()
             node.state = state
+            if (attached != null) state.onPositioned(attached)
         }
     }
     override fun InspectorInfo.inspectableProperties() {

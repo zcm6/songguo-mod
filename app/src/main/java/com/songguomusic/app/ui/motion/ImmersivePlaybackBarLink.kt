@@ -7,6 +7,20 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 
+/**
+ * Navigation can temporarily dispose the stage while the device sleeps. Its animation
+ * reporting zero then says nothing about who owns the bottom of the window. A new entry
+ * must still animate in, and a popped entry must let the return clock run immediately.
+ */
+internal fun immersiveOwnsBottomBar(
+    topImmersiveId: String?,
+    presentedId: String?,
+    resumed: Boolean,
+    returning: Boolean,
+    catalogHandoff: Boolean,
+): Boolean = topImmersiveId != null && (topImmersiveId == presentedId || resumed) &&
+    !returning && !catalogHandoff
+
 /** Row transform in the destination card's local space; its transform origin is (0, 0). */
 internal data class ImmersiveBarRowPose(val scale: Float = 1f, val translation: Offset = Offset.Zero)
 
@@ -86,14 +100,14 @@ internal class ImmersivePlaybackBarLink {
     var source: SurfaceAnchor? by mutableStateOf(null)
     var sourceArtwork: Rect? by mutableStateOf(null)
     var readProgress: (() -> Float)? by mutableStateOf(null)
-    private var progressOwner: String? = null
+    private var progressOwner: Any? = null
 
-    /** A retiring entry cannot clear the newer presentation's shared clock. */
-    fun bindProgressProvider(owner: String, provider: (() -> Float)?, fallback: () -> Float) {
+    /** A recreated transition can have the same entry id. Only its own lease may detach it. */
+    fun bindProgressProvider(owner: Any, provider: (() -> Float)?, fallback: () -> Float) {
         if (provider != null) {
             progressOwner = owner
             readProgress = provider
-        } else if (progressOwner == owner) {
+        } else if (progressOwner === owner) {
             progressOwner = null
             readProgress = fallback
         }

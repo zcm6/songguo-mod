@@ -21,6 +21,10 @@ import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.NeteasePlaybackAccountRepository
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.PlatformPlaylist
+import com.songguomusic.app.data.remote.QISHUI_DIRECTORY_GENERATION
+import com.songguomusic.app.data.remote.belongsToQishuiLibrary
+import com.songguomusic.app.data.remote.qishuiTrackListNote
+import com.songguomusic.app.ui.screens.playlist.qishuiDetailCountLabel
 import com.songguomusic.app.data.remote.neteaseAuthStore
 import com.songguomusic.app.data.remote.platformAccountStore
 import com.songguomusic.app.data.repository.FAVORITES_PLAYLIST_ID
@@ -33,10 +37,12 @@ import com.songguomusic.app.visual.emily.confirmedEmilyPausedVisualSnapshot
 import com.songguomusic.app.ui.screens.player.loadLyricsWithSingleRetry
 import com.songguomusic.app.ui.screens.player.distinctPlaybackLyricsRequests
 import com.songguomusic.app.ui.screens.mine.mergePlaylistOrder
+import com.songguomusic.app.ui.screens.mine.readableLocalPlaylistCounts
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
@@ -73,7 +79,7 @@ data class ImmersivePlaylist(
     }
 }
 
-internal val StageOnlineSources = listOf(MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI)
+internal val StageOnlineSources = listOf(MusicSource.NETEASE, MusicSource.KUGOU, MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN)
 
 internal fun filterStagePlaylists(playlists: List<ImmersivePlaylist>, selection: String?): List<ImmersivePlaylist> =
     playlists.filter {
@@ -102,7 +108,12 @@ data class StagePlaylistDetail(
     val songs: List<Song> = emptyList(),
     val loading: Boolean = true,
     val error: String? = null,
-)
+) {
+    val countLabel: String get() = when {
+        loading -> "正在读取歌曲…"
+        else -> "${songs.size} 首"
+    }
+}
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -155,6 +166,7 @@ class ImmersiveViewModel @Inject constructor(
         MusicSource.QQ -> "qq_cookie_encrypted"
         MusicSource.KUGOU -> "kugou_cookie_encrypted"
         MusicSource.QISHUI -> "qishui_cookie_encrypted"
+        MusicSource.BODIAN -> "bodian_cookie_encrypted"
         else -> error("Unsupported analysis source")
     })
     private fun platformAnalysisStamp(prefs: Preferences, source: MusicSource): String? =
@@ -211,8 +223,8 @@ class ImmersiveViewModel @Inject constructor(
     private val analysisAuthorityTracker = EmilyAnalysisAuthorityTracker()
     internal val emilyAnalysisAuthority = combine(effectiveNeteaseAnalysisScope,
         platformAnalysisScope(MusicSource.KUGOU), platformAnalysisScope(MusicSource.QQ),
-        platformAnalysisScope(MusicSource.QISHUI)) { n, k, q, s ->
-        analysisAuthorityTracker.update(listOf(n, k, q, s))
+        platformAnalysisScope(MusicSource.QISHUI), platformAnalysisScope(MusicSource.BODIAN)) { n, k, q, s, b ->
+        analysisAuthorityTracker.update(listOf(n, k, q, s, b))
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(30_000L),
         com.songguomusic.app.visual.emily.EmilyAnalysisAuthority(
             com.songguomusic.app.visual.emily.EmilyAnalysisAuthority.nextEpoch(), emptySet()))
@@ -263,11 +275,15 @@ class ImmersiveViewModel @Inject constructor(
     val translation = settings.showLyricsTranslation.stateIn(viewModelScope, SharingStarted.WhileSubscribed(60_000L), true)
     val lyricOffset = settings.lyricsOffsetMs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(60_000L), 0L)
     private val accounts = combine(netease.session, platforms.session(MusicSource.KUGOU),
-        platforms.session(MusicSource.QQ), platforms.session(MusicSource.QISHUI)) { n, k, q, s ->
+        platforms.session(MusicSource.QQ), platforms.session(MusicSource.QISHUI),
+        platforms.session(MusicSource.BODIAN)) { n, k, q, s, b ->
         buildMap {
-            n?.let { put(MusicSource.NETEASE, it.profile.userId.toString()) }
-            listOf(k, q, s).forEach { session ->
-                if (session?.loggedIn == true) put(session.source, session.userId)
+            n?.let { put(MusicSource.NETEASE, StageCatalogAccount(it.profile.userId.toString())) }
+            listOfNotNull(k, q, s, b).filter { it.loggedIn && it.userId.isNotBlank() }.forEach { session ->
+                val generation = session.credentialGeneration.takeIf { session.source == MusicSource.QISHUI }
+                if (generation == null || generation.isNotBlank()) {
+                    put(session.source, StageCatalogAccount(session.userId, generation))
+                }
             }
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
@@ -275,18 +291,27 @@ class ImmersiveViewModel @Inject constructor(
     private val browsingSelection = mineLayout.sourceSwitcherSelection
         .map(::StageBrowsingSelection).stateIn(viewModelScope, SharingStarted.Eagerly, null)
     val selectedSource = browsingSelection.map { it?.key }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
-    private val localCatalog = combine(local.playlists, local.playlistSongCounts, local.favoriteIds) { lists, counts, favorites ->
-        listOf(ImmersivePlaylist("local:$FAVORITES_PLAYLIST_ID", "我喜欢的音乐", "${favorites.size} 首",
+    private val localCounts = combine(active, shelf, browsingSelection) { visible, open, selection ->
+        visible && open && selection != null && (selection.key == null || browsingBuiltinSource(selection.key) == MusicSource.LOCAL)
+    }.distinctUntilChanged().flatMapLatest { needed ->
+        if (!needed || !music.canReadSongs) return@flatMapLatest flowOf(null)
+        val visibleIds = music.observeSongs().map { result -> result.getOrNull()?.mapTo(HashSet(), Song::id) }
+        combine(visibleIds, local.favoriteIdsForUi, local.playlistMemberships) { ids, favorites, memberships ->
+            ids?.let { readableLocalPlaylistCounts(it, favorites, memberships) }
+        }.onStart { emit(null) }
+    }.flowOn(Dispatchers.Default)
+    private val localCatalog = combine(local.playlists, localCounts) { lists, counts ->
+        fun subtitle(id: Long, fallback: String) = counts?.let { "${it[id] ?: 0} 首" } ?: fallback
+        listOf(ImmersivePlaylist("local:$FAVORITES_PLAYLIST_ID", "我喜欢的音乐", subtitle(FAVORITES_PLAYLIST_ID, "本地收藏"),
             localId = FAVORITES_PLAYLIST_ID, source = MusicSource.LOCAL)) + lists.map {
-            ImmersivePlaylist("local:${it.id}", it.name, "${counts[it.id] ?: 0} 首",
-                localId = it.id, source = MusicSource.LOCAL)
+            ImmersivePlaylist("local:${it.id}", it.name, subtitle(it.id, "本地歌单"), localId = it.id, source = MusicSource.LOCAL)
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(30_000L), emptyList())
     private val remoteCatalog = MutableStateFlow<Map<MusicSource, CachedStageCatalog>>(emptyMap())
     private val pluginCatalog = MutableStateFlow<CachedPluginCatalog?>(null)
     private val storedCatalog = combine(accounts, localCatalog, remoteCatalog) { users, localLists, remote ->
         localLists + StageOnlineSources.flatMap { source ->
-            remote[source]?.takeIf { it.accountId == users[source] }?.playlists.orEmpty()
+            remote[source]?.takeIf { it.account == users[source] }?.playlists.orEmpty()
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(30_000L), emptyList())
     val catalog = combine(storedCatalog, pluginCatalog, browsingSelection, plugins.activeSource, mineLayout.playlistOrder) {
@@ -314,19 +339,19 @@ class ImmersiveViewModel @Inject constructor(
         viewModelScope.launch {
             accounts.collectLatest { users ->
                 catalogRestored.value = false
-                remoteCatalog.update { cache -> cache.filter { (source, entry) -> entry.accountId == users[source] } }
+                remoteCatalog.update { cache -> cache.filter { (source, entry) -> entry.account == users[source] } }
                 try {
                     coroutineScope {
-                        users.filterValues { it.isNotBlank() }.forEach { (source, accountId) -> launch {
+                        users.forEach { (source, account) -> launch {
                             catalogRead {
                                 if (source == MusicSource.NETEASE) netease.restoreCachedPlaylists()
                                 else platforms.restoreCachedPlaylists(source)
                                 val cached = if (source == MusicSource.NETEASE)
-                                    netease.playlistCatalog.value.map { neteasePlaylist(it, accountId) }
-                                else platforms.playlistCatalog.value[source].orEmpty().map { platformPlaylist(it, accountId) }
-                                if (accounts.value[source] == accountId) remoteCatalog.update { existing ->
-                                    if (existing[source]?.accountId == accountId) existing
-                                    else existing + (source to CachedStageCatalog(accountId, 0L, cached))
+                                    netease.playlistCatalog.value.map { neteasePlaylist(it, account.owner) }
+                                else stagePlatformPlaylists(source, platforms.playlistCatalog.value[source].orEmpty(), account)
+                                if (accounts.value[source] == account) remoteCatalog.update { existing ->
+                                    if (existing[source]?.account == account) existing
+                                    else existing + (source to CachedStageCatalog(account, 0L, cached))
                                 }
                             }
                         } }
@@ -344,7 +369,7 @@ class ImmersiveViewModel @Inject constructor(
             combine(active, shelf, accounts, browsingSelection, plugins.activeSource) { a, s, users, selected, plugin ->
                 CatalogRequest(a, s, users, selected, plugin)
             }.collectLatest { request ->
-                remoteCatalog.update { cached -> cached.filter { (source, entry) -> entry.accountId == request.users[source] } }
+                remoteCatalog.update { cached -> cached.filter { (source, entry) -> entry.account == request.users[source] } }
                 if (!request.active) {
                     catalogLoading.value = false
                     closeDetail()
@@ -374,23 +399,23 @@ class ImmersiveViewModel @Inject constructor(
                 }
                 val builtin = browsingBuiltinSource(selection.key)
                 val refresh = StageOnlineSources.filter { source ->
-                    (builtin == null || source == builtin) && !request.users[source].isNullOrBlank() &&
+                    (builtin == null || source == builtin) && source in request.users &&
                         stageCatalogNeedsRefresh(SystemClock.elapsedRealtime(), remoteCatalog.value[source]?.loadedAtMs)
                 }
                 catalogLoading.value = refresh.isNotEmpty()
                 try {
                     coroutineScope { refresh.forEach { source -> launch {
-                        val accountId = request.users.getValue(source)
+                        val account = request.users.getValue(source)
                         catalogRead {
                             val loaded = if (source == MusicSource.NETEASE) {
                                 netease.restoreCachedPlaylists()
-                                netease.loadPlaylists().map { neteasePlaylist(it, accountId) }
+                                netease.loadPlaylists().map { neteasePlaylist(it, account.owner) }
                             } else {
                                 platforms.restoreCachedPlaylists(source)
-                                platforms.loadPlaylists(source).filter { it.source == source }.map { platformPlaylist(it, accountId) }
+                                stagePlatformPlaylists(source, platforms.loadPlaylists(source), account)
                             }
-                            if (accounts.value[source] == accountId) {
-                                remoteCatalog.update { it + (source to CachedStageCatalog(accountId, SystemClock.elapsedRealtime(), loaded)) }
+                            if (accounts.value[source] == account) {
+                                remoteCatalog.update { it + (source to CachedStageCatalog(account, SystemClock.elapsedRealtime(), loaded)) }
                             }
                         }
                     } } }
@@ -402,9 +427,9 @@ class ImmersiveViewModel @Inject constructor(
             combine(netease.playlistCatalog, platforms.playlistCatalog, accounts) { n, p, users -> Triple(n, p, users) }
                 .collect { (n, p, users) ->
                     remoteCatalog.update { cache -> cache.mapValues { (source, entry) ->
-                        if (entry.accountId != users[source]) entry else entry.copy(playlists =
-                            if (source == MusicSource.NETEASE) n.map { neteasePlaylist(it, entry.accountId) }
-                            else p[source].orEmpty().filter { it.source == source }.map { platformPlaylist(it, entry.accountId) })
+                        if (entry.account != users[source]) entry else entry.copy(playlists =
+                            if (source == MusicSource.NETEASE) n.map { neteasePlaylist(it, entry.account.owner) }
+                            else stagePlatformPlaylists(source, p[source].orEmpty(), entry.account))
                     } }
                 }
         }
@@ -424,9 +449,16 @@ class ImmersiveViewModel @Inject constructor(
         ImmersivePlaylist("netease:$accountId:${item.id}", item.name, "${item.trackCount} 首", item.coverUrl,
             neteaseId = item.id, source = MusicSource.NETEASE)
 
-    private fun platformPlaylist(item: PlatformPlaylist, accountId: String) =
-        ImmersivePlaylist("${item.source.name}:$accountId:${item.id}", item.name,
-            "${item.trackCount} 首", item.artworkUrl, platform = item, source = item.source)
+    private fun stagePlatformPlaylists(source: MusicSource, rows: List<PlatformPlaylist>, account: StageCatalogAccount) =
+        rows.filter { it.source == source && account.accepts(it) }.map { platformPlaylist(it, account.owner) }
+
+    private fun platformPlaylist(item: PlatformPlaylist, accountId: String): ImmersivePlaylist {
+        val scope = if (item.source == MusicSource.QISHUI) "$accountId:${item.platformData[QISHUI_DIRECTORY_GENERATION]}" else accountId
+        val subtitle = if (item.source == MusicSource.QISHUI) item.qishuiDetailCountLabel()
+            else "${item.trackCount} 首"
+        return ImmersivePlaylist("${item.source.name}:$scope:${item.id}", item.name, subtitle,
+            item.artworkUrl, platform = item, source = item.source)
+    }
 
     private fun currentPluginPlaylists(selection: String?): List<ImmersivePlaylist> {
         val plugin = plugins.activeSource.value ?: return emptyList()
@@ -441,7 +473,7 @@ class ImmersiveViewModel @Inject constructor(
         return when (source) {
             MusicSource.PLUGIN -> currentPluginPlaylists(selected.key).any { it.key == item.key }
             MusicSource.LOCAL -> localCatalog.value.any { it.key == item.key }
-            else -> remoteCatalog.value[source]?.takeIf { it.accountId == accounts.value[source] }
+            else -> remoteCatalog.value[source]?.takeIf { it.account == accounts.value[source] }
                 ?.playlists?.any { it.key == item.key && it.source == source } == true
         }
     }
@@ -457,13 +489,14 @@ class ImmersiveViewModel @Inject constructor(
         }
         for (source in StageOnlineSources) {
             if (selected != null && selected != source) continue
-            val current = remoteCatalog.value[source]?.takeIf { it.accountId == accounts.value[source] } ?: continue
+            val current = remoteCatalog.value[source]?.takeIf { it.account == accounts.value[source] } ?: continue
             val confirmed = current.playlists.firstOrNull { it.key == key && it.source == source } ?: continue
             // Repository metadata is authoritative even before the combined display list updates.
             val latest = if (source == MusicSource.NETEASE)
-                netease.playlistCatalog.value.firstOrNull { it.id == confirmed.neteaseId }?.let { neteasePlaylist(it, current.accountId) }
-            else platforms.playlistCatalog.value[source].orEmpty().firstOrNull { it.id == confirmed.platform?.id && it.source == source }
-                ?.let { platformPlaylist(it, current.accountId) }
+                netease.playlistCatalog.value.firstOrNull { it.id == confirmed.neteaseId }?.let { neteasePlaylist(it, current.account.owner) }
+            else platforms.playlistCatalog.value[source].orEmpty().firstOrNull {
+                it.id == confirmed.platform?.id && it.source == source && current.account.accepts(it)
+            }?.let { platformPlaylist(it, current.account.owner) }
             if (latest?.key == key) return latest
         }
         return null
@@ -519,26 +552,21 @@ class ImmersiveViewModel @Inject constructor(
     fun openDetail(item: ImmersivePlaylist) {
         if (!active.value || !shelf.value || !isCurrentPlaylist(item)) return
         closeDetail()
-        if (item.source == MusicSource.QISHUI) {
-            detail.value = StagePlaylistDetail(item, loading = false, error = "汽水音乐暂不支持在应用内读取歌单歌曲")
-            return
-        }
         val generation = detailGeneration
         detail.value = StagePlaylistDetail(item)
         detailJob = viewModelScope.launch {
             try {
-                val songs = when {
-                    item.localId != null -> {
-                        val ids = local.observeSongIds(item.localId).first()
-                        if (ids.isEmpty()) emptyList() else {
-                            val downloaded = downloadRepository.completedPlayableSongs.value
-                            val mediaStoreSongs = try {
-                                music.loadSongs()
-                            } catch (e: SecurityException) {
-                                if (downloaded.isNotEmpty() && ids.any { id -> downloaded.any { it.id == id } }) {
+                val rows = when {
+                    item.localId != null -> local.observeSongIds(item.localId).flatMapLatest { ids ->
+                        if (ids.isEmpty()) flowOf(emptyList()) else combine(
+                            music.observeSongs(checkMediaChanges = false),
+                            downloadRepository.completedPlayableSongs,
+                        ) { result, downloaded ->
+                            val mediaStoreSongs = result.getOrElse { error ->
+                                if (error is SecurityException && downloaded.isNotEmpty() && ids.any { id -> downloaded.any { it.id == id } }) {
                                     emptyList()
                                 } else {
-                                    throw e
+                                    throw error
                                 }
                             }
                             val byId = com.songguomusic.app.ui.screens.playlist.mergeLocalPlaylistSongsById(
@@ -547,41 +575,56 @@ class ImmersiveViewModel @Inject constructor(
                             )
                             ids.mapNotNull(byId::get)
                         }
-                    }
-                    item.neteaseId != null -> netease.loadPlaylistSongs(item.neteaseId).second
-                    item.source == MusicSource.PLUGIN && item.platform != null -> plugins.playlistSongs(item.platform)
-                    item.platform != null -> platforms.loadPlaylistSongs(item.platform).second
-                    else -> emptyList()
+                    }.flowOn(Dispatchers.Default)
+                    item.neteaseId != null -> flowOf(netease.loadPlaylistSongs(item.neteaseId).second)
+                    item.source == MusicSource.PLUGIN && item.platform != null -> flowOf(plugins.playlistSongs(item.platform))
+                    item.platform != null -> flowOf(platforms.loadPlaylistSongs(item.platform).second)
+                    else -> flowOf(emptyList())
                 }
-                if (generation == detailGeneration && isCurrentPlaylist(item)) {
-                    detail.value = StagePlaylistDetail(item, songs, loading = false)
+                rows.collect { songs ->
+                    if (generation == detailGeneration && isCurrentPlaylist(item)) {
+                        detail.value = StagePlaylistDetail(item, songs, loading = false)
+                    }
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                if (generation == detailGeneration) detail.value = StagePlaylistDetail(item, loading = false,
-                    error = if (e is SecurityException) "请先到音乐库允许读取本地音乐" else "歌单暂时无法读取，请重试")
+                if (generation == detailGeneration && isCurrentPlaylist(item)) detail.value = StagePlaylistDetail(item, loading = false,
+                    error = when {
+                        item.source == MusicSource.QISHUI -> item.platform?.qishuiTrackListNote ?: "汽水歌单暂时无法读取，请重试"
+                        e is SecurityException || item.localId != null && !music.canReadSongs -> "请先到音乐库允许读取本地音乐"
+                        else -> "歌单暂时无法读取，请重试"
+                    })
             }
         }
     }
     fun closeDetail() { detailGeneration++; detailJob?.cancel(); detailJob = null; detail.value = null }
-    fun playDetail(index: Int) {
-        if (!active.value || !shelf.value) return
-        val current = detail.value ?: return
-        if (index !in current.songs.indices || !isCurrentPlaylist(current.playlist)) return
-        player.playQueue(current.songs, index, source = current.playlist.title,
-            playlistKey = current.playlist.libraryOrderKey, playlistArtworkUrl = current.playlist.artwork)
-        closeDetail()
+    fun playDetail(current: StagePlaylistDetail, index: Int): Boolean {
+        if (!active.value || !shelf.value || detail.value !== current) return false
+        val row = current.songs.getOrNull(index) ?: return false
+        if (!isCurrentPlaylist(current.playlist)) return false
+        val list = current.playlist
+        val started = if (row.source == MusicSource.QQ) {
+            player.playQqQueueSelection(current.songs, index, list.title, list.libraryOrderKey, list.artwork)
+        } else {
+            player.playQueue(current.songs, index, source = list.title,
+                playlistKey = list.libraryOrderKey, playlistArtworkUrl = list.artwork)
+        }
+        if (started) closeDetail()
+        return started
     }
     override fun onCleared() { stageArtworkCache.clear(); player.spectrumProcessor.setAnalysisEnabled(false); super.onCleared() }
 
     private data class CatalogRequest(
         val active: Boolean,
         val shelfOpen: Boolean,
-        val users: Map<MusicSource, String>,
+        val users: Map<MusicSource, StageCatalogAccount>,
         val selected: StageBrowsingSelection?,
         val plugin: PluginAppSource?,
     )
-    private data class CachedStageCatalog(val accountId: String, val loadedAtMs: Long, val playlists: List<ImmersivePlaylist>)
+    private data class StageCatalogAccount(val owner: String, val generation: String? = null) {
+        fun accepts(row: PlatformPlaylist) = row.source != MusicSource.QISHUI || row.belongsToQishuiLibrary(owner, generation)
+    }
+    private data class CachedStageCatalog(val account: StageCatalogAccount, val loadedAtMs: Long, val playlists: List<ImmersivePlaylist>)
     private data class CachedPluginCatalog(val source: PluginAppSource, val playlists: List<ImmersivePlaylist>) {
         fun matches(current: PluginAppSource?): Boolean = current != null && source.id == current.id &&
             source.scope == current.scope && source.contentHash == current.contentHash &&

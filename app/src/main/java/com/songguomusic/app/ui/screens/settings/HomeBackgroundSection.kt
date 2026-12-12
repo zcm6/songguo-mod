@@ -129,8 +129,8 @@ internal fun rememberHomeBackgroundSectionContent(
     val content: @Composable () -> Unit = {
         Column(
             Modifier.fillMaxWidth().settingsDetailSurface(shape)
-                .testTag("settings_home_background").padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .testTag("settings_home_background").padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {

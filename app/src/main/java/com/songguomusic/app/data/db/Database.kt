@@ -89,6 +89,9 @@ interface PlaylistDao {
     @Query("SELECT * FROM playlist_songs WHERE playlistId = :playlistId ORDER BY addedAt DESC")
     fun observeSongs(playlistId: Long): Flow<List<PlaylistSongEntity>>
 
+    @Query("SELECT * FROM playlist_songs")
+    fun observeAllSongs(): Flow<List<PlaylistSongEntity>>
+
     @Query("SELECT playlistId, COUNT(*) AS songCount FROM playlist_songs GROUP BY playlistId")
     fun observeSongCounts(): Flow<List<PlaylistSongCount>>
 

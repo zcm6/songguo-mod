@@ -101,7 +101,7 @@ fun CatalogAlbumScreen(
         remember(playbackGlassColor) { deriveAmbientCollectionPalette(playbackGlassColor) },
     )
     var addTarget by remember(album?.stableKey) { mutableStateOf<Song?>(null) }
-    var batchAddTarget by remember(album?.stableKey) { mutableStateOf<CatalogBatchCollectTarget?>(null) }
+    var batchAddTarget by remember(album?.stableKey) { mutableStateOf<List<Song>?>(null) }
     var incompleteDownload by remember(album?.stableKey) { mutableStateOf<CatalogLoadAllResult.Incomplete?>(null) }
     val selection = rememberPlaylistBatchSelection(songs.items, resetKey = album?.stableKey)
     val visibleSongs = remember(songs.items) { playlistVisibleSongs(songs.items, "") }
@@ -112,9 +112,10 @@ fun CatalogAlbumScreen(
     val shuffle = rememberPlayerLaunchWithoutSongOrigin { viewModel.playLoaded(true, onOpenCollectionPlayer) }
 
     LaunchedEffect(album?.stableKey, profileLoading) {
-        // Wait for the platform's canonical album identity and let the page transition settle
-        // before querying cloud album collection status.
-        if (!profileLoading) {
+        if (album == null) {
+            collectionViewModel.bind(null)
+        } else if (!profileLoading) {
+            // Wait for the canonical identity before reading this account's album collection.
             kotlinx.coroutines.delay(300L)
             collectionViewModel.bind(album)
         }
@@ -251,7 +252,9 @@ fun CatalogAlbumScreen(
                 } else "${songs.items.size} 首"
                 val albumCollection = collectionState.takeIf { it.albumKey == album.stableKey }
                     ?: AlbumCollectionUiState(albumKey = album.stableKey, checking = true)
-                val supportsCollect = album.source in setOf(MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU)
+                val supportsCollect = album.source in setOf(
+                    MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN,
+                )
                 PlaylistBatchBar(
                     selection = selection,
                     visibleSongs = visibleSongs,
@@ -266,13 +269,7 @@ fun CatalogAlbumScreen(
                     onCollect = if (supportsCollect) {
                         {
                             val picked = selection.selectedSongs(songs.items)
-                            if (picked.isNotEmpty()) {
-                                batchAddTarget = CatalogBatchCollectTarget(
-                                    songs = picked,
-                                    expectedOwner = viewModel.snapshotAccountOwner(album.source),
-                                )
-                                viewModel.loadWritablePlaylists(album.source)
-                            }
+                            if (picked.isNotEmpty()) batchAddTarget = picked
                         }
                     } else null,
                     onDownload = if (album.source == MusicSource.NETEASE && albumDownloadRequest != null) {
@@ -304,9 +301,9 @@ fun CatalogAlbumScreen(
                     .padding(horizontal = PageCardMetrics.HorizontalPadding)
                     .testTag("catalog_album_tracks")) {
                     CatalogSongSection(
-                        state = songs, palette = palette, viewModel = viewModel,
+                        source = album.source, state = songs, palette = palette, viewModel = viewModel,
                         onOpenPlayer = onOpenPlayer, onLoadMore = { viewModel.loadSongs() },
-                        onAddToPlaylist = { song -> addTarget = song; viewModel.loadWritablePlaylists(song.source) },
+                        onAddToPlaylist = { song -> addTarget = song },
                         emptyMessage = "暂未获取到这张专辑的曲目", showToolbar = false,
                         selection = selection,
                         selectionEnabled = !playbackBusy && !batchBusy && !loadingAllForDownload,
@@ -317,8 +314,7 @@ fun CatalogAlbumScreen(
         }
         batchAddTarget?.let { target ->
             CatalogBatchPlaylistDialog(
-                songs = target.songs,
-                expectedOwner = target.expectedOwner,
+                songs = target,
                 glassColor = palette.accent,
                 viewModel = viewModel,
                 onCompleted = selection::finish,

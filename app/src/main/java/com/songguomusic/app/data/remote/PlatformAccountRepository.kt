@@ -1,7 +1,17 @@
 package com.songguomusic.app.data.remote
 
 import com.songguomusic.app.data.model.CatalogAlbum
+import com.songguomusic.app.data.model.CatalogArtist
+import com.songguomusic.app.data.model.isQishuiCatalogId
+import com.songguomusic.app.data.remote.catalog.QqCatalogProvider
 import com.songguomusic.app.data.remote.catalog.parseQqCatalogSong
+import com.songguomusic.app.data.remote.catalog.qqPayPlayFlag
+import com.songguomusic.app.data.remote.catalog.qqWrapperMatchesTrack
+import com.songguomusic.app.data.model.readQqSongIdentifiers
+import com.songguomusic.app.data.cache.favoriteIdentityKey
+import com.songguomusic.app.data.model.QqSongIdentifiers
+import com.songguomusic.app.data.model.matchesPlatformTrack
+import com.songguomusic.app.data.model.qqSongIdentifiers
 import com.songguomusic.app.data.remote.catalog.parseKugouCatalogReferences
 import com.songguomusic.app.data.remote.catalog.validCatalogId
 import com.songguomusic.app.data.remote.catalog.CatalogLoadException
@@ -24,6 +34,7 @@ import com.songguomusic.app.data.cache.MetadataReadCoordinator
 import com.songguomusic.app.data.cache.MetadataRefreshState
 import com.songguomusic.app.data.cache.MetadataResponseException
 import com.songguomusic.app.data.cache.MetadataSnapshot
+import com.songguomusic.app.data.cache.MetadataSnapshotFiles
 import com.songguomusic.app.data.cache.isTransientMetadataFailure
 import com.songguomusic.app.data.cache.PlaylistSongMemoryCache
 import com.songguomusic.app.data.cache.PlaylistSongDiskCache
@@ -37,6 +48,7 @@ import com.songguomusic.app.data.plugins.PluginAppSource
 import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.util.KeyedRequestLanes
+import kotlinx.coroutines.flow.flowOn
 import com.songguomusic.app.util.RecentAccessIndex
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.security.KeyStore
@@ -110,12 +122,44 @@ import okhttp3.RequestBody.Companion.toRequestBody
 internal val Context.platformAccountStore: DataStore<Preferences> by preferencesDataStore("platform_accounts")
 
 @Serializable
-private data class CachedPlatformDailyPayload(
+internal data class CachedPlatformDailyPayload(
     val windowDate: String,
     val loadedAt: Long,
     val songs: List<Song>,
     val accountId: String = "",
-)
+    val qqDailyPlaylistId: Long? = null,
+) {
+    fun canRestore(source: MusicSource, owner: String, window: LocalDate): Boolean =
+        isRecommendationCacheForAccount(accountId, owner) && (source != MusicSource.QQ ||
+            (qqDailyPlaylistId != null && qqDailyPlaylistId > 0 && windowDate == window.toString() &&
+                songs.all { it.source == MusicSource.QQ }))
+}
+
+/** Pending hearts are presentation only. Persistence, system ratings and write decisions use snapshot. */
+internal data class AccountFavoriteSnapshot(
+    val accountId: String,
+    val snapshot: FavoriteSnapshot?,
+    private val pending: Map<String, QishuiHeartTap> = emptyMap(),
+) {
+    fun lookup(song: Song, owner: String?, includePending: Boolean = true): Boolean? {
+        if (owner.isNullOrBlank() || owner != accountId) return null
+        val key = song.favoriteIdentityKey()
+        if (includePending && song.source == MusicSource.QISHUI) pending[key]?.target?.let { return it }
+        return snapshot?.lookup(key)
+    }
+
+    fun beginTap(key: String, tap: QishuiHeartTap): AccountFavoriteSnapshot {
+        if (key in pending) throw CancellationException("正在处理这首歌的红心")
+        return copy(pending = pending + (key to tap))
+    }
+
+    fun updateTap(key: String, tap: QishuiHeartTap, target: Boolean?): AccountFavoriteSnapshot {
+        val active = pending[key]?.takeIf { it.request === tap.request } ?: return this
+        if (target == null) return copy(pending = pending - key)
+        if (target == active.target) return this
+        return copy(pending = pending + (key to active.copy(target = target)))
+    }
+}
 
 data class PlatformSession(
     val source: MusicSource,
@@ -128,7 +172,13 @@ data class PlatformSession(
     val vipType: Int = 0,
     val vipKnown: Boolean = false,
     val kugouEdition: KugouClientEdition? = null,
+    val credentialGeneration: String = "",
+    val qishuiDirectoryIdVerified: Boolean = false,
+    val checkedInToday: Boolean = false,
 )
+
+internal val PlatformSession.credentialGenerationOrNull: String?
+    get() = credentialGeneration.takeIf(String::isNotBlank)
 
 @Serializable
 data class PlatformPlaylist(
@@ -142,12 +192,36 @@ data class PlatformPlaylist(
     val owned: Boolean = writable,
     val creatorName: String = "",
     val favorite: Boolean = false,
+    /** Tracks explicitly returned with a Qishui library row. Null means no track list was obtained. */
+    val qishuiTracks: List<Song>? = null,
 )
 
 data class PlatformPlaylistMutation(
     val source: MusicSource,
     val playlistId: String,
 )
+
+internal data class CachedPlatformSongs(
+    val loadedAt: Long,
+    val value: Pair<PlatformPlaylist, List<Song>>,
+    val accountId: String,
+    val networkReadRevision: Long = 0L,
+    val qishuiDirectoryRow: PlatformPlaylist? = null,
+)
+
+/** A detail refresh can finish while a write's readback is waiting for this same playlist lock. */
+internal suspend fun KeyedRequestLanes<String>.withPlaylistSongUpdate(
+    key: String,
+    readRevision: Long?,
+    retained: () -> CachedPlatformSongs?,
+    update: suspend (AtomicLong, CachedPlatformSongs?, Boolean) -> Unit,
+) = withLane(key) { lane ->
+    lane.mutex.withLock {
+        val cached = retained()
+        val mayReplaceDetail = readRevision == null || (cached?.networkReadRevision ?: 0L) <= readRevision
+        update(lane.revision, cached, mayReplaceDetail)
+    }
+}
 
 private fun sanitizeDailySong(song: Song): Song = song.copy(remoteStreamUrl = null)
 
@@ -163,20 +237,22 @@ internal data class KugouPlaylistRow(
 /** Mirrors Kugou's v7 catalog shape while retaining the order returned by the service. */
 internal fun extractKugouPlaylistRows(root: JsonObject): List<KugouPlaylistRow> {
     val data = root["data"] as? JsonObject ?: root
-    val directInfo = data["info"]
-    if (directInfo is JsonArray) {
-        return directInfo.mapNotNull { item ->
-            (item as? JsonObject)?.let { KugouPlaylistRow(it, KugouPlaylistCategory.CREATED) }
+    val direct = data["info"]
+    val rows = mutableListOf<KugouPlaylistRow>()
+    var foundList = false
+    fun append(container: JsonObject, key: String, category: KugouPlaylistCategory) {
+        val value = container[key] ?: return
+        val items = value as? JsonArray ?: error("酷狗歌单目录格式异常，请刷新后重试")
+        foundList = true
+        items.forEach { raw ->
+            val item = raw as? JsonObject ?: error("酷狗歌单目录含有无法识别的条目")
+            rows.add(KugouPlaylistRow(item, category))
         }
     }
-
-    val info = directInfo as? JsonObject ?: data
-    return buildList {
-        fun append(container: JsonObject, key: String, category: KugouPlaylistCategory) {
-            (container[key] as? JsonArray).orEmpty().forEach { raw ->
-                (raw as? JsonObject)?.let { add(KugouPlaylistRow(it, category)) }
-            }
-        }
+    if (direct is JsonArray) {
+        append(data, "info", KugouPlaylistCategory.CREATED)
+    } else {
+        val info = if (direct == null) data else direct as? JsonObject ?: error("酷狗歌单目录格式异常")
         append(info, "collect", KugouPlaylistCategory.COLLECTED)
         append(info, "love", KugouPlaylistCategory.CREATED)
         append(info, "self", KugouPlaylistCategory.CREATED)
@@ -185,6 +261,8 @@ internal fun extractKugouPlaylistRows(root: JsonObject): List<KugouPlaylistRow> 
         val legacy = (root["plist"] as? JsonObject)?.get("list") as? JsonObject
         legacy?.let { append(it, "info", KugouPlaylistCategory.COLLECTED) }
     }
+    check(foundList) { "酷狗歌单目录响应缺少列表，请刷新后重试" }
+    return rows
 }
 
 /** Kugou cloud lists are returned oldest-first; the reference client presents newest-first. */
@@ -224,11 +302,557 @@ internal fun kugouAccountListId(item: JsonObject, category: KugouPlaylistCategor
     return if (created) nonZero("list_create_listid").orEmpty() else ""
 }
 
+/** Stable identity key for deduplicating Kugou cloud-list entries across paginated reads. */
+internal fun kugouCatalogRowIdentity(item: JsonObject, category: KugouPlaylistCategory): String {
+    fun primitive(key: String) = (item[key] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+    val listId = kugouAccountListId(item, category)
+    if (listId.isNotBlank()) return "list:$listId"
+    val globalId = primitive("global_collection_id").ifBlank { primitive("global_specialid") }
+    if (globalId.isNotBlank()) return "global:$globalId"
+    val source = primitive("source")
+    if (source == "2") {
+        kugouCollectedAlbumId(item)?.let { return "album:$it" }
+    }
+    val specialId = primitive("specialid").takeUnless { it == "0" }.orEmpty()
+    if (specialId.isNotBlank()) return "special:$specialId"
+    return "raw:${source}:${primitive("name")}:${primitive("list_create_listid")}"
+}
+
+/**
+ * Pure Kugou cloud-list row parser for playlists (excludes album rows and soft-deleted rows).
+ * Treats `list_create_userid == "0"` as self/unspecified so self-created playlists are never
+ * misclassified out of "我的歌单" into collected playlists.
+ */
+internal fun parseKugouPlaylistRow(
+    row: KugouPlaylistRow,
+    ownerUserId: String,
+    cloudPrefix: String = "cloudlist:",
+    normalizeCover: (String?) -> String = { it.orEmpty() },
+): PlatformPlaylist? {
+    val item = row.item
+    if (isKugouDeletedCatalogItem(item) || isKugouAlbumCollection(item)) return null
+    fun textField(vararg keys: String): String? = keys.firstNotNullOfOrNull { key ->
+        (item[key] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotBlank)
+    }
+    fun longField(vararg keys: String): Long? = keys.firstNotNullOfOrNull { key ->
+        (item[key] as? JsonPrimitive)?.contentOrNull?.trim()?.toLongOrNull()
+    }
+    val globalCollectionId = textField("global_collection_id")
+    val accountListId = kugouAccountListId(item, row.category)
+    val creatorListId = textField("list_create_listid")?.takeUnless { it == "0" }
+    val specialId = textField("specialid")?.takeUnless { it == "0" }
+        ?: textField("global_specialid")
+        ?: globalCollectionId
+    val name = textField("name", "specialname", "listname") ?: return null
+    val favorite = isKugouMyFavoritePlaylist(item)
+    val wireType = longField("type", "list_type")?.toInt()
+    val creatorId = textField(
+        "list_create_userid", "create_userid", "creator_userid", "user_id", "userid", "uid",
+    )?.filter(Char::isDigit)?.takeIf { it.isNotBlank() && it.any { c -> c != '0' } }.orEmpty()
+    val owned = when {
+        favorite -> true
+        creatorId.isNotBlank() -> creatorId == ownerUserId
+        wireType != null -> wireType == 0
+        row.category == KugouPlaylistCategory.CREATED -> true
+        row.category == KugouPlaylistCategory.COLLECTED -> false
+        else -> accountListId.isNotBlank() && globalCollectionId.isNullOrBlank()
+    }
+    val writableListId = accountListId.takeIf { owned && it.isNotBlank() }
+    val id = writableListId?.let { "$cloudPrefix$it" }
+        ?: specialId
+        ?: accountListId.takeIf(String::isNotBlank)?.let { "$cloudPrefix$it" }
+        ?: return null
+    val creator = textField("list_create_username", "username", "nickname", "creator_name").orEmpty()
+    val count = longField("count", "songcount", "song_count")?.toInt()?.coerceAtLeast(0) ?: 0
+    return PlatformPlaylist(
+        MusicSource.KUGOU,
+        id,
+        name,
+        count,
+        normalizeCover(textField("pic", "imgurl")),
+        writable = writableListId != null,
+        platformData = buildMap {
+            writableListId?.let { put("listid", it) }
+            if (accountListId.isNotBlank()) put("account_listid", accountListId)
+            creatorListId?.let { put("list_create_listid", it) }
+            specialId?.let { put("specialid", it) }
+            globalCollectionId?.let { put("global_collection_id", it) }
+            textField("is_def")?.let { put("is_def", it) }
+            put("category", if (owned) "created" else "collected")
+        },
+        owned = owned,
+        creatorName = creator,
+        favorite = owned && favorite,
+    )
+}
+
+/**
+ * Paginates Kugou's unified cloud-list catalogue across all pages (`page = 1, 2, ...`), stopping
+ * cleanly when a page returns fewer than [pageSize] items, returns zero unseen entries (protecting
+ * against servers that ignore `page`), or hits [maxPages].
+ */
+internal suspend fun loadAllKugouCatalogPages(
+    pageSize: Int = 50,
+    maxPages: Int = 60,
+    fetchPage: suspend (page: Int) -> JsonObject,
+): List<KugouPlaylistRow> {
+    val collected = mutableListOf<KugouPlaylistRow>()
+    val seenKeys = mutableSetOf<String>()
+    var page = 1
+    while (page <= maxPages) {
+        val root = fetchPage(page)
+        val rows = extractKugouPlaylistRows(root)
+        var addedInPage = 0
+        for (row in rows) {
+            val identity = kugouCatalogRowIdentity(row.item, row.category)
+            if (seenKeys.add(identity)) {
+                collected.add(row)
+                addedInPage++
+            }
+        }
+        if (rows.size < pageSize || addedInPage == 0) break
+        page++
+    }
+    return collected
+}
+
 /** Only `is_def=2` identifies Kugou's account-level "我喜欢" cloudlist. */
 internal fun isKugouMyFavoritePlaylist(item: JsonObject): Boolean {
     val isDef = (item["is_def"] as? JsonPrimitive)?.contentOrNull?.trim()?.toIntOrNull()
     return isDef == 2
 }
+
+internal enum class QqPlaylistSection { CREATED, COLLECTED, FAVORITES, DIRECTORY, STANDARD, MUSICU_DETAIL }
+
+internal enum class QqWriteReceipt { ACCEPTED, REJECTED, UNKNOWN }
+
+private fun JsonObject.qqField(name: String) = (this[name] as? JsonPrimitive)?.contentOrNull?.trim()
+
+/** Legacy CGI success is zero. HTTP status, generic status flags and missing codes cannot acknowledge a write. */
+internal fun qqCgiReceipt(root: JsonObject, legacyDirectory: Boolean = false): QqWriteReceipt {
+    val primary = if (legacyDirectory) listOf("code", "retcode", "ret") else listOf("code", "retcode")
+    val containers = listOfNotNull(root, root["data"] as? JsonObject)
+    val codes = containers.flatMap { value ->
+        (primary + listOf("subcode", "retCode")).filter(value::containsKey).map { value.qqField(it)?.toLongOrNull() }
+    }
+    return when {
+        codes.any { it != null && it != 0L } -> QqWriteReceipt.REJECTED
+        primary.none(root::containsKey) || codes.any { it == null } -> QqWriteReceipt.UNKNOWN
+        else -> QqWriteReceipt.ACCEPTED
+    }
+}
+
+internal data class QqPlaylistPage(val rows: JsonArray, val total: Int?, val hasMore: Boolean?)
+
+internal fun JsonObject.qqTotal(vararg names: String): Int? {
+    val totals = names.filter(::containsKey).map { name ->
+        qqField(name)?.toIntOrNull()?.takeIf { it >= 0 } ?: error("QQ 歌单总数无效")
+    }.distinct()
+    check(totals.size <= 1) { "QQ 歌单总数不一致，请重新刷新" }
+    return totals.firstOrNull()
+}
+
+internal fun parseQqPlaylistPage(root: JsonObject, section: QqPlaylistSection, expectedId: String? = null): QqPlaylistPage {
+    if (section != QqPlaylistSection.MUSICU_DETAIL) {
+        check(qqCgiReceipt(root, section == QqPlaylistSection.DIRECTORY) == QqWriteReceipt.ACCEPTED) { "QQ 未确认歌单读取，请刷新核对" }
+    }
+    val container = when (section) {
+        QqPlaylistSection.MUSICU_DETAIL -> qqMusicuData(root)
+        QqPlaylistSection.DIRECTORY -> root
+        QqPlaylistSection.STANDARD -> ((root["cdlist"] as? JsonArray)?.singleOrNull() as? JsonObject)?.also { cd ->
+            val returned = cd.qqField("disstid") ?: cd.qqField("dissid")
+            check(expectedId == null || returned == null || returned == expectedId) { "QQ 返回了其他歌单" }
+        }
+        else -> root["data"] as? JsonObject
+    } ?: error("QQ 歌单响应缺少目录资料")
+    val rowsKey = when (section) {
+        QqPlaylistSection.CREATED -> "disslist"
+        QqPlaylistSection.COLLECTED -> "cdlist"
+        QqPlaylistSection.DIRECTORY -> "SongList"
+        else -> "songlist"
+    }
+    val rows = container[rowsKey] as? JsonArray ?: error("QQ 歌单响应缺少列表，保留已有内容")
+    check(rows.all { it is JsonObject }) { "QQ 歌单含有无法识别的条目，保留已有内容" }
+    val total = when (section) {
+        QqPlaylistSection.CREATED -> container.qqTotal("totaldiss", "total")
+        QqPlaylistSection.COLLECTED -> container.qqTotal("totalcd", "totaldiss", "total")
+        QqPlaylistSection.FAVORITES -> container.qqTotal("totalsong")
+        QqPlaylistSection.DIRECTORY -> {
+            val dir = container["DirInfo"] as? JsonObject
+            val returned = dir?.qqField("DirId") ?: dir?.qqField("dirid")
+            check(expectedId == null || returned == null || returned == expectedId) { "QQ 返回了其他目录" }
+            dir?.qqTotal("SongNum", "SongCount", "songnum") ?: container.qqTotal("SongNum", "SongCount", "total")
+        }
+        QqPlaylistSection.STANDARD, QqPlaylistSection.MUSICU_DETAIL -> container.qqTotal("total_song_num") ?: container.qqTotal("songnum")
+    }
+    if (section == QqPlaylistSection.MUSICU_DETAIL) {
+        check(container.qqTotal("songlist_size")?.let { it == rows.size } != false) { "QQ 歌单曲目数与当前页不一致" }
+        check(total != null || "hasmore" in container) { "QQ 未确认歌单曲目完整度" }
+    }
+    val more = listOf("hasMore", "hasmore", "has_more").filter(container::containsKey).map {
+        when (container.qqField(it)) {
+            "1", "true" -> true
+            "0", "false" -> false
+            else -> error("QQ 歌单分页标记无效")
+        }
+    }.distinct()
+    check(more.size <= 1) { "QQ 歌单分页标记不一致" }
+    return QqPlaylistPage(rows, total, more.firstOrNull())
+}
+
+/** Each offset counts all wire rows, including system rows omitted from presentation. */
+private suspend fun <T : Any> readQqPlaylistPages(
+    section: QqPlaylistSection,
+    pageSize: Int,
+    expectedId: String? = null,
+    catalogCount: Int? = null,
+    decode: (JsonObject) -> Pair<T?, List<String>>,
+    load: suspend (offset: Int, size: Int) -> JsonObject,
+): List<T> {
+    require(pageSize > 0)
+    val collected = mutableListOf<T>()
+    val previousKeys = mutableSetOf<String>()
+    var offset = 0
+    var total: Int? = null
+    while (true) {
+        check(offset <= Int.MAX_VALUE - pageSize) { "QQ 歌单条目数超出支持范围" }
+        val page = parseQqPlaylistPage(load(offset, pageSize), section, expectedId)
+        if (page.total != null) {
+            check(total == null || total == page.total) { "QQ 歌单在翻页期间发生变化，请刷新" }
+            total = page.total
+        }
+        for (row in page.rows) {
+            val (item, keys) = decode(row as JsonObject)
+            check(keys.isNotEmpty() && keys.none(previousKeys::contains)) { "QQ 歌单包含重复或冲突的条目，保留已有内容" }
+            previousKeys.addAll(keys)
+            if (item != null) collected.add(item)
+        }
+        check(page.rows.size <= Int.MAX_VALUE - offset) { "QQ 歌单条目数超出支持范围" }
+        val end = offset + page.rows.size
+        if (section == QqPlaylistSection.STANDARD) {
+            // The CD response is a single document. Its request has no verified offset control.
+            val expected = total ?: catalogCount
+            if (end > 0 && page.hasMore != false && (total == null || total > end) &&
+                (page.hasMore == true || total != null)) throw QqIncompleteStandardPlaylist(page.rows, total)
+            check(page.hasMore != true && (expected?.let { end == it } ?: (page.hasMore == false))) {
+                "QQ 未返回可核对的完整歌单，保留已有内容"
+            }
+            return collected
+        }
+        val knownTotal = total
+        check(knownTotal == null || end <= knownTotal) { "QQ 歌单的条目数与总数不一致" }
+        val more = page.hasMore ?: knownTotal?.let { end < it } ?: page.rows.isNotEmpty()
+        check(knownTotal == null || more == (end < knownTotal)) { "QQ 歌单分页与总数不一致" }
+        if (!more) {
+            check(knownTotal != null || catalogCount == null || end >= catalogCount) { "QQ 歌单未达到目录所列数量，请刷新核对" }
+            return collected
+        }
+        check(end > offset) { "QQ 歌单未读完，保留已有内容" }
+        offset = end
+    }
+}
+
+internal suspend fun readQqCatalogPages(
+    section: QqPlaylistSection, pageSize: Int, owner: String, load: suspend (Int, Int) -> JsonObject,
+): List<PlatformPlaylist> = readQqPlaylistPages(section, pageSize, decode = { row ->
+    val playlist = parseQqCatalogPlaylist(row, section, owner)
+    val dir = if (playlist == null) row.qqField("dirid") else playlist.platformData["dirid"]
+    val keys = listOfNotNull(playlist?.id?.let { "playlist:$it" }, dir?.let { "dir:$it" })
+    playlist to keys
+}, load = load)
+
+internal suspend fun readQqSongPages(
+    section: QqPlaylistSection, pageSize: Int, expectedId: String? = null, catalogCount: Int? = null,
+    load: suspend (Int, Int) -> JsonObject,
+): List<Song> = readQqPlaylistPages(section, pageSize, expectedId, catalogCount, decode = { row ->
+    val song = parseQqPlaylistSong(row, section)
+    val ids = song.qqSongIdentifiers()
+    song to listOfNotNull(ids.id, ids.mid)
+}, load = load)
+
+/** Only comparable QQ track identities can establish absence. A conflicting pair cannot prove a change. */
+internal fun qqPlaylistMembership(songs: List<Song>, target: Song): Boolean? {
+    val wanted = target.qqSongIdentifiers()
+    if (wanted.id == null && wanted.mid == null) return null
+    val matches = mutableSetOf<QqSongIdentifiers>()
+    var incomparable = false
+    for (row in songs) {
+        if (row.source != MusicSource.QQ) return null
+        val ids = row.qqSongIdentifiers()
+        if (wanted.matches(ids)) {
+            matches += ids
+        } else if ((wanted.id != null && wanted.id == ids.id) || (wanted.mid != null && wanted.mid == ids.mid)) {
+            return null
+        } else if ((wanted.id == null || ids.id == null) && (wanted.mid == null || ids.mid == null)) {
+            incomparable = true
+        }
+    }
+    if (matches.mapNotNull { it.id }.distinct().size > 1 || matches.mapNotNull { it.mid }.distinct().size > 1) return null
+    return when {
+        matches.isNotEmpty() -> true
+        incomparable -> null
+        else -> false
+    }
+}
+
+internal class QqReadbackConflict(val observed: Boolean) : IllegalStateException("QQ 歌单回读与请求不一致，请以刷新后的状态为准")
+
+internal fun qqTrackWriteTarget(previous: Boolean, requested: Boolean?): Boolean? = (requested ?: !previous).takeIf { it != previous }
+
+private class QqPlaylistWriteUnknown : IllegalStateException("QQ 未明确确认歌单操作，请刷新目录核对")
+internal class QqMusicuRejected(val code: Long, favorite: Boolean = false) : IllegalStateException(
+    if (favorite) "QQ 音乐未接受收藏操作（$code）"
+    else "QQ 拒绝了歌单操作（$code），请核对登录与歌单权限",
+)
+
+/** The musicu envelope, the named request, and a write result each have their own status. */
+internal fun qqPlaylistWriteData(root: JsonObject?): JsonObject = qqMusicuData(root, write = true)
+
+internal fun qqMusicuData(root: JsonObject?, write: Boolean = false): JsonObject {
+    val req = root?.get("req") as? JsonObject
+    val data = req?.get("data") as? JsonObject
+    val expected = listOf(root?.qqField("code"), req?.qqField("code")) +
+        if (write) listOf(data?.qqField("retCode")) else emptyList()
+    val additional = listOfNotNull(root, req, data).flatMap { layer ->
+        listOf("code", "retCode", "retcode", "subcode").filter(layer::containsKey).map(layer::qqField)
+    }
+    val codes = (expected + additional).map { it?.toLongOrNull() }
+    codes.firstOrNull { it != null && it != 0L }?.let { throw QqMusicuRejected(it) }
+    if (codes.any { it != 0L } || data == null) throw QqPlaylistWriteUnknown()
+    return data
+}
+
+private const val QQ_FAVORITES_ID = "profile:favorites"
+private const val QQ_DIR_PREFIX = "profile:dir:"
+private const val QQ_TRACK_COVER = "qq_track_cover"
+
+internal fun PlatformPlaylist.withConfirmedSongs(songs: List<Song>): PlatformPlaylist {
+    val trackCover = songs.firstOrNull()?.remoteArtworkUrl?.takeIf(String::isNotBlank)
+    if (source != MusicSource.QQ || favorite || !owned || !writable) {
+        return copy(trackCount = songs.size, artworkUrl = trackCover ?: artworkUrl)
+    }
+    // Directory artwork belongs to the playlist. A fallback cover follows its current first track.
+    if (artworkUrl.isNotBlank() && platformData[QQ_TRACK_COVER] != "true") return copy(trackCount = songs.size)
+    return copy(trackCount = songs.size, artworkUrl = trackCover.orEmpty(), platformData =
+        if (trackCover == null) platformData - QQ_TRACK_COVER else platformData + (QQ_TRACK_COVER to "true"))
+}
+
+internal fun qqFavoritePlaylist(owner: String, cached: PlatformPlaylist? = null): PlatformPlaylist =
+    cached?.takeIf { it.source == MusicSource.QQ && it.id == QQ_FAVORITES_ID && it.owned && it.writable && it.favorite &&
+        it.platformData["qq_owner"] == owner }
+        ?: PlatformPlaylist(MusicSource.QQ, QQ_FAVORITES_ID, "我喜欢的歌曲", writable = true, favorite = true,
+            platformData = mapOf("virtual" to "favorite_songs", "qq_owner" to owner))
+
+private fun JsonObject.qqId(name: String): String? = qqField(name)?.toLongOrNull()?.takeIf { it > 0L }?.toString()
+
+internal fun validateQqOwnedPlaylistPage(root: JsonObject, owner: String, dirId: String, tid: Long, encryptedOwner: String?, first: Boolean) {
+    val data = qqMusicuData(root)
+    val info = data["dirinfo"] as? JsonObject
+    if (info == null && !first) return
+    check(info != null) { "QQ 未返回可核对的歌单目录信息" }
+    val directories = listOfNotNull(info.qqId("dirid"), info.qqId("dirId"))
+    val playlistIds = listOfNotNull(info.qqId("id"), info.qqId("tid"), info.qqId("dissid"), info.qqId("disstid"))
+    check(directories.all { it == dirId } && (tid == 0L || playlistIds.all { it == tid.toString() })) { "QQ 返回了其他歌单" }
+    check(directories.isNotEmpty() || (tid > 0L && playlistIds.isNotEmpty())) { "QQ 未确认返回的歌单编号" }
+    val creator = info["creator"] as? JsonObject
+    val musicId = creator?.qqId("musicid")
+    val encUin = creator?.qqField("encrypt_uin")?.takeIf(String::isNotBlank)
+    check((musicId == null || musicId == owner) && (encryptedOwner == null || encUin == null || encUin == encryptedOwner)) {
+        "QQ 返回了其他账号的歌单"
+    }
+}
+
+internal fun parseQqCatalogPlaylist(row: JsonObject, section: QqPlaylistSection, owner: String): PlatformPlaylist? {
+    val created = section == QqPlaylistSection.CREATED
+    require(created || section == QqPlaylistSection.COLLECTED)
+    val dirId = if (created) row.qqId("dirid") else null
+    val dissId = row.qqId("dissid") ?: if (created) row.qqId("tid") else null
+    // The account's system row may have no published diss ID. The dedicated favorites entry represents it.
+    if (created && (dirId == "201" || (row.qqField("dirid") == "0" && dissId == null))) return null
+    val name = (if (created) row.qqField("diss_name") ?: row.qqField("title") else row.qqField("dissname"))
+        ?.takeIf(String::isNotBlank) ?: error("QQ 歌单条目缺少名称，保留已有目录")
+    val id = dissId ?: dirId?.let { "$QQ_DIR_PREFIX$it" } ?: error("QQ 歌单条目缺少编号，保留已有目录")
+    val count = if (created) row.qqTotal("song_count", "song_num", "song_cnt") else row.qqTotal("songnum", "song_count")
+    val cover = if (created) row.qqField("diss_cover") ?: row.qqField("cover") else row.qqField("logo")
+    return PlatformPlaylist(MusicSource.QQ, id, name, count ?: 0, normalizeArtwork(cover),
+        writable = created && dirId != null, owned = created,
+        creatorName = if (created) "" else row.qqField("nickname") ?: row.qqField("creator") ?: row.qqField("uin").orEmpty(),
+        platformData = buildMap {
+            put("qq_owner", owner)
+            dirId?.let { put("dirid", it) }
+            if (!created) put("collected", "true")
+            if (count != null) put("qq_count_known", "true")
+        })
+}
+
+/** The signed-in directory is authoritative only when the service returned all rows. */
+internal fun parseQqOwnedCatalog(root: JsonObject, owner: String): List<PlatformPlaylist>? {
+    val data = qqMusicuData(root)
+    if (data.qqField("bFinish") !in setOf("1", "true")) return null
+    val raw = data["v_playlist"] as? JsonArray ?: return null
+    val total = data.qqTotal("total") ?: return null
+    if (raw.size != total) return null
+    val rows = raw.mapNotNull { value ->
+        val row = value as? JsonObject ?: error("QQ 自建歌单响应有无法核对的条目")
+        // uin may be encrypted. Check a numeric owner when the provider includes one.
+        check(row.qqId("uin")?.let { it == owner } != false) { "QQ 返回了其他账号的歌单目录" }
+        val aliases = mapOf(
+            "dirid" to (row["dirid"] ?: row["dirId"]), "tid" to (row["tid"] ?: row["id"]),
+            "diss_name" to (row["dirName"] ?: row["title"] ?: row["name"] ?: row["dissname"]),
+            "song_count" to (row["songnum"] ?: row["songNum"] ?: row["song_cnt"]),
+            "diss_cover" to (row["picUrl"] ?: row["picurl"] ?: row["cover"] ?: row["logo"] ?: row["bigpicUrl"]),
+        ).mapNotNull { (name, item) -> item?.let { name to it } }.toMap()
+        parseQqCatalogPlaylist(JsonObject(row + aliases), QqPlaylistSection.CREATED, owner)
+    }
+    check(rows.distinctBy(PlatformPlaylist::id).size == rows.size &&
+        rows.mapNotNull(::qqDirectoryId).let { it.distinct().size == it.size }) { "QQ 自建歌单目录编号存在冲突" }
+    return rows
+}
+
+private fun md5(value: String) = MessageDigest.getInstance("MD5").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+internal fun stablePlatformId(value: String) = md5(value).take(15).toLong(16)
+
+internal fun normalizeArtwork(value: String?): String = value.orEmpty().trim().replace("{size}", "500").let {
+    when {
+        it.startsWith("//") -> "https:$it"
+        it.startsWith("http://") -> "https://${it.removePrefix("http://")}"
+        else -> it
+    }
+}
+
+internal fun parseQqPlaylistSong(item: JsonObject, section: QqPlaylistSection): Song {
+    val song = when (section) {
+        QqPlaylistSection.DIRECTORY -> qqDirectorySong(item)
+        QqPlaylistSection.FAVORITES, QqPlaylistSection.STANDARD, QqPlaylistSection.MUSICU_DETAIL -> qqSong(item)
+        else -> error("QQ 歌单类型不支持曲目解析")
+    } ?: error("QQ 曲目信息不完整，保留已有歌单")
+    val ids = song.qqSongIdentifiers()
+    check(ids.id != null || ids.mid != null) { "QQ 曲目标识无效，保留已有歌单" }
+    return song
+}
+
+private fun Song.withQqIdentifiers(verified: QqSongIdentifiers): Song {
+    val known = qqSongIdentifiers()
+    check(known.matches(verified)) { "QQ 返回的歌曲标识不一致，已停止操作" }
+    if (known == verified) return this
+    return copy(platformData = platformData + buildMap {
+        verified.id?.let { put("songid", it) }
+        verified.mid?.let { put("songmid", it) }
+    })
+}
+
+internal suspend fun resolveQqWriteSong(song: Song, lookup: suspend (Song) -> Song): Song {
+    val ids = song.qqSongIdentifiers()
+    check(ids.id != null || ids.mid != null) { "缺少有效的 QQ 曲目标识，无法操作歌单" }
+    // Recommendation and playlist rows can carry the directory's type (e.g. 13) in the track field.
+    // QQ's write API needs the type from the exact track detail before mapping it to the write protocol.
+    val detail = try {
+        lookup(song)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        error("QQ 曲目详情暂时无法核对歌曲标识，已停止操作")
+    }
+    val observed = detail.qqSongIdentifiers()
+    check(observed.id != null) { "QQ 未提供可核对的数字歌曲 ID" }
+    val verified = song.withQqIdentifiers(observed)
+    val type = detail.platformData["songtype"]?.toIntOrNull()?.takeIf { it >= 0 }
+        ?: error("QQ 未提供可核对的歌曲类型")
+    return verified.copy(platformData = verified.platformData + ("songtype" to type.toString()))
+}
+
+internal data class QqDirectoryObservation(val rows: List<Song>, val track: Song, val present: Boolean) {
+    /** Keep the newer detail's order and metadata while applying this write's verified membership. */
+    fun reconcile(current: List<Song>): List<Song> = when (qqPlaylistMembership(current, track)) {
+        true -> if (present) current else current.filterNot { it.matchesPlatformTrack(track) }
+        false -> if (present) {
+            val index = rows.indexOfFirst { it.matchesPlatformTrack(track) }
+            if (index < 0) current else current.toMutableList().apply { add(index.coerceAtMost(size), rows[index]) }
+        } else current
+        null -> current
+    }
+}
+
+/** A matching directory row can supply the missing alias. Ask QQ for it only when comparison requires it. */
+internal suspend fun readQqTrackMembership(
+    rows: List<Song>, song: Song, lookup: suspend (Song) -> QqSongIdentifiers,
+): Pair<Song, Boolean> {
+    var track = song
+    var present = qqPlaylistMembership(rows, track)
+    val ids = song.qqSongIdentifiers()
+    if (present == null && (ids.id == null) != (ids.mid == null)) {
+        val verified = try {
+            lookup(song)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            error("QQ 曲目详情暂时无法核对歌曲标识，已停止操作")
+        }
+        track = song.withQqIdentifiers(verified)
+        present = qqPlaylistMembership(rows, track)
+    }
+    val confirmed = checkNotNull(present) { "QQ 歌单无法核对这首歌曲，保留已有状态" }
+    if (confirmed) {
+        val known = track.qqSongIdentifiers()
+        val match = rows.firstOrNull { known.matches(it.qqSongIdentifiers()) }
+        if (match != null) {
+            val found = match.qqSongIdentifiers()
+            track = track.withQqIdentifiers(QqSongIdentifiers(known.id ?: found.id, known.mid ?: found.mid))
+            val type = match.platformData["songtype"]
+            if (type != null && "songtype" !in track.platformData) track = track.copy(platformData = track.platformData + ("songtype" to type))
+        }
+    }
+    return track to confirmed
+}
+
+internal fun qqDirectoryId(playlist: PlatformPlaylist): String? {
+    if (playlist.source != MusicSource.QQ || !playlist.owned) return null
+    if (playlist.id == QQ_FAVORITES_ID) return "201"
+    val embedded = playlist.id.takeIf { it.startsWith(QQ_DIR_PREFIX) }?.removePrefix(QQ_DIR_PREFIX)
+    val declared = playlist.platformData["dirid"]
+    if (embedded != null && declared != null && declared != embedded) return null
+    return (declared ?: embedded)?.toLongOrNull()?.takeIf { it > 0L && it != 201L }?.toString()
+}
+
+private fun qqDirectorySong(item: JsonObject): Song? {
+    val type = item.qqField("type")?.toIntOrNull() ?: 0
+    val packed = (item["data"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+    if (packed.isNotBlank() && type % 10 in 2..4) {
+        val values = packed.split('|')
+        fun value(index: Int) = values.getOrNull(index).orEmpty().trim()
+        val mid = value(0).takeIf(String::isNotBlank) ?: return null
+        if (value(1).isBlank()) return null
+        val albumMid = value(4)
+        return Song(
+            id = stablePlatformId("QQ:$mid"), title = value(1), artist = value(3), album = value(5),
+            albumId = stablePlatformId("QQ_ALBUM:$albumMid"), durationMs = value(7).toLongOrNull()?.times(1_000L) ?: 0,
+            path = null, dateAddedSec = 0, track = 0, source = MusicSource.QQ, remoteId = mid,
+            remoteArtworkUrl = albumMid.takeIf(String::isNotBlank)?.let { qqArtwork(it) },
+            platformData = buildMap {
+                if (mid.toLongOrNull() != null) put("songid", mid) else put("songmid", mid)
+                if (validCatalogId(MusicSource.QQ, albumMid)) put("album_mid", albumMid)
+                if (item.qqWrapperMatchesTrack(readQqSongIdentifiers(mid) { null })) {
+                    item.qqPayPlayFlag()?.let { put("pay_play", if (it) "1" else "0") }
+                }
+            },
+            catalogAlbum = albumMid.takeIf { validCatalogId(MusicSource.QQ, it) }?.let {
+                CatalogAlbum(MusicSource.QQ, it, value(5), value(3), qqArtwork(it))
+            },
+        )
+    }
+    return qqSong(item)
+}
+
+private fun qqSong(item: JsonObject): Song? {
+    val song = parseQqCatalogSong(item) ?: return null
+    // Preserve the numeric keys used in locally saved QQ playlists and sessions.
+    return song.copy(
+        id = song.platformData["songid"]?.toLongOrNull() ?: stablePlatformId("QQ:${song.remoteId}"),
+        albumId = stablePlatformId("QQ_ALBUM:${song.platformData["album_mid"].orEmpty()}"),
+    )
+}
+
+private fun qqArtwork(albumMid: String) = "https://y.gtimg.cn/music/photo_new/T002R500x500M000$albumMid.jpg"
 
 internal fun qqGtkHash(skey: String): Long {
     var hash = 5381L
@@ -268,6 +892,17 @@ internal fun kugouApiResponseSucceeded(root: JsonObject): Boolean {
     val explicitSuccess = status == 1L || status == 200L ||
         dataStatus == 1L || dataStatus == 200L
     return explicitSuccess && (errorCode == null || errorCode == 0L)
+}
+
+/** Confirms Kugou Concept daily check-in on explicit success or already-claimed (131001). */
+internal fun classifyKugouDailyCheckInResponse(httpOk: Boolean, root: JsonObject?): Boolean {
+    if (!httpOk || root == null) return false
+    val status = root["status"]?.jsonPrimitive?.longOrNull
+        ?: root["status"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+    val code = listOf("error_code", "errcode", "err_code", "errorCode").firstNotNullOfOrNull { key ->
+        root[key]?.jsonPrimitive?.longOrNull ?: root[key]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+    } ?: 0L
+    return code == 131001L || (status in setOf(1L, 200L) && code in setOf(0L, 200L))
 }
 
 /**
@@ -312,19 +947,23 @@ internal fun classifyKugouRelatedQuality(
 /** QQ's vip_login_base is authoritative only through data.identity. */
 internal fun qqMusicVipState(root: JsonObject): Pair<Boolean, Boolean> {
     val request = root["req"] as? JsonObject ?: return false to false
-    val code = request["code"]?.jsonPrimitive?.longOrNull
-        ?: request["code"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-        ?: return false to false
-    if (code != 0L) return false to false
-    val data = request["data"] as? JsonObject
-    val identity = data?.get("identity") as? JsonObject ?: return true to false
-    fun enabled(key: String): Boolean {
-        val value = identity[key]?.jsonPrimitive ?: return false
-        val numeric = value.longOrNull ?: value.contentOrNull?.trim()?.toLongOrNull()
-        if (numeric != null) return numeric > 0L
-        return value.contentOrNull?.trim()?.lowercase() in setOf("true", "yes")
+    if (root.qqField("code")?.toLongOrNull() != 0L || request.qqField("code")?.toLongOrNull() != 0L) return false to false
+    val data = request["data"] as? JsonObject ?: return false to false
+    val identity = data["identity"] as? JsonObject ?: return false to false
+    fun enabled(key: String): Boolean? {
+        val flag = identity.qqField(key)?.lowercase() ?: return null
+        return when (flag) {
+            "1", "true", "yes" -> true
+            "0", "false", "no" -> false
+            else -> null
+        }
     }
-    return true to (enabled("HugeVip") || enabled("LMFlag"))
+    val flags = listOf(enabled("HugeVip"), enabled("LMFlag"))
+    return when {
+        true in flags -> true to true
+        flags.all { it == false } -> true to false
+        else -> false to false
+    }
 }
 
 /**
@@ -332,12 +971,14 @@ internal fun qqMusicVipState(root: JsonObject): Pair<Boolean, Boolean> {
  * 落盘 Cookie 使用 Android Keystore AES/GCM 加密。接口形状来自固定版本的参照实现。
  */
 @Singleton
-class PlatformAccountRepository @Inject constructor(
+class PlatformAccountRepository @Inject internal constructor(
     @ApplicationContext private val context: Context,
     private val client: OkHttpClient,
     private val json: Json,
     private val spotify: SpotifyRepository,
+    private val qqCatalog: QqCatalogProvider,
     private val qishuiPassport: QishuiPassportWebRuntime,
+    private val bodianApi: BodianApiClient,
     private val playlistDiskCache: PlaylistSongDiskCache,
     private val playlistCatalogDiskCache: PlaylistCatalogDiskCache,
     private val favoriteSnapshotStore: FavoriteSnapshotStore,
@@ -348,20 +989,34 @@ class PlatformAccountRepository @Inject constructor(
     private val albumCollectionWriteClient = client.newBuilder()
         .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
         .authenticator(okhttp3.Authenticator.NONE).proxyAuthenticator(okhttp3.Authenticator.NONE).build()
+    // Keep write dispatch single-shot, including any transport-level followup.
+    private val qqWriteClient = albumCollectionWriteClient.newBuilder().cache(null).addNetworkInterceptor { chain ->
+        val sent = checkNotNull(chain.request().tag(java.util.concurrent.atomic.AtomicBoolean::class.java))
+        if (!sent.compareAndSet(false, true)) throw java.net.ProtocolException("QQ 写入回执未确认")
+        chain.proceed(chain.request())
+    }.build()
     private object Keys {
         val QQ = stringPreferencesKey("qq_cookie_encrypted")
         val KUGOU = stringPreferencesKey("kugou_cookie_encrypted")
         val KUGOU_STANDARD = stringPreferencesKey("kugou_standard_cookie_encrypted")
         val KUGOU_CONCEPT = stringPreferencesKey("kugou_concept_cookie_encrypted")
-        val KUGOU_BENEFIT_ATTEMPTS = stringSetPreferencesKey("kugou_concept_benefit_attempts")
+        val KUGOU_BENEFIT_ATTEMPTS = stringSetPreferencesKey("kugou_concept_checkin_confirmed_v2")
         val QISHUI = stringPreferencesKey("qishui_cookie_encrypted")
+        val QISHUI_PROFILE = stringPreferencesKey("qishui_profile_encrypted_v1")
+        val BODIAN = stringPreferencesKey("bodian_cookie_encrypted")
+        val BODIAN_CHECKIN_DAYS = stringSetPreferencesKey("bodian_daily_checkin_days")
         val QQ_DAILY_SONGS = stringPreferencesKey("qq_daily_songs_json")
         val KUGOU_DAILY_SONGS = stringPreferencesKey("kugou_daily_songs_json")
+        val QISHUI_DAILY_SONGS = stringPreferencesKey("qishui_daily_songs_json")
+        val BODIAN_DAILY_SONGS = stringPreferencesKey("bodian_daily_songs_v2_json")
     }
 
     private val crypto = PlatformSecretCrypto()
     private val verificationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val kugouBenefitLock = Mutex()
+    private val bodianBenefitLock = Mutex()
+    private val kugouBenefitRetryAfterMs = ConcurrentHashMap<String, Long>()
+    private val bodianBenefitRetryAfterMs = ConcurrentHashMap<String, Long>()
     private val refreshedSessions = MutableStateFlow<Map<MusicSource, PlatformSession>>(emptyMap())
     private val playlistCache = MutableStateFlow<Map<MusicSource, List<PlatformPlaylist>>>(emptyMap())
     val playlistCatalog = playlistCache.asStateFlow()
@@ -381,12 +1036,6 @@ class PlatformAccountRepository @Inject constructor(
     private val catalogReads = MetadataReadCoordinator<MetadataOwner, List<PlatformPlaylist>>(verificationScope)
     private val songReads = MetadataReadCoordinator<PlaylistReadKey, Pair<PlatformPlaylist, List<Song>>>(verificationScope)
     private val songNetworkRevision = AtomicLong()
-    private data class CachedPlatformSongs(
-        val loadedAt: Long,
-        val value: Pair<PlatformPlaylist, List<Song>>,
-        val accountId: String,
-        val networkReadRevision: Long = 0L,
-    )
     private val playlistSongsCache = PlaylistSongMemoryCache<String, CachedPlatformSongs> { it.value.second.size }
     private val pluginAccountEpochs = MutableStateFlow<Map<String, Long>>(emptyMap())
     private val pluginPlaylistOwners = ConcurrentHashMap<String, String>()
@@ -396,6 +1045,15 @@ class PlatformAccountRepository @Inject constructor(
 
     /** Cache observation is read-only and scoped to source, playlist and the current account. */
     fun observePlaylistSongs(source: MusicSource, playlistId: String): Flow<PlaylistSongsSnapshot<PlatformPlaylist>> {
+        if (source == MusicSource.QISHUI) return combine(session(source), playlistCache, catalogRefresh, qishuiCollectionState, playlistSongsCache) { account, _, _, _, _ ->
+            synchronized(metadataGuard) {
+                val scoped = catalogRefresh.value[source]?.takeIf {
+                    account != null && it.owner.accountId == account.userId && it.owner.credentialHash == account.credentialGeneration
+                }
+                qishuiDetailSnapshot(playlistId, account, playlistCache.value[source].orEmpty(), scoped?.state,
+                    qishuiCollectionState.value, playlistSongsCache.get("${source.name}:$playlistId"))
+            }
+        }.distinctUntilChanged()
         val snapshots = combine(playlistAccountOwner(source, playlistId), playlistSongsCache) { accountId, cached ->
             PlaylistSongsSnapshot(accountId, cached["${source.name}:$playlistId"]?.takeIf { it.accountId == accountId }?.value)
         }.distinctUntilChanged()
@@ -416,6 +1074,7 @@ class PlatformAccountRepository @Inject constructor(
         }.distinctUntilChanged()
         return combine(session(source), catalogRefresh, metadataEpochs) { active, states, epochs ->
             states[source]?.takeIf { it.owner.accountId == active?.userId.orEmpty() &&
+                (source != MusicSource.QISHUI || it.owner.credentialHash == active?.credentialGeneration) &&
                 it.owner.epoch == epochs[source] }?.state ?: MetadataRefreshState()
         }.distinctUntilChanged()
     }
@@ -426,6 +1085,7 @@ class PlatformAccountRepository @Inject constructor(
         }.distinctUntilChanged()
         return combine(session(source), songRefresh, metadataEpochs) { active, states, epochs ->
             states["${source.name}:$playlistId"]?.takeIf { it.owner.accountId == active?.userId.orEmpty() &&
+                (source != MusicSource.QISHUI || active?.credentialGeneration == it.owner.credentialHash) &&
                 it.owner.epoch == epochs[source] }?.state ?: MetadataRefreshState()
         }.distinctUntilChanged()
     }
@@ -452,19 +1112,45 @@ class PlatformAccountRepository @Inject constructor(
         val updatedAt: Long = System.nanoTime(),
     )
     private val pluginFavoriteChanges = ConcurrentHashMap<String, PluginFavoriteChange>()
+    private val _pluginFavoriteRevision = MutableStateFlow(0L)
+    internal val pluginFavoriteRevision = _pluginFavoriteRevision.asStateFlow()
     private val favoriteStates = mutableMapOf<MusicSource, FavoriteStateLedger>()
     private val favoriteRestored = mutableSetOf<MusicSource>()
     private val favoriteReadLanes = KeyedRequestLanes<String>()
     private val favoriteWriteLanes = KeyedRequestLanes<String>()
     private val favoriteCheckedAt = RecentAccessIndex<String>(maxEntries = 512, maxAgeMs = 30_000L)
-    private val favoriteKnowledge = MutableStateFlow<Map<MusicSource, FavoriteSnapshot>>(emptyMap())
+    private val favoriteKnowledge = MutableStateFlow<Map<MusicSource, AccountFavoriteSnapshot>>(emptyMap())
+    internal val favoriteSnapshots = favoriteKnowledge.asStateFlow()
     private val restoredCatalogAccounts = ConcurrentHashMap<MusicSource, String>()
-    private data class ParsedAccount(val encrypted: String?, val session: PlatformSession?)
+    private class ParsedAccount(val encrypted: String?, val session: PlatformSession?, val encryptedProfile: String? = null)
+    private class QishuiLogin(val encrypted: String, val cookie: String, val session: PlatformSession)
+    private val qishuiLoginLock = Mutex()
+    private val qishuiProfileLanes = KeyedRequestLanes<String>()
+    private val qishuiCollectionState = MutableStateFlow(QishuiLibraryCollectionState())
+    internal val qishuiLibraryCollection: Flow<QishuiLibraryCollectionState> = combine(session(MusicSource.QISHUI), qishuiCollectionState) { session, state ->
+        if (session?.loggedIn == true && state.generation == session.credentialGeneration && state.accountId == session.userId) state
+        else QishuiLibraryCollectionState(accountId = session?.userId.orEmpty(), generation = session?.credentialGeneration.orEmpty())
+    }.distinctUntilChanged()
+    private val qishuiCollectionReads = MetadataReadCoordinator<MetadataOwner, List<PlatformPlaylist>>(verificationScope)
+    private val qishuiCollectionFiles = MetadataSnapshotFiles(java.io.File(context.filesDir, "qishui_library_collection_v1"), json,
+        maximumFiles = 6, maximumTotalBytes = 16L * 1024 * 1024)
     private val parsedAccounts = ConcurrentHashMap<MusicSource, ParsedAccount>()
     private val _playlistMutations = MutableSharedFlow<PlatformPlaylistMutation>(extraBufferCapacity = 16)
     val playlistMutations = _playlistMutations.asSharedFlow()
 
     init {
+        verificationScope.launch {
+            session(MusicSource.QISHUI).map { it?.credentialGeneration to it?.userId }
+                .distinctUntilChanged().collect { (_, id) ->
+                    if (!id.isNullOrBlank()) try {
+                        restoreLiked(MusicSource.QISHUI)
+                    } catch (cancelled: CancellationException) {
+                        currentCoroutineContext().ensureActive()
+                    } catch (_: java.io.IOException) {
+                        // A later visible read can retry the local restore.
+                    }
+                }
+        }
         verificationScope.launch {
             musicPlugins.accountChanges.collect { pluginId ->
                 pluginAccountEpochs.update { it + (pluginId to ((it[pluginId] ?: 0L) + 1L)) }
@@ -472,6 +1158,7 @@ class PlatformAccountRepository @Inject constructor(
                     pluginFavoriteOwners.remove(pluginId)
                     pluginFavoriteChanges.entries.removeAll { it.value.song.pluginId == pluginId }
                     likedKeys.update { keys -> keys.filterNot { it.startsWith("PLUGIN:$pluginId:") }.toSet() }
+                    _pluginFavoriteRevision.update { it + 1 }
                 }
                 invalidatePluginPlaylists(pluginId, notify = true)
             }
@@ -521,7 +1208,7 @@ class PlatformAccountRepository @Inject constructor(
 
     private suspend fun metadataCredentialHash(source: MusicSource): String {
         val credential = when (source) {
-            MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI ->
+            MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN ->
                 context.platformAccountStore.data.first()[keyFor(source)].orEmpty()
             MusicSource.SPOTIFY -> {
                 val preferences = context.spotifyDataStore.data.first()
@@ -530,13 +1217,19 @@ class PlatformAccountRepository @Inject constructor(
             }
             else -> session(source).first()?.loggedIn.toString()
         }
-        return MessageDigest.getInstance("SHA-256").digest(credential.toByteArray())
-            .joinToString("") { "%02x".format(it) }
+        return credentialDigest(credential)
     }
+
+    private fun credentialDigest(credential: String): String = MessageDigest.getInstance("SHA-256")
+        .digest(credential.toByteArray()).joinToString("") { "%02x".format(it) }
 
     private fun retireMetadataSource(source: MusicSource) = synchronized(metadataGuard) {
         metadataEpochs.update { it + (source to ((it[source] ?: 0L) + 1L)) }
         metadataOwners.remove(source)
+        if (source == MusicSource.QISHUI) {
+            qishuiCollectionState.value = QishuiLibraryCollectionState()
+            qishuiCollectionReads.invalidate { it.source == source }
+        }
         playlistCache.update { it - source }
         playlistCacheLoadedAt.update { it - source }
         restoredCatalogAccounts.remove(source)
@@ -547,7 +1240,11 @@ class PlatformAccountRepository @Inject constructor(
         songReads.invalidate { it.owner.source == source }
     }
 
-    private suspend fun metadataOwner(source: MusicSource): MetadataOwner {
+    private suspend fun metadataOwner(source: MusicSource): MetadataOwner = if (source == MusicSource.QISHUI) {
+        qishuiLoginLock.withLock { readMetadataOwner(source) }
+    } else readMetadataOwner(source)
+
+    private suspend fun readMetadataOwner(source: MusicSource): MetadataOwner {
         val accountId = session(source).first()?.userId.orEmpty()
         val hash = metadataCredentialHash(source)
         val owner = synchronized(metadataGuard) {
@@ -589,11 +1286,32 @@ class PlatformAccountRepository @Inject constructor(
         }
 
     private suspend fun <T> withMetadataCredentialChange(source: MusicSource, change: suspend () -> T): T {
+        if (source != MusicSource.QISHUI) return changeMetadataCredential(source, change)
+        return qishuiLoginLock.withLock {
+            favoriteStateLock.withLock {
+                favoriteStates[source]?.bind("")
+                favoriteRestored.remove(source)
+                favoriteKnowledge.update { it - source }
+                likedKeys.update { replaceSourceLikedKeys(it, source, emptySet()) }
+                favoriteCheckedAt.removeAll { it.startsWith("${source.name}:") }
+            }
+            changeMetadataCredential(source, change)
+        }
+    }
+
+    private suspend fun <T> changeMetadataCredential(source: MusicSource, change: suspend () -> T): T {
         synchronized(metadataGuard) {
             metadataCredentialChanges[source] = (metadataCredentialChanges[source] ?: 0) + 1
             retireMetadataSource(source)
         }
         try {
+            if (source == MusicSource.QQ || source == MusicSource.KUGOU || source == MusicSource.BODIAN) favoriteStateLock.withLock {
+                favoriteStates[source]?.bind("")
+                favoriteRestored.remove(source)
+                favoriteCheckedAt.removeAll { it.startsWith("${source.name}:") }
+                favoriteKnowledge.update { it - source }
+                likedKeys.update { replaceSourceLikedKeys(it, source, emptySet()) }
+            }
             return change()
         } finally {
             synchronized(metadataGuard) {
@@ -633,15 +1351,17 @@ class PlatformAccountRepository @Inject constructor(
     private fun dailyCacheKey(source: MusicSource): Preferences.Key<String>? = when (source) {
         MusicSource.QQ -> Keys.QQ_DAILY_SONGS
         MusicSource.KUGOU -> Keys.KUGOU_DAILY_SONGS
+        MusicSource.QISHUI -> Keys.QISHUI_DAILY_SONGS
+        MusicSource.BODIAN -> Keys.BODIAN_DAILY_SONGS
         else -> null
     }
 
-    private suspend fun readDailySongsFromDisk(source: MusicSource, accountId: String): CachedPlatformDailyPayload? = withContext(Dispatchers.IO) { runCatching {
+    private suspend fun readDailySongsFromDisk(source: MusicSource, accountId: String, window: LocalDate): CachedPlatformDailyPayload? = withContext(Dispatchers.IO) { runCatching {
         val key = dailyCacheKey(source) ?: return@runCatching null
         context.platformAccountStore.data
             .first()[key]
             ?.let { json.decodeFromString<CachedPlatformDailyPayload>(it) }
-            ?.takeIf { isRecommendationCacheForAccount(it.accountId, accountId) }
+            ?.takeIf { it.canRestore(source, accountId, window) }
     }.getOrElse { if (it is CancellationException) throw it else null } }
 
     private suspend fun writeDailySongsToDisk(source: MusicSource, payload: CachedPlatformDailyPayload) {
@@ -660,21 +1380,178 @@ class PlatformAccountRepository @Inject constructor(
         MusicSource.SPOTIFY -> spotify.status.map {
             PlatformSession(source, it.loggedIn, it.loggedIn, message = if (it.configured) "" else "缺少 Spotify Client ID")
         }
-        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI ->
+        MusicSource.QISHUI -> context.platformAccountStore.data.map(::qishuiSession).distinctUntilChanged().flowOn(Dispatchers.IO)
+        MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN ->
             kotlinx.coroutines.flow.combine(context.platformAccountStore.data, refreshedSessions) { prefs, refreshed ->
                 // Daily-cache edits in this DataStore must not decrypt/reparse each account again.
                 val encrypted = prefs[keyFor(source)]
                 val base = parsedAccounts.compute(source) { _, previous ->
                     if (previous != null && previous.encrypted == encrypted) previous
-                    else ParsedAccount(encrypted, decryptCookie(prefs, source)
-                        .takeIf(String::isNotBlank)?.let { inspectSession(source, it) })
+                    else ParsedAccount(encrypted, decryptCookie(prefs, source).takeIf(String::isNotBlank)?.let { cookie ->
+                        val session = inspectSession(source, cookie)
+                        if (encrypted != null && source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) {
+                            session.copy(credentialGeneration = credentialDigest(encrypted))
+                        } else session
+                    })
                 }?.session
-                refreshed[source]?.takeIf { cached ->
+                val merged = refreshed[source]?.takeIf { cached ->
                     base != null && cached.userId == base.userId && cached.loggedIn == base.loggedIn &&
-                        cached.kugouEdition == base.kugouEdition
+                        cached.kugouEdition == base.kugouEdition && cached.credentialGeneration == base.credentialGeneration
                 } ?: base
-            }
+                merged?.let { active ->
+                    val today = LocalDate.now(SHANGHAI_ZONE).toString()
+                    val checkedIn = when {
+                        source == MusicSource.KUGOU && active.kugouEdition == KugouClientEdition.CONCEPT && active.userId.isNotBlank() ->
+                            "${md5(active.userId)}:$today" in prefs[Keys.KUGOU_BENEFIT_ATTEMPTS].orEmpty()
+                        source == MusicSource.BODIAN && active.userId.isNotBlank() ->
+                            "${md5(active.userId)}:$today" in prefs[Keys.BODIAN_CHECKIN_DAYS].orEmpty()
+                        else -> false
+                    }
+                    if (active.checkedInToday == checkedIn) active else active.copy(checkedInToday = checkedIn)
+                }
+            }.distinctUntilChanged().flowOn(Dispatchers.IO)
         else -> kotlinx.coroutines.flow.flowOf(null)
+    }
+
+    private fun qishuiSession(prefs: Preferences): PlatformSession? {
+        val source = MusicSource.QISHUI
+        val encrypted = prefs[Keys.QISHUI]
+        val profile = prefs[Keys.QISHUI_PROFILE]
+        return parsedAccounts.compute(source) { _, previous ->
+            if (previous != null && previous.encrypted == encrypted && previous.encryptedProfile == profile) previous
+            else {
+                val base = encrypted?.let { credential ->
+                    decryptCookie(prefs, source).takeIf(String::isNotBlank)?.let { cookie ->
+                        inspectSession(source, cookie).copy(credentialGeneration = credentialDigest(credential))
+                    }
+                }
+                val restored = profile?.takeIf { base?.loggedIn == true }?.let {
+                    runCatching { json.decodeFromString<QishuiProfile>(crypto.decrypt(it)).applyTo(base) }.getOrNull()
+                }
+                ParsedAccount(encrypted, restored ?: base, profile)
+            }
+        }?.session
+    }
+
+    private suspend fun captureQishuiLogin(): QishuiLogin? = qishuiLoginLock.withLock {
+        val prefs = context.platformAccountStore.data.first()
+        val encrypted = prefs[Keys.QISHUI] ?: return@withLock null
+        val active = qishuiSession(prefs)?.takeIf { it.loggedIn } ?: return@withLock null
+        decryptCookie(prefs, MusicSource.QISHUI).takeIf(String::isNotBlank)?.let { QishuiLogin(encrypted, it, active) }
+    }
+
+    private fun currentQishuiSession(prefs: Preferences, login: QishuiLogin): PlatformSession {
+        if (prefs[Keys.QISHUI] != login.encrypted) throw CancellationException("汽水账号已切换")
+        return qishuiSession(prefs)?.takeIf { it.loggedIn && login.session.acceptsQishuiIdentity(it.credentialGeneration, it.userId) }
+            ?: throw CancellationException("汽水账号已切换")
+    }
+
+    private suspend fun requireQishuiLogin(login: QishuiLogin): PlatformSession {
+        currentCoroutineContext().ensureActive()
+        return currentQishuiSession(context.platformAccountStore.data.first(), login)
+    }
+
+    private suspend fun identifyQishuiLogin(login: QishuiLogin, force: Boolean = false): QishuiLogin =
+        qishuiProfileLanes.withLock(login.session.credentialGeneration) {
+            val current = requireQishuiLogin(login)
+            if (current.qishuiDirectoryIdVerified && current.userId.isNotBlank() &&
+                (!force || (!login.session.qishuiDirectoryIdVerified && current.vipKnown))
+            ) {
+                return@withLock QishuiLogin(login.encrypted, login.cookie, current)
+            }
+            val response = qishuiGet("/luna/pc/me", mapOf("aid" to "386088"), login.cookie)
+            val baseProfile = parseQishuiProfile(response, login.session.credentialGeneration)
+            val commerceVip = fetchQishuiCommerceVip(login)
+            val profile = if (commerceVip != null) baseProfile.copy(vipType = commerceVip) else baseProfile
+            qishuiLoginLock.withLock {
+                context.platformAccountStore.edit { prefs ->
+                    val merged = profile.applyTo(currentQishuiSession(prefs, login))
+                        ?: error("汽水账号资料与当前登录不一致，请重新登录")
+                    val complete = profile.copy(nickname = merged.nickname, avatarUrl = merged.avatarUrl,
+                        vipType = merged.vipType.takeIf { merged.vipKnown })
+                    prefs[Keys.QISHUI_PROFILE] = crypto.encrypt(json.encodeToString(complete))
+                }
+            }
+            QishuiLogin(login.encrypted, login.cookie, requireQishuiLogin(login))
+        }
+
+    private suspend fun fetchQishuiCommerceVip(login: QishuiLogin): Int? = try {
+        requireQishuiLogin(login)
+        val body = buildJsonObject {
+            put("includes", buildJsonArray { add(JsonPrimitive("membership")) })
+        }.toString()
+        val request = qishuiPostRequest("/luna/pc/commerce/v2/commerce_info", body, login.cookie)
+        val root = albumCollectionWriteClient.newCall(request).readCancellable(::qishuiResponse)
+        parseQishuiCommerceVip(root)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    }
+
+    internal class QishuiAuthenticatedSession(
+        val cookie: String,
+        val userId: String,
+        val credentialGeneration: String,
+        val nickname: String,
+        val avatarUrl: String,
+        val vipType: Int,
+        val vipKnown: Boolean,
+    ) {
+        override fun toString(): String = "QishuiAuthenticatedSession(redacted)"
+    }
+
+    internal suspend fun qishuiAuthenticatedSession(
+        expectedOwner: String? = null,
+        expectedCredentialGeneration: String? = null,
+        requireIdentity: Boolean = true,
+    ): QishuiAuthenticatedSession? = withContext(Dispatchers.IO) {
+        val captured = captureQishuiLogin() ?: return@withContext null
+        if (!expectedCredentialGeneration.isNullOrBlank() &&
+            captured.session.credentialGeneration != expectedCredentialGeneration
+        ) {
+            throw CancellationException("汽水账号已切换")
+        }
+        val verified = if (requireIdentity) identifyQishuiLogin(captured) else captured
+        if (!expectedOwner.isNullOrBlank() && verified.session.userId != expectedOwner) {
+            throw CancellationException("汽水账号已切换")
+        }
+        val session = verified.session
+        QishuiAuthenticatedSession(
+            cookie = verified.cookie,
+            userId = session.userId,
+            credentialGeneration = session.credentialGeneration,
+            nickname = session.nickname,
+            avatarUrl = session.avatarUrl,
+            vipType = session.vipType,
+            vipKnown = session.vipKnown,
+        )
+    }
+
+    private suspend fun identifiedQishuiLibraryLogin(): QishuiLogin {
+        val login = captureQishuiLogin() ?: error("请先登录汽水音乐")
+        return try {
+            identifyQishuiLogin(login)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            reportQishuiProfileFailure(login, error)
+            throw error
+        }
+    }
+
+    private suspend fun reportQishuiProfileFailure(login: QishuiLogin, error: Exception) {
+        requireQishuiLogin(login)
+        val owner = metadataOwner(MusicSource.QISHUI)
+        if (owner.credentialHash != login.session.credentialGeneration || owner.accountId != login.session.userId) return
+        val message = "汽水账号资料读取失败，${error.message ?: "请刷新重试"}"
+        commitMetadata(owner, {
+            val directory = retainedCatalog(owner)
+            publishCatalogRefresh(owner, MetadataRefreshState(updatedAtMs = directory?.updatedAtMs, isCached = directory != null, errorMessage = message))
+            val collection = qishuiCollectionFor(owner)
+            qishuiCollectionState.value = collection.copy(confirmedKinds = emptySet(), sectionWarnings = emptyMap(),
+                refresh = collection.refresh.copy(isRefreshing = false, isCached = collection.refresh.updatedAtMs != null, errorMessage = message))
+        })
     }
 
     /** A playlist keeps its own plugin account even when another source is selected globally. */
@@ -754,10 +1631,11 @@ class PlatformAccountRepository @Inject constructor(
         playlistId: String,
         forceRefresh: Boolean = false,
     ): PlatformPlaylist {
+        if (source == MusicSource.QISHUI) return qishuiPlaylistMetadata(playlistId, forceRefresh)
         if (source != MusicSource.PLUGIN) {
             val owner = metadataOwner(source)
             val metadata = (if (forceRefresh) null else cachedPlaylist(source, playlistId))
-                ?: loadPlaylists(source, forceRefresh).firstOrNull { it.id == playlistId }
+                ?: loadPlaylists(source, forceRefresh).findPlatformPlaylist(source, playlistId)
                 ?: error("未找到该${source.displayName}歌单")
             requireMetadataOwner(owner)
             return metadata
@@ -813,22 +1691,50 @@ class PlatformAccountRepository @Inject constructor(
 
     /** 重新读取账号公开资料与会员状态；失败时保留可用的本地登录资料。 */
     suspend fun refreshSession(source: MusicSource): PlatformSession? = withContext(Dispatchers.IO) {
-        if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI)) return@withContext null
-        val cookie = decryptCookie(context.platformAccountStore.data.first(), source)
+        if (source == MusicSource.QISHUI) {
+            val login = captureQishuiLogin() ?: return@withContext null
+            return@withContext try {
+                identifyQishuiLogin(login, force = true).session
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                val current = requireQishuiLogin(login)
+                reportQishuiProfileFailure(login, error)
+                current
+            }
+        }
+        if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) return@withContext null
+        val prefs = context.platformAccountStore.data.first()
+        val encrypted = prefs[keyFor(source)]
+        val cookie = decryptCookie(prefs, source)
         if (cookie.isBlank()) {
-            refreshedSessions.value = refreshedSessions.value - source
+            refreshedSessions.update { it - source }
             return@withContext null
         }
-        val base = inspectSession(source, cookie)
-        val refreshed = runCatching {
+        val parsed = inspectSession(source, cookie)
+        val base = if (encrypted != null && source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) {
+            parsed.copy(credentialGeneration = credentialDigest(encrypted))
+        } else parsed
+        val refreshed = try {
             when (source) {
                 MusicSource.QQ -> refreshQqSession(base, cookie)
                 MusicSource.KUGOU -> refreshKugouSession(base, cookie)
-                MusicSource.QISHUI -> refreshQishuiSession(base, cookie)
+                MusicSource.BODIAN -> refreshBodianSession(base, cookie)
                 else -> base
             }
-        }.getOrDefault(base)
-        refreshedSessions.value = refreshedSessions.value + (source to refreshed)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: BodianApiException) {
+            if (error.signedOut) base.copy(loggedIn = false, writeReady = false, vipKnown = false, vipType = 0)
+            else base
+        } catch (_: Exception) { base }
+        if (context.platformAccountStore.data.first()[keyFor(source)] != encrypted) return@withContext session(source).first()
+        refreshedSessions.update { it + (source to refreshed) }
+        if (source == MusicSource.KUGOU && refreshed.kugouEdition == KugouClientEdition.CONCEPT) {
+            verificationScope.launch { maintainKugouConceptBenefit() }
+        } else if (source == MusicSource.BODIAN && refreshed.loggedIn) {
+            verificationScope.launch { maintainBodianDailyCheckIn() }
+        }
         refreshed
     }
 
@@ -838,11 +1744,31 @@ class PlatformAccountRepository @Inject constructor(
         return persistPlatformCookie(source, cookie)
     }
 
+    internal suspend fun saveVerifiedQishuiQrCookies(raw: String, stillCurrent: () -> Boolean): PlatformSession {
+        val cookie = normalizeCookies(listOf(raw))
+        val result = qishuiGet("/luna/pc/me", mapOf("aid" to "386088"), cookie)
+        parseQishuiProfile(result, "pending")
+        currentCoroutineContext().ensureActive()
+        check(stillCurrent()) { "汽水二维码已失效，请刷新" }
+        return persistPlatformCookie(MusicSource.QISHUI, cookie)
+    }
+
     internal suspend fun saveKugouQrCookies(edition: KugouClientEdition, credentials: String): PlatformSession {
         val cookie = normalizeCookies(listOf(credentials, "${KugouClientEdition.CookieKey}=${edition.storedValue}"))
         return persistPlatformCookie(MusicSource.KUGOU, cookie).also {
             if (edition == KugouClientEdition.CONCEPT) verificationScope.launch {
                 maintainKugouConceptBenefit()
+            }
+        }
+    }
+
+    internal suspend fun saveBodianQrSession(auth: BodianAuth): PlatformSession {
+        require(auth.isValid) { "波点音乐登录票据不完整" }
+        val cookie = bodianSessionCookie(auth)
+        return persistPlatformCookie(MusicSource.BODIAN, cookie).also {
+            verificationScope.launch {
+                refreshSession(MusicSource.BODIAN)
+                maintainBodianDailyCheckIn()
             }
         }
     }
@@ -861,7 +1787,7 @@ class PlatformAccountRepository @Inject constructor(
         val session = inspectSession(source, cookie)
         check(session.loggedIn) { session.message.ifBlank { "${source.displayName}登录票据不完整" } }
         return withMetadataCredentialChange(source) {
-            if (source == MusicSource.KUGOU) refreshedSessions.update { it - source }
+            if (source == MusicSource.KUGOU || source == MusicSource.BODIAN) refreshedSessions.update { it - source }
             val encrypted = crypto.encrypt(cookie)
             context.platformAccountStore.edit { prefs ->
                 if (source == MusicSource.KUGOU) {
@@ -872,12 +1798,16 @@ class PlatformAccountRepository @Inject constructor(
                     }
                     session.kugouEdition?.let { prefs[kugouEditionKey(it)] = encrypted }
                 }
+                if (source == MusicSource.QISHUI) {
+                    prefs.remove(Keys.QISHUI_PROFILE)
+                    prefs.remove(Keys.QISHUI_DAILY_SONGS)
+                }
                 prefs[keyFor(source)] = encrypted
             }
             dailyPreviewState(source).bind(session.userId)
             dailySongsCache.update { caches -> caches.filter { (provider, value) -> provider != source || value.accountId == session.userId } }
-            if (source in setOf(MusicSource.QQ, MusicSource.KUGOU)) restoreLiked(source)
-            session
+            if (source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) restoreLiked(source)
+            if (source == MusicSource.QQ || source == MusicSource.QISHUI) session.copy(credentialGeneration = credentialDigest(encrypted)) else session
         }
     }
 
@@ -891,29 +1821,52 @@ class PlatformAccountRepository @Inject constructor(
         }
     }
 
+    internal suspend fun maintainBodianDailyCheckIn() {
+        try {
+            claimBodianDailyCheckInIfDue()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            android.util.Log.w("BodianAccount", "Daily check-in failed (${failure.javaClass.simpleName})")
+        }
+    }
+
     private suspend fun claimKugouConceptBenefitIfDue() = kugouBenefitLock.withLock {
         val prefs = context.platformAccountStore.data.first()
-        val cookie = decryptCookie(prefs, MusicSource.KUGOU)
-        val values = cookieMap(cookie)
         val edition = KugouClientEdition.CONCEPT
-        if (values[KugouClientEdition.CookieKey] != edition.storedValue) return@withLock
-        val auth = runCatching { kugouAuth(cookie) }.getOrNull() ?: return@withLock
+        val activeCookie = decryptCookie(prefs, MusicSource.KUGOU)
+        val activeEdition = activeCookie.takeIf(String::isNotBlank)?.let(KugouClientEdition::fromCookie)
+        val usingActive = activeEdition == edition
+        val cookie = when {
+            usingActive -> activeCookie
+            else -> prefs[Keys.KUGOU_CONCEPT]?.let { runCatching { crypto.decrypt(it) }.getOrDefault("") }.orEmpty()
+        }
+        if (cookie.isBlank()) {
+            android.util.Log.i("KugouAccount", "Daily check-in skipped: no Concept session (activeEdition=$activeEdition)")
+            return@withLock
+        }
+        val auth = runCatching { kugouAuth(cookie) }.getOrNull() ?: run {
+            android.util.Log.w("KugouAccount", "Daily check-in skipped: Concept cookie incomplete")
+            return@withLock
+        }
         val day = LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")).toString()
-        val attempt = "${md5(auth.userId)}:$day"
-        if (attempt in prefs[Keys.KUGOU_BENEFIT_ATTEMPTS].orEmpty()) return@withLock
+        val marker = "${md5(auth.userId)}:$day"
+        if (marker in prefs[Keys.KUGOU_BENEFIT_ATTEMPTS].orEmpty()) {
+            android.util.Log.i("KugouAccount", "Daily check-in already confirmed for $day")
+            return@withLock
+        }
+        val nowMs = System.currentTimeMillis()
+        if ((kugouBenefitRetryAfterMs[marker] ?: 0L) > nowMs) {
+            android.util.Log.i("KugouAccount", "Daily check-in in retry backoff")
+            return@withLock
+        }
         val network = context.getSystemService(ConnectivityManager::class.java)
         if (network?.getNetworkCapabilities(network.activeNetwork)
-                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true) return@withLock
-        var allowed = false
-        context.platformAccountStore.edit { current ->
-            val attempts = current[Keys.KUGOU_BENEFIT_ATTEMPTS].orEmpty().filterTo(mutableSetOf()) { it.endsWith(":$day") }
-            if (current[Keys.KUGOU] == prefs[Keys.KUGOU] && attempts.add(attempt)) {
-                current[Keys.KUGOU_BENEFIT_ATTEMPTS] = attempts
-                allowed = true
-            }
+                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true) {
+            android.util.Log.w("KugouAccount", "Daily check-in skipped: no active internet capability")
+            return@withLock
         }
-        if (!allowed) return@withLock
-        val now = (System.currentTimeMillis() / 1000).toString()
+        val now = (nowMs / 1000).toString()
         val params = linkedMapOf(
             "dfid" to auth.dfid, "mid" to auth.mid, "uuid" to "-", "appid" to edition.appId,
             "clientver" to edition.clientVersion, "clienttime" to now, "token" to auth.token,
@@ -924,33 +1877,98 @@ class PlatformAccountRepository @Inject constructor(
             params.forEach { (name, value) -> addQueryParameter(name, value) }
         }.build()
         val request = Request.Builder().url(url).post("".toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+            .header("Cookie", kugouRequestCookie(cookie))
             .header("User-Agent", KUGOU_ANDROID_UA).header("dfid", auth.dfid).header("mid", auth.mid)
             .header("clienttime", now).header("kg-rc", "1").header("kg-thash", "5d816a0").header("kg-rec", "1")
             .header("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F").build()
-        val acknowledged = try {
+        val confirmed = try {
             withContext(Dispatchers.IO) {
                 albumCollectionWriteClient.newCall(request).execute().use { response ->
                     val body = response.body?.string().orEmpty()
-                    val root = json.parseToJsonElement(body) as? JsonObject
-                    val code = root?.firstLong("error_code", "errcode", "err_code") ?: 0L
-                    response.isSuccessful && (code == 131001L ||
-                        root?.firstLong("status") in setOf(1L, 200L) && code in setOf(0L, 200L))
+                    val root = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+                    val status = root?.firstLong("status")
+                    val code = root?.firstLong("error_code", "errcode", "err_code", "errorCode")
+                    val ok = classifyKugouDailyCheckInResponse(response.isSuccessful, root)
+                    android.util.Log.i("KugouAccount", "Daily check-in http=${response.code} status=$status errorCode=$code confirmed=$ok")
+                    ok
                 }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            // The receipt is unknown. The daily marker prevents a second write for this account.
+        } catch (failure: Exception) {
+            android.util.Log.w("KugouAccount", "Daily check-in request failed (${failure.javaClass.simpleName})")
             false
         }
-        if (acknowledged && context.platformAccountStore.data.first()[Keys.KUGOU] == prefs[Keys.KUGOU]) {
-            refreshSession(MusicSource.KUGOU)
+        if (confirmed) {
+            kugouBenefitRetryAfterMs.remove(marker)
+            context.platformAccountStore.edit { current ->
+                val kept = current[Keys.KUGOU_BENEFIT_ATTEMPTS].orEmpty().filterTo(mutableSetOf()) { it.endsWith(":$day") }
+                kept.add(marker)
+                current[Keys.KUGOU_BENEFIT_ATTEMPTS] = kept
+            }
+            if (usingActive && context.platformAccountStore.data.first()[Keys.KUGOU] == prefs[Keys.KUGOU]) {
+                refreshSession(MusicSource.KUGOU)
+            }
+        } else {
+            kugouBenefitRetryAfterMs[marker] = System.currentTimeMillis() + 3 * 60_000L
+        }
+    }
+
+    private suspend fun claimBodianDailyCheckInIfDue() = bodianBenefitLock.withLock {
+        val prefs = context.platformAccountStore.data.first()
+        val cookie = decryptCookie(prefs, MusicSource.BODIAN)
+        val auth = parseBodianAuth(cookie) ?: return@withLock
+        val day = LocalDate.now(java.time.ZoneId.of("Asia/Shanghai")).toString()
+        val marker = "${md5(auth.uid)}:$day"
+        if (marker in prefs[Keys.BODIAN_CHECKIN_DAYS].orEmpty()) {
+            android.util.Log.i("BodianAccount", "Daily check-in already confirmed for $day")
+            return@withLock
+        }
+        val nowMs = System.currentTimeMillis()
+        if ((bodianBenefitRetryAfterMs[marker] ?: 0L) > nowMs) {
+            android.util.Log.i("BodianAccount", "Daily check-in in retry backoff")
+            return@withLock
+        }
+        val network = context.getSystemService(ConnectivityManager::class.java)
+        if (network?.getNetworkCapabilities(network.activeNetwork)
+                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true) {
+            android.util.Log.w("BodianAccount", "Daily check-in skipped: no active internet capability")
+            return@withLock
+        }
+        val confirmed = try {
+            val (httpOk, root) = bodianApi.getRawRoot(
+                path = "ucenter/vip/give/popup",
+                params = mapOf("action" to "play"),
+                auth = auth,
+            )
+            val code = root?.bodianLong("code")
+            val ok = classifyBodianDailyCheckInResponse(httpOk, root)
+            android.util.Log.i("BodianAccount", "Daily check-in httpOk=$httpOk code=$code confirmed=$ok")
+            ok
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            android.util.Log.w("BodianAccount", "Daily check-in request failed (${failure.javaClass.simpleName})")
+            false
+        }
+        if (confirmed) {
+            bodianBenefitRetryAfterMs.remove(marker)
+            context.platformAccountStore.edit { current ->
+                val kept = current[Keys.BODIAN_CHECKIN_DAYS].orEmpty().filterTo(mutableSetOf()) { it.endsWith(":$day") }
+                kept.add(marker)
+                current[Keys.BODIAN_CHECKIN_DAYS] = kept
+            }
+            if (context.platformAccountStore.data.first()[Keys.BODIAN] == prefs[Keys.BODIAN]) {
+                refreshSession(MusicSource.BODIAN)
+            }
+        } else {
+            bodianBenefitRetryAfterMs[marker] = System.currentTimeMillis() + 3 * 60_000L
         }
     }
 
     /** 仅供同进程的平台搜索/播放适配器使用；返回值不得写入日志。 */
     suspend fun cookieOrNull(source: MusicSource): String? {
-        if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI)) return null
+        if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN)) return null
         val cookie = decryptCookie(context.platformAccountStore.data.first(), source).takeIf(String::isNotBlank)
             ?: return null
         return if (source == MusicSource.KUGOU) kugouSessionCookie(cookie) else cookie
@@ -963,6 +1981,7 @@ class PlatformAccountRepository @Inject constructor(
         else {
             context.platformAccountStore.edit {
                 it.remove(keyFor(source))
+                if (source == MusicSource.QISHUI) it.remove(Keys.QISHUI_PROFILE)
                 if (source == MusicSource.KUGOU) {
                     it.remove(Keys.KUGOU_STANDARD)
                     it.remove(Keys.KUGOU_CONCEPT)
@@ -973,6 +1992,7 @@ class PlatformAccountRepository @Inject constructor(
         dailyCacheKey(source)?.let { key ->
             context.platformAccountStore.edit { it.remove(key) }
         }
+        decryptedCookieCache.remove(source)
         refreshedSessions.value = refreshedSessions.value - source
         playlistCache.update { it - source }
         playlistCacheLoadedAt.update { it - source }
@@ -991,11 +2011,17 @@ class PlatformAccountRepository @Inject constructor(
         }
         restoredCatalogAccounts.remove(source)
         playlistCatalogDiskCache.remove(source, accountId)
+        if (source == MusicSource.QISHUI) qishuiCollectionFiles.remove(source.name, accountId, "mixed")
     }
 
     /** Local restore only. No per-song API or cloud catalogue request belongs on this path. */
     suspend fun restoreLiked(source: MusicSource) = withContext(Dispatchers.IO) {
-        if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU)) return@withContext
+        if (source == MusicSource.QISHUI) {
+            val login = captureQishuiLogin() ?: return@withContext
+            if (login.session.userId.isNotBlank()) withQishuiFavorites(login) { }
+            return@withContext
+        }
+        if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) return@withContext
         favoriteStateLock.withLock {
             val accountId = session(source).first()?.takeIf { it.loggedIn }?.userId.orEmpty()
             val state = favoriteStates.getOrPut(source) { FavoriteStateLedger() }
@@ -1019,15 +2045,21 @@ class PlatformAccountRepository @Inject constructor(
     }
 
     fun cachedLiked(song: Song): Boolean? {
-        if (song.source != MusicSource.PLUGIN) return favoriteKnowledge.value[song.source]?.lookup(song.platformKey())
+        if (song.source != MusicSource.PLUGIN) return favoriteKnowledge.value[song.source]?.snapshot?.lookup(song.favoriteIdentityKey())
         val pluginId = song.pluginId ?: return null
-        if (pluginFavoriteOwners[pluginId] != musicPlugins.accountScope(pluginId)) return null
-        return song.stableKey in likedKeys.value
+        val account = pluginAccountOwner(pluginId) ?: return null
+        if (pluginFavoriteOwners[pluginId] != account) return null
+        return pluginFavoriteChanges[song.stableKey]?.takeIf { it.owner == account }?.liked
+            ?: true.takeIf { song.stableKey in likedKeys.value }
     }
 
     private fun publishFavoriteState(source: MusicSource, state: FavoriteStateLedger) {
         likedKeys.update { current -> replaceSourceLikedKeys(current, source, state.likedKeys()) }
-        favoriteKnowledge.update { it + (source to state.visibleSnapshot()) }
+        val owner = state.token().accountId
+        favoriteKnowledge.update { current ->
+            val existing = current[source]?.takeIf { it.accountId == owner }
+            current + (source to (existing?.copy(snapshot = state.confirmed) ?: AccountFavoriteSnapshot(owner, state.confirmed)))
+        }
     }
 
     private suspend fun persistFavoriteState(source: MusicSource, state: FavoriteStateLedger) {
@@ -1051,32 +2083,49 @@ class PlatformAccountRepository @Inject constructor(
 
     /** Restores the adjacent page's metadata without starting hidden-page network work. */
     suspend fun restoreCachedPlaylists(source: MusicSource) = withContext(Dispatchers.IO) {
-        if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI)) return@withContext
+        if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN)) return@withContext
         val owner = metadataOwner(source)
         if (owner.accountId.isBlank()) return@withContext
         playlistLoadLocks.computeIfAbsent(source) { Mutex() }.withLock {
             requireMetadataOwner(owner)
             if (restoredCatalogAccounts[source] == owner.accountId) return@withLock
-            restoredCatalogAccounts[source] = owner.accountId
-            val disk = playlistCatalogDiskCache.readPlatformSnapshot(source, owner.accountId) ?: return@withLock
+            val disk = playlistCatalogDiskCache.readPlatformSnapshot(source, owner.accountId)?.takeIf { snapshot ->
+                source != MusicSource.QISHUI || snapshot.value.all {
+                    it.source == source && validQishuiId(it.id) && it.name.isNotBlank() && it.trackCount >= -1 &&
+                        it.platformData[QISHUI_DIRECTORY_OWNER]?.let { id -> id == owner.accountId } != false
+                }
+            }
             requireMetadataOwner(owner)
             synchronized(metadataGuard) {
                 if (metadataOwners[source] != owner) throw CancellationException("Account changed")
-                playlistCache.update { it + (source to disk.value) }
+                restoredCatalogAccounts[source] = owner.accountId
+                if (disk == null) return@withLock
+                val rows = if (source == MusicSource.QISHUI) disk.value.map {
+                    it.bindQishuiDirectory(owner.credentialHash, owner.accountId).unconfirmedDirectoryHeart()
+                } else disk.value
+                playlistCache.update { it + (source to rows) }
                 playlistCacheLoadedAt.update { it + (source to disk.updatedAtMs) }
                 publishCatalogRefresh(owner, MetadataRefreshState(updatedAtMs = disk.updatedAtMs, isCached = true))
             }
         }
     }
 
-    /** QQ“猜你喜欢”与酷狗“每日推荐”歌曲；只返回歌曲，不混入推荐歌单。 */
+    /** Returns the signed-in account's QQ 每日30首, Kugou 每日推荐, or Qishui 每日推荐 in service order. */
     suspend fun loadDailySongs(
         source: MusicSource,
         forceRefresh: Boolean = false,
         allowStaleOnFailure: Boolean = true,
     ): List<Song> = withContext(Dispatchers.IO) {
-        require(source in setOf(MusicSource.QQ, MusicSource.KUGOU)) { "${source.displayName}不支持账号日推" }
-        val accountId = session(source).first()?.takeIf { it.loggedIn }?.userId.orEmpty()
+        if (source == MusicSource.QQ) return@withContext loadAccountQqDaily(forceRefresh, allowStaleOnFailure)
+        require(source == MusicSource.KUGOU || source == MusicSource.QISHUI || source == MusicSource.BODIAN) { "${source.displayName}不支持账号日推" }
+        val qishuiLogin = if (source == MusicSource.QISHUI) {
+            captureQishuiLogin()?.let { identifyQishuiLogin(it) }
+        } else null
+        val accountId = if (source == MusicSource.QISHUI) {
+            qishuiLogin?.session?.userId.orEmpty()
+        } else {
+            session(source).first()?.takeIf { it.loggedIn }?.userId.orEmpty()
+        }
         val preview = dailyPreviewState(source)
         if (accountId.isBlank()) {
             preview.clear()
@@ -1100,7 +2149,7 @@ class PlatformAccountRepository @Inject constructor(
             var staleFallback: List<Song>? = null
             if (!forceRefresh) {
                 if (dailySongsCache.value[source] == null) {
-                    readDailySongsFromDisk(source, accountId)?.let { disk ->
+                    readDailySongsFromDisk(source, accountId, targetWindow)?.let { disk ->
                         val windowDate = parseWindowDate(disk.windowDate) ?: return@let
                         staleFallback = disk.songs
                         dailySongsCache.update {
@@ -1124,15 +2173,15 @@ class PlatformAccountRepository @Inject constructor(
 
             val songs = runCatching {
                 when (source) {
-                    MusicSource.QQ -> loadQqDailySongs()
-                    MusicSource.KUGOU -> loadKugouDailySongs()
-                    else -> emptyList()
+                    MusicSource.QISHUI -> loadQishuiDailySongs(requireNotNull(qishuiLogin))
+                    MusicSource.BODIAN -> loadBodianDailySongs()
+                    else -> loadKugouDailySongs()
                 }
             }.getOrElse { throwable ->
                 if (throwable is CancellationException) throw throwable
                 if (!preview.isCurrent(token) || session(source).first()?.userId != accountId) return@withLock emptyList()
                 if (!allowStaleOnFailure) throw throwable
-                readDailySongsFromDisk(source, accountId)?.takeIf { it.windowDate == targetWindowKey }?.let { payload ->
+                readDailySongsFromDisk(source, accountId, targetWindow)?.takeIf { it.windowDate == targetWindowKey }?.let { payload ->
                     dailySongsCache.update {
                         it + (source to CachedDailySongs(targetWindow, payload.loadedAt, payload.songs, accountId))
                     }
@@ -1158,17 +2207,47 @@ class PlatformAccountRepository @Inject constructor(
         }
     }
 
-    suspend fun toggleLiked(song: Song, currentlyLiked: Boolean, expectedOwner: String? = null): Boolean = withContext(Dispatchers.IO) {
+    suspend fun toggleFavoriteFromUi(
+        song: Song,
+        expectedOwner: String? = null,
+        expectedCredentialGeneration: String? = null,
+        displayedLiked: Boolean? = null,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (song.source == MusicSource.QISHUI) {
+            return@withContext qishuiFavorite(song, QishuiFavoriteAction.TOGGLE, expectedOwner, expectedCredentialGeneration,
+                displayedLiked.takeIf { !expectedCredentialGeneration.isNullOrBlank() && !expectedOwner.isNullOrBlank() })
+        }
+        if (song.source == MusicSource.QQ) return@withContext mutateQqTrack(null, song, desired = null,
+            expectedOwner = expectedOwner, expectedCredentialGeneration = expectedCredentialGeneration)
+        if (!expectedCredentialGeneration.isNullOrBlank()) check(metadataCredentialHash(song.source) == expectedCredentialGeneration) {
+            "音乐账号已切换，请重试"
+        }
+        restoreLiked(song.source)
+        val liked = cachedLiked(song) ?: refreshLiked(song)
+        toggleLiked(song, liked, expectedOwner, expectedCredentialGeneration)
+    }
+
+    suspend fun toggleLiked(
+        song: Song, currentlyLiked: Boolean, expectedOwner: String? = null, expectedCredentialGeneration: String? = null,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (song.source == MusicSource.QISHUI) {
+            val action = if (currentlyLiked) QishuiFavoriteAction.UNLIKE else QishuiFavoriteAction.LIKE
+            return@withContext qishuiFavorite(song, action, expectedOwner, expectedCredentialGeneration)
+        }
         if (song.source == MusicSource.PLUGIN) return@withContext togglePluginLiked(song, currentlyLiked, expectedOwner)
+        if (song.source == MusicSource.QQ) return@withContext mutateQqTrack(null, song, !currentlyLiked, expectedOwner, expectedCredentialGeneration)
         val target = !currentlyLiked
         val key = song.platformKey()
         restoreLiked(song.source)
         val requestedMetadataOwner = metadataOwner(song.source)
+        check(expectedCredentialGeneration.isNullOrBlank() || requestedMetadataOwner.credentialHash == expectedCredentialGeneration) {
+            "音乐账号已切换，请重试"
+        }
         val requestedAccount = session(song.source).first()?.userId
         check(expectedOwner == null || (expectedOwner.isNotBlank() && requestedAccount == expectedOwner)) {
             "音乐账号已切换，请重试"
         }
-        check(expectedOwner == null || song.source == MusicSource.QQ || song.source == MusicSource.KUGOU) {
+        check(expectedOwner == null || song.source == MusicSource.QQ || song.source == MusicSource.KUGOU || song.source == MusicSource.BODIAN) {
             "该来源暂不支持账号隔离的批量写入"
         }
         val requestedState = favoriteStateLock.withLock { favoriteStates[song.source]?.token() }
@@ -1178,7 +2257,7 @@ class PlatformAccountRepository @Inject constructor(
             try {
                 check(session(song.source).first()?.userId == requestedAccount) { "音乐账号已切换，请重试" }
                 val wasKnownLiked = cachedLiked(song)
-                val boundCookie = if (song.source == MusicSource.QQ || song.source == MusicSource.KUGOU) {
+                val boundCookie = if (song.source == MusicSource.QQ || song.source == MusicSource.KUGOU || song.source == MusicSource.BODIAN) {
                     requireCookie(song.source, expectedOwner).also {
                         check(inspectSession(song.source, it).userId == requestedAccount) { "音乐账号已切换，请重试" }
                     }
@@ -1199,9 +2278,8 @@ class PlatformAccountRepository @Inject constructor(
                 }
                 when (song.source) {
                     MusicSource.SPOTIFY -> spotify.setLiked(song, target)
-                    MusicSource.QQ -> qqSetLiked(song, target, checkNotNull(boundCookie))
                     MusicSource.KUGOU -> kugouSetLiked(song, target, checkNotNull(boundCookie))
-                    MusicSource.QISHUI -> qishuiSetLiked(song, target)
+                    MusicSource.BODIAN -> bodianSetLiked(song, target, checkNotNull(boundCookie))
                     else -> error("${song.source.displayName}不属于平台账号写入")
                 }
                 var confirmedForAccount = change == null
@@ -1241,24 +2319,24 @@ class PlatformAccountRepository @Inject constructor(
         if (!metadataOwnerIsCurrent(requestedMetadataOwner) || session(song.source).first()?.userId != requestedAccount) return@withContext target
 
         val favorite = when (song.source) {
-            MusicSource.QQ -> cachedPlaylist(MusicSource.QQ, QQ_FAVORITES_ID)
-                ?: loadPlaylists(MusicSource.QQ).firstOrNull(PlatformPlaylist::favorite)
             MusicSource.KUGOU -> cachedPlaylists(MusicSource.KUGOU).firstOrNull(PlatformPlaylist::favorite)
                 ?: loadPlaylists(MusicSource.KUGOU).firstOrNull(PlatformPlaylist::favorite)
+            MusicSource.BODIAN -> cachedPlaylists(MusicSource.BODIAN).firstOrNull(PlatformPlaylist::favorite)
+                ?: loadPlaylists(MusicSource.BODIAN).firstOrNull(PlatformPlaylist::favorite)
             else -> null
         }
         favorite?.let { playlist ->
             updateCachedPlaylistSongs(playlist, requestedAccount.orEmpty(), requestedMetadataOwner) { current ->
                 if (target) {
-                    if (current.any { it.stableKey == song.stableKey }) current else listOf(song) + current
-                } else current.filterNot { it.stableKey == song.stableKey }
+                    if (current.any { it.matchesPlatformTrack(song) }) current else listOf(song) + current
+                } else current.filterNot { it.matchesPlatformTrack(song) }
             }
             _playlistMutations.emit(PlatformPlaylistMutation(song.source, playlist.id))
         }
 
         // Confirmation remains asynchronous: it can diagnose eventual-consistency failures without
         // keeping the heart button blocked for several full Kugou cloud-list scans.
-        if (song.source in setOf(MusicSource.QQ, MusicSource.KUGOU)) {
+        if (song.source == MusicSource.KUGOU) {
             verificationScope.launch {
                 delay(900)
                 val confirmed = runCatching { isLikedOnCloud(song) }.getOrNull()
@@ -1271,20 +2349,20 @@ class PlatformAccountRepository @Inject constructor(
     }
 
     suspend fun refreshLiked(song: Song): Boolean = withContext(Dispatchers.IO) {
+        if (song.source == MusicSource.QISHUI) return@withContext qishuiFavorite(song, QishuiFavoriteAction.READ)
         if (song.source == MusicSource.PLUGIN) return@withContext refreshPluginLiked(song)
+        if (song.source == MusicSource.QQ) return@withContext refreshQqLiked(song)
         restoreLiked(song.source)
-        val key = song.platformKey()
+        val key = song.favoriteIdentityKey()
         favoriteReadLanes.withLock(key) {
             val cached = favoriteStateLock.withLock { cachedLiked(song)?.takeIf { favoriteCheckedAt.isRecent(key) } }
             if (cached != null) return@withLock cached
             val requestedAccount = session(song.source).first()?.userId
-            val requestedEpoch = metadataEpochs.value[song.source]
             withFavoriteRead(song.source) { read ->
                 val liked = isLikedOnCloud(song)
                 currentCoroutineContext().ensureActive()
                 favoriteStateLock.withLock {
-                    if (session(song.source).first()?.userId != requestedAccount ||
-                        metadataEpochs.value[song.source] != requestedEpoch) throw CancellationException("Account changed")
+                    if (session(song.source).first()?.userId != requestedAccount) throw CancellationException("Account changed")
                     val state = favoriteStates[song.source]
                     if (state != null && read != null) {
                         if (requestedAccount.orEmpty() != read.accountId || !state.isCurrent(read)) {
@@ -1306,6 +2384,151 @@ class PlatformAccountRepository @Inject constructor(
         }
     }
 
+    /** Account replacement and all Qishui ledger/disk transitions use this same lock order. */
+    private suspend fun <T> withQishuiFavorites(login: QishuiLogin, block: suspend (FavoriteStateLedger) -> T): T =
+        qishuiLoginLock.withLock {
+            val source = MusicSource.QISHUI
+            val account = requireQishuiLogin(login).userId
+            check(account.isNotBlank() && account == login.session.userId) { "汽水账号资料尚未确认" }
+            favoriteStateLock.withLock {
+                val state = favoriteStates.getOrPut(source) { FavoriteStateLedger() }
+                if (state.bind(account)) favoriteRestored.remove(source)
+                if (source !in favoriteRestored) {
+                    // Older app versions could persist complete coverage from a mixed entity collection.
+                    state.restore(favoriteSnapshotStore.read(source, account)?.copy(complete = false))
+                    favoriteRestored.add(source)
+                    publishFavoriteState(source, state)
+                }
+                block(state)
+            }
+        }
+
+    /** One account-wide read can populate every unknown row without blocking list composition. */
+    internal suspend fun prepareQishuiDailyHearts(rows: List<Song>, owner: String, generation: String) {
+        val snapshot = favoriteSnapshots.value[MusicSource.QISHUI]
+        val firstUnknown = rows.firstOrNull {
+            it.source == MusicSource.QISHUI && it.remoteId?.let(::validQishuiId) == true && snapshot?.lookup(it, owner) == null
+        } ?: return
+        qishuiFavorite(firstUnknown, QishuiFavoriteAction.READ, owner, generation)
+    }
+
+    private suspend fun qishuiFavorite(
+        song: Song, action: QishuiFavoriteAction, expectedOwner: String? = null, expectedCredentialGeneration: String? = null,
+        displayedLiked: Boolean? = null,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val id = song.remoteId?.takeIf(::validQishuiId) ?: error("缺少汽水歌曲 ID")
+        val captured = captureQishuiLogin() ?: throw QishuiBusinessRejection.loginRequired()
+        if (expectedCredentialGeneration != null && expectedCredentialGeneration != captured.session.credentialGeneration) {
+            throw CancellationException("汽水账号已切换")
+        }
+        val login = readQishuiHeartState { identifyQishuiLogin(captured) }
+        if (expectedOwner != null && expectedOwner != login.session.userId) throw CancellationException("汽水账号已切换")
+        val key = song.platformKey()
+        // Reserve this UI tap before the account-wide lane: a different track may be waiting for
+        // a slow collection read. Account replacement clears the projection under the same locks.
+        val tap = if (action == QishuiFavoriteAction.TOGGLE) withQishuiFavorites(login) { state ->
+            val intent = QishuiHeartTap(displayedLiked)
+            favoriteKnowledge.update { current ->
+                val visible = current[MusicSource.QISHUI]?.takeIf { it.accountId == login.session.userId }
+                    ?: AccountFavoriteSnapshot(login.session.userId, state.confirmed)
+                current + (MusicSource.QISHUI to visible.beginTap(key, intent))
+            }
+            intent
+        } else null
+        try {
+            val checks = QishuiFavoriteChecks(favoriteCheckedAt, login.session.credentialGeneration)
+            favoriteWriteLanes.withLock(checks.collectionKey) {
+                val checked = withQishuiFavorites(login) { state ->
+                    state.confirmed?.lookup(key)?.takeIf { checks.isRecent(id) }
+                }
+                applyQishuiFavorite(action, checked, read = { readQishuiFavorite(login, id, checks) }, tap = tap) { target ->
+                    if (tap != null && tap.target == null) updateQishuiTap(key, tap, target)
+                    writeQishuiHeart(login, id, key, target, checks)
+                }.also { requireQishuiLogin(login) }
+            }
+        } finally {
+            // No suspension: cancellation, rejection and stale sessions cannot leave a preview behind.
+            if (tap != null) updateQishuiTap(key, tap, null)
+        }
+    }
+
+    private fun updateQishuiTap(key: String, tap: QishuiHeartTap, target: Boolean?) {
+        favoriteKnowledge.update { current ->
+            val previous = current[MusicSource.QISHUI] ?: return@update current
+            val next = previous.updateTap(key, tap, target)
+            if (next === previous) current else current + (MusicSource.QISHUI to next)
+        }
+    }
+
+    private suspend fun writeQishuiHeart(
+        login: QishuiLogin, id: String, key: String, target: Boolean, checks: QishuiFavoriteChecks,
+    ) {
+        val owner = qishuiMetadataOwner(login)
+        restoreQishuiLibraryCollection(owner)
+        val change = withQishuiFavorites(login) { state ->
+            state.beginMutation(key, target, showPending = false)
+        }
+        var verified: QishuiFavoriteCollection? = null
+        try {
+            val detail = qishuiSetLiked(login, id, target)
+            requireMetadataOwner(owner)
+            val updated = qishuiCollectionFor(owner).withVerifiedHeartDetail(detail, System.currentTimeMillis())
+            if (!commitMetadata(owner, {
+                    qishuiCollectionState.value = updated
+                    playlistSongsCache.update { it - "${owner.source.name}:$QISHUI_LIKED_VIEW_ID" }
+                })) throw CancellationException("汽水账号已切换")
+            verified = detail.qishuiFavoriteObservation()
+            qishuiCollectionFiles.write(owner.source.name, owner.accountId, "mixed", QishuiLibraryCollection(
+                updated.rows, updated.refresh.errorMessage, updated.confirmedKinds, updated.sectionWarnings),
+                QishuiLibraryCollection.serializer(), checkNotNull(updated.refresh.updatedAtMs),
+                commit = { replace -> commitMetadata(owner, replace) }) { metadataOwnerIsCurrent(owner) }
+        } finally {
+            withContext(NonCancellable) {
+                withQishuiFavorites(login) { state ->
+                    val confirmed = verified != null
+                    val now = System.currentTimeMillis()
+                    if (!state.finishMutation(change, confirmed, now)) throw CancellationException("汽水账号已切换")
+                    verified?.let { observed ->
+                        val read = state.beginRead()
+                        try {
+                            if (observed.accept(state, read, now)) checks.recordRead(observed)
+                        } finally {
+                            state.endRead(read)
+                        }
+                    }
+                    checks.finishWrite(id, confirmed)
+                    publishFavoriteState(MusicSource.QISHUI, state)
+                    if (confirmed) {
+                        persistFavoriteState(MusicSource.QISHUI, state)
+                        dailyHearts.recordConfirmed(MusicSource.QISHUI.name, login.session.userId, key, target)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun readQishuiFavorite(login: QishuiLogin, id: String, checks: QishuiFavoriteChecks): Boolean? =
+        withFavoriteRead(MusicSource.QISHUI) { lease ->
+            val result = try {
+                qishuiLikedDetail(login).qishuiFavoriteObservation()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                withQishuiFavorites(login) { checks.recordRead(null) }
+                throw error
+            }
+            val observed = result.liked(id)
+            withQishuiFavorites(login) { state ->
+                if (lease == null || !state.isCurrent(lease)) throw CancellationException("汽水账号已切换")
+                if (result.accept(state, lease, System.currentTimeMillis())) {
+                    checks.recordRead(result)
+                    publishFavoriteState(MusicSource.QISHUI, state)
+                    persistFavoriteState(MusicSource.QISHUI, state)
+                }
+                observed
+            }
+        }
+
     private suspend fun togglePluginLiked(song: Song, currentlyLiked: Boolean, expectedOwner: String?): Boolean {
         val pluginId = requireNotNull(song.pluginId) { "歌曲缺少插件来源" }
         val trackId = song.remoteId ?: error("歌曲缺少原始编号")
@@ -1316,34 +2539,31 @@ class PlatformAccountRepository @Inject constructor(
             check(pluginAccountOwner(pluginId) == requestedOwner) { "插件账号已切换，请刷新后重试" }
             val owner = musicPlugins.accountScope(pluginId)
             val target = !currentlyLiked
-            val change = PluginFavoriteChange(requestedOwner, song, target)
-            val previousChange = favoriteStateLock.withLock {
+            favoriteStateLock.withLock {
                 check(pluginAccountOwner(pluginId) == requestedOwner) { "插件账号已切换，请刷新后重试" }
-                bindPluginFavoritesLocked(pluginId, owner)
-                val previous = pluginFavoriteChanges.put(song.stableKey, change)
-                likedKeys.update { if (target) it + song.stableKey else it - song.stableKey }
-                previous
+                bindPluginFavoritesLocked(pluginId, requestedOwner)
             }
+            val method = if (song.platformData["pluginKind"] == "episode") "likeEpisode" else "like"
             try {
-                val method = if (song.platformData["pluginKind"] == "episode") "likeEpisode" else "like"
                 musicPlugins.call(pluginId, method, buildJsonObject { put("id", trackId); put("on", target) }, expectedAccountScope = owner)
-                check(pluginAccountOwner(pluginId) == requestedOwner) { "插件账号已切换，请刷新后重试" }
-                dailyHearts.recordConfirmed(song.source.name, requestedOwner, song.stableKey, target)
-                target
             } catch (error: Throwable) {
                 withContext(NonCancellable) {
                     favoriteStateLock.withLock {
-                        if (pluginAccountOwner(pluginId) == requestedOwner) {
-                            if (previousChange == null) pluginFavoriteChanges.remove(song.stableKey, change)
-                            else pluginFavoriteChanges.replace(song.stableKey, change, previousChange)
-                            likedKeys.update { if (currentlyLiked) it + song.stableKey else it - song.stableKey }
-                        } else {
-                            bindPluginFavoritesLocked(pluginId, musicPlugins.accountScope(pluginId))
+                        if (pluginFavoriteOwners[pluginId] == requestedOwner) {
+                            pluginFavoriteChanges.remove(song.stableKey)
+                            likedKeys.update { it - song.stableKey }
+                            _pluginFavoriteRevision.update { it + 1 }
                         }
                     }
                 }
                 throw error
             }
+            favoriteStateLock.withLock {
+                check(pluginAccountOwner(pluginId) == requestedOwner) { "插件账号已切换，请刷新后重试" }
+                recordPluginLikedLocked(requestedOwner, song, target)
+            }
+            dailyHearts.recordConfirmed(song.source.name, requestedOwner, song.stableKey, target)
+            target
         }
     }
 
@@ -1354,48 +2574,38 @@ class PlatformAccountRepository @Inject constructor(
         return favoriteWriteLanes.withLock(song.stableKey) {
             val requestedOwner = pluginAccountOwner(pluginId) ?: error("请先启用该音源")
             val owner = musicPlugins.accountScope(pluginId)
-            favoriteStateLock.withLock { bindPluginFavoritesLocked(pluginId, owner) }
+            favoriteStateLock.withLock {
+                check(pluginAccountOwner(pluginId) == requestedOwner) { "插件账号已切换，请刷新后重试" }
+                bindPluginFavoritesLocked(pluginId, requestedOwner)
+            }
             val result = musicPlugins.call(pluginId, "isLiked", buildJsonObject {
                 put("ids", buildJsonArray { add(JsonPrimitive(trackId)) })
             }, expectedAccountScope = owner) as? JsonObject ?: error("插件未返回收藏状态")
             val liked = (result[trackId] as? JsonPrimitive)?.booleanOrNull ?: error("插件未返回这首歌的收藏状态")
             favoriteStateLock.withLock {
-                if (pluginAccountOwner(pluginId) != requestedOwner) {
-                    bindPluginFavoritesLocked(pluginId, musicPlugins.accountScope(pluginId))
-                    error("插件账号已切换，请刷新后重试")
-                }
-                pluginFavoriteChanges[song.stableKey] = PluginFavoriteChange(requestedOwner, song, liked)
-                likedKeys.update { if (liked) it + song.stableKey else it - song.stableKey }
+                check(pluginAccountOwner(pluginId) == requestedOwner) { "插件账号已切换，请刷新后重试" }
+                recordPluginLikedLocked(requestedOwner, song, liked)
             }
             liked
         }
     }
 
+    private fun recordPluginLikedLocked(owner: String, song: Song, liked: Boolean) {
+        pluginFavoriteChanges[song.stableKey] = PluginFavoriteChange(owner, song, liked)
+        likedKeys.update { if (liked) it + song.stableKey else it - song.stableKey }
+        _pluginFavoriteRevision.update { it + 1 }
+    }
+
     private fun bindPluginFavoritesLocked(pluginId: String, owner: String) {
-        val previous = pluginFavoriteOwners.put(pluginId, owner)
-        if (previous != owner) {
-            pluginFavoriteChanges.entries.removeAll { it.value.song.pluginId == pluginId }
-            likedKeys.update { keys -> keys.filterNot { it.startsWith("PLUGIN:$pluginId:") }.toSet() }
-        }
+        if (pluginFavoriteOwners[pluginId] == owner) return
+        pluginFavoriteChanges.entries.removeAll { it.value.song.pluginId == pluginId }
+        likedKeys.update { keys -> keys.filterNot { it.startsWith("PLUGIN:$pluginId:") }.toSet() }
+        pluginFavoriteOwners[pluginId] = owner
+        _pluginFavoriteRevision.update { it + 1 }
     }
 
     private suspend fun isLikedOnCloud(song: Song): Boolean = when (song.source) {
             MusicSource.SPOTIFY -> spotify.isLiked(song)
-            MusicSource.QQ -> {
-                val cookie = requireCookie(MusicSource.QQ)
-                val url = Uri.parse("https://c.y.qq.com/splcloud/fcgi-bin/fcg_musiclist_getmyfav.fcg").buildUpon()
-                    .appendQueryParameter("dirid", "201").appendQueryParameter("dirinfo", "1")
-                    .appendQueryParameter("g_tk", "5381").appendQueryParameter("format", "json").build().toString()
-                val root = getJson(url, cookie, "https://y.qq.com/n/ryqq/playlist")
-                checkApiSuccess(root, "QQ 喜欢列表校验失败")
-                val payload = root["mapmid"] ?: root.obj("data")?.get("mapmid")
-                    ?: error("QQ 喜欢列表响应不完整，保留已有收藏状态")
-                check(payload is JsonArray || payload is JsonObject) { "QQ 喜欢列表响应格式异常" }
-                sequenceOf(qqSongMid(song), song.remoteId)
-                    .mapNotNull { it?.takeIf(String::isNotBlank) }
-                    .distinct()
-                    .any { jsonContainsExactText(payload, it) }
-            }
             MusicSource.KUGOU -> {
                 val cookie = requireCookie(MusicSource.KUGOU)
                 val favorite = cachedPlaylists(MusicSource.KUGOU).firstOrNull { it.favorite }
@@ -1403,16 +2613,21 @@ class PlatformAccountRepository @Inject constructor(
                     ?: error("酷狗喜欢歌单尚未加载，保留已有收藏状态")
                 kugouFindFileId(favorite.id, song.remoteId.orEmpty(), cookie) != null
             }
-            MusicSource.QISHUI -> {
-                val cookie = requireCookie(MusicSource.QISHUI)
-                val root = qishuiGet("/luna/pc/me/collection/mixed", mapOf("cursor" to "", "count" to "100"), cookie)
-                jsonContainsExactText(root, song.remoteId.orEmpty())
-            }
+            MusicSource.BODIAN -> bodianIsSongLiked(song)
             else -> false
         }
 
     fun cachedPlaylist(source: MusicSource, playlistId: String): PlatformPlaylist? =
-        cachedPlaylists(source).firstOrNull { it.id == playlistId }
+        cachedPlaylists(source).findPlatformPlaylist(source, playlistId)
+
+    private fun List<PlatformPlaylist>.findPlatformPlaylist(source: MusicSource, id: String): PlatformPlaylist? {
+        firstOrNull { it.id == id }?.let { return it }
+        if (source != MusicSource.QQ || !id.startsWith(QQ_DIR_PREFIX)) return null
+        val directory = id.removePrefix(QQ_DIR_PREFIX)
+        return singleOrNull { qqDirectoryId(it) == directory && !it.favorite }?.let {
+            it.copy(id = id, platformData = it.platformData + ("qq_tid" to it.id))
+        }
+    }
 
     fun peekCachedPlaylistSongs(source: MusicSource, playlistId: String): Pair<PlatformPlaylist, List<Song>>? {
         val key = "${source.name}:$playlistId"
@@ -1433,6 +2648,127 @@ class PlatformAccountRepository @Inject constructor(
 
     suspend fun loadCollectionPage(source: MusicSource, artists: Boolean, offset: Int,
         expectedOwner: String? = null): com.songguomusic.app.data.model.AccountCollectionPage {
+        if (source == MusicSource.BODIAN) {
+            return withContext(Dispatchers.IO) {
+                val cookie = requireCookie(MusicSource.BODIAN, expectedOwner)
+                val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
+                val size = 100
+                val start = offset.coerceAtLeast(0)
+                if (artists) {
+                    val pn = (start / size) + 1
+                    val data = bodianApi.get(
+                        path = "service/collect/$BODIAN_SOURCE_ARTIST/list",
+                        params = mapOf(
+                            "userId" to auth.uid,
+                            "fromUid" to auth.uid,
+                            "pn" to pn.toString(),
+                            "rn" to size.toString(),
+                        ),
+                        auth = auth,
+                    )
+                    val total = data.bodianInt("total")
+                    var items = data.bodianArray("artists", "artistList", "resultList", "list").mapNotNull(::parseBodianArtist)
+                    val next = if (items.isNotEmpty() && ((total != null && start + items.size < total) || (total == null && items.size >= size))) {
+                        start + size
+                    } else null
+                    if (items.isEmpty() && start == 0) {
+                        // Fallback in case the account stores collected artists inside the mixed collect/4 list.
+                        val fallback = runCatching {
+                            bodianApi.get(
+                                path = "service/collect/$BODIAN_SOURCE_OTHERS/list",
+                                params = mapOf("userId" to auth.uid, "fromUid" to auth.uid, "pn" to "1", "rn" to size.toString()),
+                                auth = auth,
+                            ).bodianArray("playLists", "list")
+                                .filter { it.bodianInt("sourceType", "source") == BODIAN_SOURCE_ARTIST }
+                                .mapNotNull(::parseBodianArtist)
+                        }.getOrDefault(emptyList())
+                        if (fallback.isNotEmpty()) items = fallback
+                    }
+                    com.songguomusic.app.data.model.AccountCollectionPage(artists = items, nextOffset = next)
+                } else {
+                    if (start > 0) {
+                        return@withContext com.songguomusic.app.data.model.AccountCollectionPage(albums = emptyList(), nextOffset = null)
+                    }
+                    // Bodian stores collected albums (sourceType == 6) inside service/collect/4/list alongside playlists (sourceType == 4).
+                    // Walk raw unfiltered pages so a page full of playlists never truncates collected albums on later pages.
+                    val collected = linkedMapOf<String, CatalogAlbum>()
+                    for (pn in 1..10) {
+                        val data = bodianApi.get(
+                            path = "service/collect/$BODIAN_SOURCE_OTHERS/list",
+                            params = mapOf(
+                                "userId" to auth.uid,
+                                "fromUid" to auth.uid,
+                                "pn" to pn.toString(),
+                                "rn" to size.toString(),
+                            ),
+                            auth = auth,
+                        )
+                        val rows = data.bodianArray("playLists", "albumList", "albums", "resultList", "list")
+                        extractBodianCollectedAlbums(rows).forEach { album ->
+                            collected.putIfAbsent(album.id, album)
+                        }
+                        val rawTotal = data.bodianInt("total")
+                        val pageEnd = pn * size
+                        val hasMore = rows.isNotEmpty() && (if (rawTotal != null && rawTotal >= 0) pageEnd < rawTotal else rows.size >= size)
+                        if (!hasMore) break
+                    }
+                    com.songguomusic.app.data.model.AccountCollectionPage(albums = collected.values.toList(), nextOffset = null)
+                }
+            }
+        }
+        if (source == MusicSource.QISHUI) {
+            return withContext(Dispatchers.IO) {
+                val captured = captureQishuiLogin() ?: error("请先登录汽水音乐")
+                val login = identifyQishuiLogin(captured)
+                check(expectedOwner == null || (expectedOwner.isNotBlank() && login.session.userId == expectedOwner)) {
+                    "音乐账号已变化，请重新读取"
+                }
+                if (offset > 0) {
+                    return@withContext com.songguomusic.app.data.model.AccountCollectionPage()
+                }
+                if (artists) {
+                    val collectedArtists = linkedMapOf<String, CatalogArtist>()
+                    readQishuiPages(
+                        listOf("artists"),
+                        load = { cursor ->
+                            qishuiLibraryPage(
+                                login,
+                                "/luna/me/collection/artist",
+                                mapOf(
+                                    "aid" to "386088",
+                                    "app_name" to "luna_pc",
+                                    "version_name" to "3.7.0",
+                                    "version_code" to "30070000",
+                                    "cursor" to cursor,
+                                    "count" to "50",
+                                ),
+                            )
+                        },
+                        pcList = true,
+                        allowEmptyCollection = true,
+                    ) { raw ->
+                        val artistObj = raw as? JsonObject ?: error("汽水收藏歌手目录包含未识别条目")
+                        val artist = qishuiCollectedArtistFromJson(artistObj) ?: error("汽水收藏歌手目录包含未识别条目")
+                        collectedArtists.putIfAbsent(artist.id, artist)
+                    }
+                    requireQishuiLogin(login)
+                    return@withContext com.songguomusic.app.data.model.AccountCollectionPage(
+                        artists = collectedArtists.values.toList(),
+                        nextOffset = null,
+                    )
+                }
+                val collection = readQishuiLibraryCollection(login.session.userId, entitiesOnly = true) { cursor ->
+                    qishuiMixedCollectionPage(login, cursor, listOf("album", "playlist"))
+                }
+                check(collection.warning == null) { collection.warning ?: "汽水收藏专辑尚未确认" }
+                val albumRows = collection.rows.filter { it.qishuiLibraryKind == QishuiLibraryKind.ALBUM && it.qishuiInCollection }
+                val albums = albumRows.map { row ->
+                    qishuiCollectedAlbumFromRow(row) ?: error("汽水收藏专辑目录包含未识别条目")
+                }
+                requireQishuiLogin(login)
+                com.songguomusic.app.data.model.AccountCollectionPage(albums = albums, nextOffset = null)
+            }
+        }
         val before = session(source).first()?.takeIf { it.loggedIn } ?: error("请先登录${source.displayName}")
         check(expectedOwner == null || (expectedOwner.isNotBlank() && before.userId == expectedOwner)) {
             "音乐账号已变化，请重新读取"
@@ -1462,48 +2798,63 @@ class PlatformAccountRepository @Inject constructor(
                     })
                 }
                 val raw = executeReadJson(Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg")
-                    .post(payload.toString().toRequestBody(JSON)).header("Cookie", cookie)
+                    .post(payload.toString().toRequestBody(JSON)).header("Cookie", qqRequestCookie(cookie))
                     .header("Referer", "https://y.qq.com/").header("User-Agent", QQ_PC_UA).build())
                 var page = parseQqCollection(raw, artists, offset)
-                if (expectedOwner != null && !artists) {
-                    check(raw.firstLong("code") == 0L) { "QQ 音乐专辑目录读取未确认" }
-                    val data = raw.obj("req")?.obj("data") ?: error("QQ 音乐专辑目录响应不完整")
-                    val rows = data.array("v_list") ?: error("QQ 音乐专辑目录响应不完整")
-                    check(rows.all { row -> (row as? JsonObject)?.firstText("mid", "albumMid")
-                        ?.let { validCatalogId(MusicSource.QQ, it) } == true }) {
-                        "QQ 音乐专辑目录包含未识别的专辑，暂时无法确认收藏状态"
+                if (expectedOwner != null) {
+                    val label = if (artists) "歌手" else "专辑"
+                    check(raw.firstLong("code") == 0L) { "QQ 音乐${label}目录读取未确认" }
+                    val data = raw.obj("req")?.obj("data") ?: error("QQ 音乐${label}目录响应不完整")
+                    val rows = data.array(if (artists) "List" else "v_list") ?: error("QQ 音乐${label}目录响应不完整")
+                    check(rows.all { row ->
+                        val id = if (artists) (row as? JsonObject)?.firstText("MID")
+                        else (row as? JsonObject)?.firstText("mid", "albumMid")
+                        id?.let { validCatalogId(MusicSource.QQ, it) } == true
+                    }) {
+                        "QQ 音乐${label}目录包含未识别条目，暂时无法确认收藏状态"
                     }
                     val flags = listOf("HasMore", "hasmore").filter(data::containsKey)
                     check(flags.all { (data[it] as? JsonPrimitive)?.contentOrNull in setOf("true", "false", "1", "0") }) {
-                        "QQ 音乐专辑目录分页无法确认"
+                        "QQ 音乐${label}目录分页无法确认"
                     }
                     check(flags.map { (data[it] as? JsonPrimitive)?.contentOrNull in setOf("true", "1") }.distinct().size <= 1) {
-                        "QQ 音乐专辑目录分页标记不一致"
+                        "QQ 音乐${label}目录分页标记不一致"
                     }
                     val more = data.firstText("HasMore", "hasmore")
-                    check(rows.isNotEmpty() || more !in setOf("true", "1")) { "QQ 音乐专辑目录分页不完整" }
+                    check(rows.isNotEmpty() || more !in setOf("true", "1")) { "QQ 音乐${label}目录分页不完整" }
                     if (more == null) {
-                        val total = data.firstLong("total")?.takeIf { it >= 0L }
-                            ?: error("QQ 音乐未返回完整专辑分页依据，暂时无法确认收藏状态")
+                        val total = data.firstLong("total", "Total")?.takeIf { it >= 0L }
+                            ?: error("QQ 音乐未返回完整${label}分页依据，暂时无法确认收藏状态")
                         val end = offset.toLong() + rows.size
-                        check(rows.isNotEmpty() || end >= total) { "QQ 音乐专辑目录分页不完整" }
-                        check(end <= Int.MAX_VALUE) { "QQ 音乐专辑目录分页超出支持范围" }
+                        check(rows.isNotEmpty() || end >= total) { "QQ 音乐${label}目录分页不完整" }
+                        check(end <= Int.MAX_VALUE) { "QQ 音乐${label}目录分页超出支持范围" }
                         page = page.copy(nextOffset = end.toInt().takeIf { end < total })
                     }
                 }
                 page
             }
             source == MusicSource.KUGOU && !artists -> {
-                val raw = loadKugouCatalogRoot(cookie, offset / 50 + 1, readOnly = true)
-                if (expectedOwner != null) requireKugouAlbumCatalogShape(raw)
-                parseKugouCollectedAlbums(raw, offset)
+                if (offset > 0) {
+                    com.songguomusic.app.data.model.AccountCollectionPage(albums = emptyList(), nextOffset = null)
+                } else {
+                    val allRows = loadAllKugouCatalogPages { page ->
+                        val raw = loadKugouCatalogRoot(cookie, page, readOnly = true)
+                        if (expectedOwner != null) requireKugouAlbumCatalogShape(raw)
+                        raw
+                    }
+                    // Present collected albums newest-first, matching playlists and the official client.
+                    com.songguomusic.app.data.model.AccountCollectionPage(
+                        albums = kugouDisplayOrder(parseKugouCollectedAlbumsFromRows(allRows)),
+                        nextOffset = null,
+                    )
+                }
             }
             source == MusicSource.KUGOU && artists -> {
                 val auth = kugouAuth(cookie)
                 val plain = buildJsonObject { put("clienttime", System.currentTimeMillis() / 1000); put("token", auth.token) }.toString().toByteArray()
                 check(plain.size <= 128) { "酷狗登录信息格式暂不支持" }
-                // The account transport uses the Lite app id; its relation API must use the matching public key.
-                val encrypted = Cipher.getInstance("RSA/ECB/NoPadding").apply { init(Cipher.ENCRYPT_MODE, KUGOU_DELETE_PUBLIC_KEY) }
+                // Use the edition's matching RSA public key so both Concept and Standard accounts work.
+                val encrypted = Cipher.getInstance("RSA/ECB/NoPadding").apply { init(Cipher.ENCRYPT_MODE, auth.edition.devicePublicKey()) }
                     .doFinal(plain.copyOf(128)).joinToString("") { "%02X".format(it.toInt() and 255) }
                 val body = buildJsonObject {
                     put("merge", 2); put("need_iden_type", 1); put("ext_params", "k_pic,jumptype,singerid,score")
@@ -1530,19 +2881,52 @@ class PlatformAccountRepository @Inject constructor(
             .mapNotNull { value[it] as? JsonArray } }.all { array -> array.all { it is JsonObject } }) {
             "酷狗专辑目录存在无法识别的条目，暂时无法确认收藏状态"
         }
-        val rows = extractKugouPlaylistRows(root)
-        check(rows.all { it.item.firstLong("source") in setOf(0L, 1L, 2L) }) {
-            "酷狗目录包含无法识别的来源，暂时无法确认收藏状态"
+        // Validate full row extraction without rejecting accounts that also collect charts,
+        // podcasts, radios, or special lists (source >= 3) or legacy delisted album entries.
+        extractKugouPlaylistRows(root)
+    }
+
+    /** Direct single-album collection check for providers that expose one (Bodian). */
+    internal suspend fun isAlbumCollectedDirectly(album: CatalogAlbum, expectedOwner: String): Boolean? = when (album.source) {
+        MusicSource.BODIAN -> withContext(Dispatchers.IO) {
+            require(album.id.isPositiveDigits() && expectedOwner.isNotBlank()) { "波点专辑标识无效" }
+            val cookie = requireCookie(MusicSource.BODIAN, expectedOwner)
+            val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
+            bodianCollectState(BODIAN_SOURCE_ALBUM, album.id, auth)
         }
-        check(rows.filter { isKugouAlbumCollection(it.item) }.all { row ->
-            row.item.firstText("musiclib_id")?.let { validCatalogId(MusicSource.KUGOU, it) } == true
-        }) { "酷狗专辑目录包含未识别的专辑，暂时无法确认收藏状态" }
+        else -> null
     }
 
     /** Desired album state only. The facade supplies a verified native identity and real owner. */
     internal suspend fun setAlbumCollected(album: CatalogAlbum, desired: Boolean, expectedOwner: String) {
-        require(album.source in setOf(MusicSource.QQ, MusicSource.KUGOU) && expectedOwner.isNotBlank()) {
+        require(album.source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN) && expectedOwner.isNotBlank()) {
             "该音源暂不支持专辑收藏"
+        }
+        if (album.source == MusicSource.BODIAN) {
+            withContext(Dispatchers.IO) {
+                require(album.id.isPositiveDigits()) { "波点专辑标识无效" }
+                val cookie = requireCookie(MusicSource.BODIAN, expectedOwner)
+                val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
+                bodianCollectWrite(BODIAN_SOURCE_ALBUM, album.id, desired, auth)
+            }
+            return
+        }
+        if (album.source == MusicSource.QISHUI) {
+            withContext(Dispatchers.IO) {
+                require(isQishuiCatalogId(album.id)) { "汽水专辑标识无效" }
+                val captured = captureQishuiLogin() ?: error("请先登录汽水音乐")
+                val login = identifyQishuiLogin(captured)
+                check(login.session.userId == expectedOwner) { "音乐账号已变化，请重新读取收藏状态" }
+                val path = if (desired) "/luna/pc/me/collection/album" else "/luna/pc/me/collection/album/delete"
+                val body = buildJsonObject {
+                    put("album_ids", buildJsonArray { add(JsonPrimitive(album.id)) })
+                }.toString()
+                val raw = qishuiPost(login, path, body)
+                requireQishuiPcWriteSuccess(raw, "汽水音乐未确认专辑收藏结果，请先重新读取状态")
+                requireQishuiLogin(login)
+                invalidateQishuiCollectionAfterWrite(login)
+            }
+            return
         }
         val before = session(album.source).first()?.takeIf { it.loggedIn && it.userId == expectedOwner }
             ?: error("音乐账号已变化，请重新读取收藏状态")
@@ -1565,7 +2949,7 @@ class PlatformAccountRepository @Inject constructor(
             }
             check(session(album.source).first()?.takeIf { it.loggedIn }?.userId == before.userId) { "音乐账号已变化" }
             val raw = executeAlbumCollectionWrite(Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg")
-                .post(payload.toString().toRequestBody(JSON)).header("Cookie", cookie)
+                .post(payload.toString().toRequestBody(JSON)).header("Cookie", qqRequestCookie(cookie))
                 .header("Referer", "https://y.qq.com/").header("User-Agent", QQ_PC_UA).build())
             val response = raw.obj("req")
             val data = response?.obj("data")
@@ -1613,20 +2997,15 @@ class PlatformAccountRepository @Inject constructor(
                 check(findLong(response, setOf("listid", "list_id", "listId"))
                     ?.let { it > 0L } == true) { "酷狗未返回明确的专辑收藏确认，请先重新读取状态" }
             } else {
-                var page = 1
-                var matched: JsonObject? = null
-                while (true) {
-                    check(page <= 400) { "酷狗目录较大，暂时无法确认取消收藏目标" }
+                val allRows = loadAllKugouCatalogPages { page ->
                     check(session(album.source).first()?.takeIf { it.loggedIn }?.userId == before.userId) { "音乐账号已变化" }
                     val root = loadKugouCatalogRoot(cookie, page)
                     requireKugouAlbumCatalogShape(root)
-                    val rows = extractKugouPlaylistRows(root)
-                    val found = rows.filter { isKugouAlbumCollection(it.item) && it.item.firstText("musiclib_id") == album.id }
-                    check(found.size <= 1) { "酷狗目录返回重复专辑，请先重新读取状态" }
-                    if (found.isNotEmpty()) { matched = found.single().item; break }
-                    if (rows.size < 50) break
-                    page++
+                    root
                 }
+                val found = allRows.filter { isKugouAlbumCollection(it.item) && kugouCollectedAlbumId(it.item) == album.id }
+                check(found.size <= 1) { "酷狗目录返回重复专辑，请先重新读取状态" }
+                val matched = found.singleOrNull()?.item
                 // An authoritative complete absence is already the requested false state.
                 if (matched != null) {
                     val listId = matched.firstLong("listid", "list_id")?.takeIf { it > 0L }
@@ -1638,6 +3017,238 @@ class PlatformAccountRepository @Inject constructor(
             }
         }
         check(session(album.source).first()?.takeIf { it.loggedIn }?.userId == before.userId) {
+            "音乐账号已变化，请重新读取收藏状态"
+        }
+    }
+
+    /** Direct single-artist follow check for providers that expose one (QQ & Qishui user-artists). */
+    internal suspend fun isArtistCollectedDirectly(artist: CatalogArtist, expectedOwner: String): Boolean? = when (artist.source) {
+        MusicSource.QQ -> {
+            require(validCatalogId(MusicSource.QQ, artist.id) && expectedOwner.isNotBlank()) { "缺少有效的 QQ 歌手标识" }
+            val before = session(MusicSource.QQ).first()?.takeIf { it.loggedIn && it.userId == expectedOwner }
+                ?: error("音乐账号已变化，请重新读取收藏状态")
+            val cookie = requireCookie(MusicSource.QQ, expectedOwner)
+            check(qqUin(cookie) == expectedOwner) { "QQ 音乐账号已变化，请重新读取" }
+            val values = cookieMap(cookie)
+            val authKey = listOf("qm_keyst", "qqmusic_key", "music_key", "musickey", "p_skey", "skey")
+                .firstNotNullOfOrNull { values[it]?.takeIf(String::isNotBlank) }
+                ?: error("QQ 音乐登录已失效，请重新登录")
+            val payload = buildJsonObject {
+                put("comm", buildJsonObject { put("ct", 24); put("cv", 0); put("uin", qqUin(cookie)); put("authst", authKey) })
+                put("req", buildJsonObject {
+                    put("module", "Concern.ConcernSystemServer")
+                    put("method", "cgi_qry_concern_status")
+                    put("param", buildJsonObject {
+                        put("vec_userinfo", buildJsonArray {
+                            add(buildJsonObject {
+                                put("usertype", 1)
+                                put("userid", artist.id)
+                            })
+                        })
+                        put("opertype", 5)
+                        put("encrypt_singerid", 1)
+                    })
+                })
+            }
+            val raw = executeReadJson(Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg")
+                .post(payload.toString().toRequestBody(JSON)).header("Cookie", qqRequestCookie(cookie))
+                .header("Referer", "https://y.qq.com/").header("User-Agent", QQ_PC_UA).build())
+            check(session(MusicSource.QQ).first()?.takeIf { it.loggedIn }?.userId == before.userId) { "音乐账号已变化，请重新读取" }
+            val response = raw.obj("req") ?: error("QQ 音乐关注状态响应不完整")
+            check(raw.firstLong("code") == 0L && response.firstLong("code") == 0L) { "QQ 音乐关注状态读取未确认" }
+            val data = response.obj("data") ?: error("QQ 音乐关注状态响应不完整")
+            val statuses = data.obj("map_singer_status") ?: error("QQ 音乐关注状态响应不完整")
+            (statuses[artist.id] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()?.let { it != 0L } ?: false
+        }
+        MusicSource.QISHUI -> withContext(Dispatchers.IO) {
+            require(isQishuiCatalogId(artist.id) && expectedOwner.isNotBlank()) { "汽水歌手标识无效" }
+            val captured = captureQishuiLogin() ?: error("请先登录汽水音乐")
+            val login = identifyQishuiLogin(captured)
+            check(login.session.userId == expectedOwner) { "音乐账号已变化，请重新读取收藏状态" }
+            val detail = qishuiLibraryPage(
+                login,
+                "/luna/pc/artists/${artist.id}",
+                mapOf(
+                    "aid" to "386088",
+                    "app_name" to "luna_pc",
+                    "version_name" to "3.7.0",
+                    "version_code" to "30070000",
+                    "locate_item_id" to "",
+                ),
+            )
+            when (val target = parseQishuiArtistFollowTarget(detail, artist.id)) {
+                is QishuiArtistFollowTarget.User -> {
+                    val userResult = qishuiLibraryPage(
+                        login,
+                        "/luna/user/info",
+                        mapOf(
+                            "aid" to "386088",
+                            "app_name" to "luna_pc",
+                            "version_name" to "3.7.0",
+                            "version_code" to "30070000",
+                            "user_id" to target.userId,
+                            "sec_uid" to "",
+                        ),
+                    )
+                    requireQishuiLogin(login)
+                    parseQishuiUserFollowStatus(userResult, target.userId)
+                }
+                is QishuiArtistFollowTarget.Artist -> null
+            }
+        }
+        MusicSource.BODIAN -> withContext(Dispatchers.IO) {
+            require(artist.id.isPositiveDigits() && expectedOwner.isNotBlank()) { "波点歌手标识无效" }
+            val cookie = requireCookie(MusicSource.BODIAN, expectedOwner)
+            val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
+            bodianCollectState(BODIAN_SOURCE_ARTIST, artist.id, auth)
+        }
+        else -> null
+    }
+
+    /** Desired artist follow state only. The facade supplies a verified native identity and real owner. */
+    internal suspend fun setArtistCollected(artist: CatalogArtist, desired: Boolean, expectedOwner: String) {
+        require(artist.source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN) && expectedOwner.isNotBlank()) {
+            "该音源暂不支持关注歌手"
+        }
+        if (artist.source == MusicSource.BODIAN) {
+            withContext(Dispatchers.IO) {
+                require(artist.id.isPositiveDigits()) { "波点歌手标识无效" }
+                val cookie = requireCookie(MusicSource.BODIAN, expectedOwner)
+                val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
+                bodianCollectWrite(BODIAN_SOURCE_ARTIST, artist.id, desired, auth)
+            }
+            return
+        }
+        if (artist.source == MusicSource.QISHUI) {
+            withContext(Dispatchers.IO) {
+                require(isQishuiCatalogId(artist.id)) { "汽水歌手标识无效" }
+                val captured = captureQishuiLogin() ?: error("请先登录汽水音乐")
+                val login = identifyQishuiLogin(captured)
+                check(login.session.userId == expectedOwner) { "音乐账号已变化，请重新读取收藏状态" }
+                val detail = qishuiLibraryPage(
+                    login,
+                    "/luna/pc/artists/${artist.id}",
+                    mapOf(
+                        "aid" to "386088",
+                        "app_name" to "luna_pc",
+                        "version_name" to "3.7.0",
+                        "version_code" to "30070000",
+                        "locate_item_id" to "",
+                    ),
+                )
+                val target = parseQishuiArtistFollowTarget(detail, artist.id)
+                val (path, body) = when (target) {
+                    is QishuiArtistFollowTarget.User -> {
+                        val endpoint = if (desired) "/luna/pc/me/follow" else "/luna/pc/me/unfollow"
+                        endpoint to buildJsonObject { put("user_id", target.userId) }.toString()
+                    }
+                    is QishuiArtistFollowTarget.Artist -> {
+                        val endpoint = if (desired) "/luna/pc/me/collection/artist" else "/luna/pc/me/collection/artist/delete"
+                        endpoint to buildJsonObject {
+                            put("artist_ids", buildJsonArray { add(JsonPrimitive(target.artistId)) })
+                        }.toString()
+                    }
+                }
+                val raw = qishuiPost(login, path, body)
+                requireQishuiArtistFollowAck(raw, target, desired)
+                requireQishuiLogin(login)
+                invalidateQishuiCollectionAfterWrite(login)
+            }
+            return
+        }
+        val before = session(artist.source).first()?.takeIf { it.loggedIn && it.userId == expectedOwner }
+            ?: error("音乐账号已变化，请重新读取收藏状态")
+        val cookie = requireCookie(artist.source, expectedOwner)
+        if (artist.source == MusicSource.QQ) {
+            require(validCatalogId(MusicSource.QQ, artist.id)) { "QQ 歌手标识无效" }
+            check(qqUin(cookie) == expectedOwner) { "QQ 音乐账号已变化，请重新读取" }
+            val values = cookieMap(cookie)
+            val authKey = listOf("qm_keyst", "qqmusic_key", "music_key", "musickey", "p_skey", "skey")
+                .firstNotNullOfOrNull { values[it]?.takeIf(String::isNotBlank) }
+                ?: error("QQ 音乐登录已失效，请重新登录")
+            val payload = buildJsonObject {
+                put("comm", buildJsonObject { put("ct", 24); put("cv", 0); put("uin", qqUin(cookie)); put("authst", authKey) })
+                put("req", buildJsonObject {
+                    put("module", "Concern.ConcernSystemServer")
+                    put("method", "cgi_concern_user_v2")
+                    put("param", buildJsonObject {
+                        put("opertype", if (desired) 0 else 1)
+                        put("source", 0)
+                        put("userinfo", buildJsonObject {
+                            put("usertype", 1)
+                            put("userid", artist.id)
+                        })
+                        put("encrypt_singerid", 1)
+                    })
+                })
+            }
+            check(session(artist.source).first()?.takeIf { it.loggedIn }?.userId == before.userId) { "音乐账号已变化" }
+            val raw = executeAlbumCollectionWrite(Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg")
+                .post(payload.toString().toRequestBody(JSON)).header("Cookie", qqRequestCookie(cookie))
+                .header("Referer", "https://y.qq.com/").header("User-Agent", QQ_PC_UA).build())
+            val response = raw.obj("req")
+            val data = response?.obj("data")
+            check(raw.firstLong("code") == 0L && response?.firstLong("code") == 0L &&
+                (data == null || !data.containsKey("code") || data.firstLong("code") == 0L)) {
+                "QQ 音乐未明确确认歌手关注操作，请先重新读取状态"
+            }
+        } else {
+            val singerId = artist.id.toLongOrNull()?.takeIf { it > 0L && validCatalogId(MusicSource.KUGOU, artist.id) }
+                ?: error("酷狗歌手标识无效")
+            val auth = kugouAuth(cookie)
+            check(auth.userId == expectedOwner) { "酷狗音乐账号已变化" }
+            val userIdLong = auth.userId.toLongOrNull()?.takeIf { it > 0L } ?: error("酷狗账号标识无效")
+            val nowSec = System.currentTimeMillis() / 1000L
+            val tempKey = buildString(16) {
+                val alphabet = "0123456789abcdef"
+                repeat(16) { append(alphabet[KUGOU_DELETE_RANDOM.nextInt(alphabet.length)]) }
+            }
+            val aesKeyStr = md5(tempKey)
+            val ivStr = aesKeyStr.takeLast(16)
+            val encryptedPlain = buildJsonObject {
+                put("singerid", singerId)
+                put("token", auth.token)
+            }.toString().toByteArray(Charsets.UTF_8)
+            val aesCipher = Cipher.getInstance("AES/CBC/PKCS5Padding").apply {
+                init(
+                    Cipher.ENCRYPT_MODE,
+                    javax.crypto.spec.SecretKeySpec(aesKeyStr.toByteArray(Charsets.UTF_8), "AES"),
+                    javax.crypto.spec.IvParameterSpec(ivStr.toByteArray(Charsets.UTF_8)),
+                )
+            }
+            val paramsHex = aesCipher.doFinal(encryptedPlain).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            val rsaPlain = buildJsonObject {
+                put("clienttime", nowSec)
+                put("key", tempKey)
+            }.toString().toByteArray(Charsets.UTF_8)
+            val pHex = Cipher.getInstance("RSA/ECB/PKCS1Padding").apply {
+                init(Cipher.ENCRYPT_MODE, auth.edition.devicePublicKey())
+            }.doFinal(rsaPlain).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            val body = buildJsonObject {
+                put("plat", 0)
+                put("userid", userIdLong)
+                put("singerid", singerId)
+                put("source", 7)
+                put("p", pHex)
+                put("params", paramsHex)
+            }
+            val url = if (desired) "https://gateway.kugou.com/followservice/v3/follow_singer"
+            else "https://gateway.kugou.com/followservice/v3/unfollow_singer"
+            val extraParams = if (desired) mapOf("clienttime" to nowSec.toString()) else emptyMap()
+            requireCookie(MusicSource.KUGOU, expectedOwner)
+            check(session(artist.source).first()?.takeIf { it.loggedIn }?.userId == before.userId) { "音乐账号已变化" }
+            val response = kugouAndroidPost(
+                endpoint = url,
+                router = null,
+                body = body,
+                cookie = cookie,
+                extraParams = extraParams,
+                failureMessage = "酷狗歌手关注操作未确认",
+                requestClient = albumCollectionWriteClient,
+            )
+            requireKugouAlbumMutationAck(response)
+        }
+        check(session(artist.source).first()?.takeIf { it.loggedIn }?.userId == before.userId) {
             "音乐账号已变化，请重新读取收藏状态"
         }
     }
@@ -1702,14 +3313,19 @@ class PlatformAccountRepository @Inject constructor(
         }
         val loadRevision = playlistLoadRevisions.computeIfAbsent(source) { AtomicLong() }
         val requestedRevision = loadRevision.get()
+        val qishui = if (source == MusicSource.QISHUI) identifiedQishuiLibraryLogin() else null
         val owner = metadataOwner(source)
+        if (qishui != null && (owner.credentialHash != qishui.session.credentialGeneration || owner.accountId != qishui.session.userId)) {
+            throw CancellationException("汽水账号已切换")
+        }
         restoreCachedPlaylists(source)
         requireMetadataOwner(owner)
         val retained = retainedCatalog(owner)
         if (!forceRefresh && retained != null) {
             val state = catalogRefresh.value[source]?.takeIf { it.owner == owner }?.state ?: MetadataRefreshState()
             publishCatalogRefresh(owner, state.copy(updatedAtMs = retained.updatedAtMs, isCached = true))
-            if (!retained.isFresh()) refreshPlaylistsInBackground(source)
+            val bodianLegacyZeroCounts = source == MusicSource.BODIAN && retained.value.any { it.trackCount == 0 }
+            if (!retained.isFresh() || bodianLegacyZeroCounts) refreshPlaylistsInBackground(source)
             return@withContext retained.value
         }
         try {
@@ -1722,31 +3338,40 @@ class PlatformAccountRepository @Inject constructor(
                     publishCatalogRefresh(owner, MetadataRefreshState(isRefreshing = true,
                         updatedAtMs = previous?.updatedAtMs, isCached = previous != null))
                     try {
+                        val qishuiDirectory = qishui?.let { qishuiPlaylistReader(it).directory() }
+                        val qqDirectory = if (source == MusicSource.QQ) loadQqPlaylists(owner, previous?.value.orEmpty()) else null
+                        val directoryWarning = qqDirectory?.warning ?: qishuiDirectory?.warning
                         val loaded = when (source) {
                             MusicSource.SPOTIFY -> spotify.loadPlaylists().map {
                                 PlatformPlaylist(source, it.id, it.name, it.trackCount, it.artworkUrl, it.writable)
                             }
-                            MusicSource.QQ -> loadQqPlaylists()
+                            MusicSource.QQ -> checkNotNull(qqDirectory).rows
                             MusicSource.KUGOU -> loadKugouPlaylists()
-                            MusicSource.QISHUI -> loadQishuiPlaylists()
+                            MusicSource.QISHUI -> checkNotNull(qishuiDirectory).retainingDirectoryRows(previous?.value.orEmpty())
+                            MusicSource.BODIAN -> loadBodianPlaylists()
                             else -> emptyList()
                         }
-                        check(loaded.all { it.source == source && it.id.isNotBlank() && it.trackCount >= 0 }) {
+                        check(loaded.all { it.source == source && it.id.isNotBlank() &&
+                            (it.trackCount >= 0 || source == MusicSource.QISHUI && it.trackCount == -1) }) {
                             "平台歌单目录响应不完整"
                         }
                         requireMetadataOwner(owner)
-                        val updatedAt = System.currentTimeMillis()
+                        val keepPreviousTimestamp = qqDirectory?.usedCachedRows == true ||
+                            qishuiDirectory?.warning != null && qishuiDirectory.rows.isEmpty()
+                        val updatedAt = if (previous != null && keepPreviousTimestamp) previous.updatedAtMs else System.currentTimeMillis()
                         synchronized(metadataGuard) {
                             if (metadataOwners[source] != owner) throw CancellationException("Account changed")
                             playlistCache.update { it + (source to loaded) }
                             playlistCacheLoadedAt.update { it + (source to updatedAt) }
                             loadRevision.incrementAndGet()
-                            publishCatalogRefresh(owner, MetadataRefreshState(updatedAtMs = updatedAt))
+                            publishCatalogRefresh(owner, MetadataRefreshState(updatedAtMs = updatedAt,
+                                isCached = qqDirectory?.usedCachedRows == true || qishuiDirectory?.usedPreviousRows(loaded) == true,
+                                errorMessage = directoryWarning))
                             if (owner.accountId.isNotBlank()) restoredCatalogAccounts[source] = owner.accountId
                         }
-                        playlistCatalogDiskCache.writePlatform(source, owner.accountId, loaded, updatedAt,
-                            commit = { replace -> commitMetadata(owner, replace) }) {
-                            metadataOwnerIsCurrent(owner)
+                        if (directoryWarning == null) {
+                            playlistCatalogDiskCache.writePlatform(source, owner.accountId, loaded, updatedAt,
+                                commit = { replace -> commitMetadata(owner, replace) }) { metadataOwnerIsCurrent(owner) }
                         }
                         requireMetadataOwner(owner)
                         loaded
@@ -1773,14 +3398,19 @@ class PlatformAccountRepository @Inject constructor(
     }
 
     /** Creates a cloud playlist for providers whose account write protocol is verified. */
-    suspend fun createPlaylist(source: MusicSource, name: String, onCreated: (PlatformPlaylist) -> Unit = {}): List<PlatformPlaylist> =
-        withContext(Dispatchers.IO) {
+    suspend fun createPlaylist(
+        source: MusicSource,
+        name: String,
+        expectedOwner: String? = null,
+        onCreated: (PlatformPlaylist) -> Unit = {},
+    ): List<PlatformPlaylist> = withContext(Dispatchers.IO) {
             val normalizedName = name.trim()
             require(normalizedName.isNotEmpty()) { "歌单名称不能为空" }
             if (source == MusicSource.PLUGIN) {
                 musicPlugins.initialize()
                 val selected = pluginApp.activeSource.value ?: error("请先选择插件音源")
                 val owner = pluginAccountOwner(selected.id) ?: error("请先启用该音源")
+                check(expectedOwner == null || expectedOwner == owner) { "插件账号已切换，请重新选择" }
                 val created = pluginApp.createPlaylist(selected.id, normalizedName, expectedScope = selected.scope)
                 check(pluginAccountOwner(selected.id) == owner) { "插件账号已切换，请刷新后重试" }
                 pluginPlaylistOwners[created.id] = owner
@@ -1792,27 +3422,27 @@ class PlatformAccountRepository @Inject constructor(
                     .filterNot { it.platformData["pluginId"] == selected.id } + merged)) }
                 return@withContext merged
             }
-            require(source in setOf(MusicSource.QQ, MusicSource.KUGOU)) {
-                "${source.displayName}暂不支持在应用内创建歌单"
-            }
+            if (source == MusicSource.QQ) return@withContext createQqAccountPlaylist(normalizedName, expectedOwner, onCreated)
+            if (source == MusicSource.QISHUI) return@withContext createQishuiAccountPlaylist(normalizedName, expectedOwner, onCreated)
+            require(source == MusicSource.KUGOU || source == MusicSource.BODIAN) { "${source.displayName}暂不支持在应用内创建歌单" }
             val owner = metadataOwner(source)
             val accountId = owner.accountId
-            // Kugou can acknowledge creation without a list id. Establish the server's current
-            // ids before writing so a pre-existing, same-named playlist cannot be mistaken for it.
-            val before = if (source == MusicSource.KUGOU) loadPlaylists(source, forceRefresh = true)
-                else playlistCache.value[source].orEmpty()
+            check(accountId.isNotBlank() && (expectedOwner == null || expectedOwner == accountId)) {
+                "音乐账号已变化，请重新选择"
+            }
+            // Compare fresh server ids so an existing same-named playlist cannot confirm a new request.
+            val before = loadPlaylists(source, forceRefresh = true)
             val beforeIds = before.mapTo(mutableSetOf(), PlatformPlaylist::id)
             requireMetadataOwner(owner)
+            val cookie = requireCookie(source, accountId)
             val created = when (source) {
-                MusicSource.QQ -> qqCreatePlaylist(normalizedName)
-                MusicSource.KUGOU -> kugouCreatePlaylist(normalizedName)
+                MusicSource.KUGOU -> kugouCreatePlaylist(normalizedName, cookie)
+                MusicSource.BODIAN -> bodianCreatePlaylist(normalizedName, cookie)
                 else -> null
             }
             requireMetadataOwner(owner)
             created?.let(onCreated)
 
-            // Re-read the official catalogue, but retain the confirmed mutation response when the
-            // provider's catalogue is eventually consistent and has not exposed the new row yet.
             var refreshed = try {
                 loadPlaylists(source, forceRefresh = true)
             } catch (cancelled: CancellationException) {
@@ -1900,10 +3530,10 @@ class PlatformAccountRepository @Inject constructor(
             _playlistMutations.emit(PlatformPlaylistMutation(source, playlistId))
             return@withContext loadPlaylists(source, forceRefresh = true, pluginId = pluginId)
         }
-        require(source in setOf(MusicSource.QQ, MusicSource.KUGOU)) {
-            "${source.displayName}暂不支持在应用内删除歌单"
-        }
         require(playlistId.isNotBlank()) { "歌单 ID 无效" }
+        if (source == MusicSource.QQ) return@withContext deleteQqAccountPlaylist(playlistId, expectedOwner)
+        if (source == MusicSource.QISHUI) return@withContext deleteQishuiAccountPlaylist(playlistId, expectedOwner)
+        require(source == MusicSource.KUGOU || source == MusicSource.BODIAN) { "${source.displayName}暂不支持在应用内删除歌单" }
         val requestedOwner = expectedOwner ?: session(source).first()?.userId.orEmpty()
         check(requestedOwner.isNotBlank() && session(source).first()?.userId == requestedOwner) { "音乐账号已切换，请重试" }
         val owner = metadataOwner(source)
@@ -1924,8 +3554,8 @@ class PlatformAccountRepository @Inject constructor(
             val boundCookie = requireCookie(source, requestedOwner)
 
             when (source) {
-                MusicSource.QQ -> qqDeletePlaylist(target, boundCookie)
                 MusicSource.KUGOU -> kugouDeletePlaylist(target, boundCookie)
+                MusicSource.BODIAN -> bodianDeletePlaylist(target, boundCookie)
                 else -> error("${source.displayName}暂不支持在应用内删除歌单")
             }
             requireMetadataOwner(owner)
@@ -1951,6 +3581,111 @@ class PlatformAccountRepository @Inject constructor(
         }
     }
 
+    /** Edits an owned cloud playlist's title and description (supported by Bodian and Qishui). */
+    suspend fun updatePlaylist(
+        source: MusicSource,
+        playlistId: String,
+        name: String,
+        description: String? = null,
+        expectedOwner: String? = null,
+    ): PlatformPlaylist = withContext(Dispatchers.IO) {
+        val cleanName = name.trim()
+        require(cleanName.isNotEmpty()) { "歌单名称不能为空" }
+        if (source == MusicSource.QISHUI) {
+            return@withContext updateQishuiAccountPlaylist(playlistId, cleanName, description, expectedOwner)
+        }
+        require(source == MusicSource.BODIAN) { "${source.displayName}暂不支持在应用内编辑歌单" }
+        val owner = metadataOwner(source)
+        val accountId = owner.accountId
+        check(accountId.isNotBlank() && (expectedOwner == null || expectedOwner == accountId)) {
+            "音乐账号已切换，请重试"
+        }
+        val cookie = requireCookie(source, accountId)
+        val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
+        val parsed = parseBodianPlaylistId(playlistId) ?: error("波点歌单编号无效")
+        val currentInfo = bodianApi.get("service/playlist/info/${parsed.rawId}", mapOf("source" to BODIAN_SOURCE_OWN.toString()), auth)
+        val descToWrite = description?.trim() ?: currentInfo.bodianText("description", "desc")
+        val picToKeep = currentInfo.bodianText("pic")
+        bodianApi.put(
+            path = "service/playlist",
+            body = buildJsonObject {
+                put("id", parsed.rawId.toLong())
+                put("name", cleanName)
+                put("description", descToWrite)
+                put("pic", picToKeep)
+                put("categoryList", buildJsonArray {})
+            },
+            auth = auth,
+        )
+        requireMetadataOwner(owner)
+        val updatedAt = System.currentTimeMillis()
+        val updatedPlaylist = synchronized(metadataGuard) {
+            if (metadataOwners[source] != owner) throw CancellationException("Account changed")
+            val currentList = playlistCache.value[source].orEmpty()
+            val updatedList = currentList.map { item ->
+                if (item.id != playlistId) item
+                else item.copy(
+                    name = cleanName,
+                    platformData = item.platformData + mapOf(BODIAN_PLAYLIST_DESC_KEY to descToWrite),
+                )
+            }
+            playlistCache.update { it + (source to updatedList) }
+            playlistCacheLoadedAt.update { it + (source to updatedAt) }
+            val cacheKey = "${source.name}:$playlistId"
+            playlistSongsCache.get(cacheKey)?.let { cached ->
+                val updatedMeta = cached.value.first.copy(
+                    name = cleanName,
+                    platformData = cached.value.first.platformData + mapOf(BODIAN_PLAYLIST_DESC_KEY to descToWrite),
+                )
+                playlistSongsCache.update { it + (cacheKey to cached.copy(value = updatedMeta to cached.value.second)) }
+            }
+            updatedList.firstOrNull { it.id == playlistId }
+                ?: PlatformPlaylist(
+                    source = source,
+                    id = playlistId,
+                    name = cleanName,
+                    writable = true,
+                    owned = true,
+                    platformData = mapOf(
+                        BODIAN_PLAYLIST_RAW_ID_KEY to parsed.rawId,
+                        BODIAN_PLAYLIST_SOURCE_KEY to BODIAN_SOURCE_OWN.toString(),
+                        BODIAN_PLAYLIST_DESC_KEY to descToWrite,
+                    ),
+                )
+        }
+        playlistCatalogDiskCache.writePlatform(source, accountId, playlistCache.value[source].orEmpty(), updatedAt,
+            commit = { replace -> commitMetadata(owner, replace) }) { metadataOwnerIsCurrent(owner) }
+        _playlistMutations.emit(PlatformPlaylistMutation(source, playlistId))
+        updatedPlaylist
+    }
+
+    /** Collects or uncollects another user's public/shared playlist (supported by Bodian and Qishui). */
+    suspend fun setPlaylistCollected(
+        source: MusicSource,
+        playlistId: String,
+        collect: Boolean,
+        expectedOwner: String? = null,
+    ) = withContext(Dispatchers.IO) {
+        if (source == MusicSource.QISHUI) {
+            setQishuiPlaylistCollected(playlistId, collect, expectedOwner)
+            return@withContext
+        }
+        require(source == MusicSource.BODIAN) { "${source.displayName}暂不支持在应用内收藏歌单" }
+        val owner = metadataOwner(source)
+        val accountId = owner.accountId
+        check(accountId.isNotBlank() && (expectedOwner == null || expectedOwner == accountId)) {
+            "音乐账号已切换，请重试"
+        }
+        val cookie = requireCookie(source, accountId)
+        val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
+        val parsed = parseBodianPlaylistId(playlistId) ?: error("波点歌单编号无效")
+        bodianCollectWrite(BODIAN_SOURCE_OTHERS, parsed.rawId, collect, auth)
+        requireMetadataOwner(owner)
+        catalogReads.invalidate { it.source == source }
+        runCatching { loadPlaylists(source, forceRefresh = true) }
+        _playlistMutations.emit(PlatformPlaylistMutation(source, playlistId))
+    }
+
     private fun refreshPlaylistsInBackground(source: MusicSource) {
         verificationScope.launch {
             try {
@@ -1974,9 +3709,13 @@ class PlatformAccountRepository @Inject constructor(
         forceRefresh: Boolean = false,
         allowStaleOnFailure: Boolean = !forceRefresh,
     ): Pair<PlatformPlaylist, List<Song>> = withContext(Dispatchers.IO) {
+        if (playlist.source == MusicSource.QISHUI) return@withContext loadQishuiPlaylistSongs(playlist, forceRefresh)
         if (playlist.source == MusicSource.PLUGIN) return@withContext loadPluginPlaylistSongs(playlist, forceRefresh)
         val requestedNetworkRevision = songNetworkRevision.get()
         val owner = metadataOwner(playlist.source)
+        if (playlist.source == MusicSource.QQ) check(playlist.platformData["qq_owner"]?.let { it == owner.accountId } != false) {
+            "QQ 歌单所属账号已更改，请刷新"
+        }
         val cacheKey = "${playlist.source.name}:${playlist.id}"
         val collectionNeedsMetadata = playlist.source == MusicSource.KUGOU &&
             playlist.platformData["global_collection_id"].orEmpty().startsWith("collection_")
@@ -2034,8 +3773,9 @@ class PlatformAccountRepository @Inject constructor(
                         if (playlist.favorite) restoreLiked(playlist.source)
                         val result = withFavoriteRead(playlist.source) { favoriteRead ->
                             val loaded = when (playlist.source) {
-                                MusicSource.QQ -> loadQqPlaylistSongs(playlist)
+                                MusicSource.QQ -> loadQqPlaylistSongs(playlist, requireCookie(MusicSource.QQ, owner.accountId), owner)
                                 MusicSource.KUGOU -> loadKugouPlaylistSongs(playlist)
+                                MusicSource.BODIAN -> loadBodianPlaylistSongs(playlist, requireCookie(MusicSource.BODIAN, owner.accountId))
                                 else -> error("${playlist.source.displayName}暂不支持在应用内查看歌单")
                             }
                             requireMetadataOwner(owner)
@@ -2044,11 +3784,11 @@ class PlatformAccountRepository @Inject constructor(
                             // Playable rows supply positive evidence; confirmed negatives and newer
                             // mutations remain authoritative.
                             if (loaded.first.favorite && favoriteRead != null) {
-                                val favoriteKeys = loaded.second.mapTo(mutableSetOf()) { it.platformKey() }
+                                val favoriteKeys = loaded.second.mapTo(mutableSetOf()) { it.favoriteIdentityKey() }
                                 favoriteStateLock.withLock {
                                     val state = favoriteStates.getValue(playlist.source)
-                                    if (session(playlist.source).first()?.userId == favoriteRead.accountId &&
-                                        state.acceptList(favoriteRead, favoriteKeys, complete = false, System.currentTimeMillis())) {
+                                    if (metadataOwnerIsCurrent(owner) && owner.accountId == favoriteRead.accountId &&
+                                        state.acceptList(favoriteRead, favoriteKeys, complete = playlist.source in setOf(MusicSource.QQ, MusicSource.BODIAN), now = System.currentTimeMillis())) {
                                         publishFavoriteState(playlist.source, state)
                                         persistFavoriteState(playlist.source, state)
                                     }
@@ -2064,6 +3804,18 @@ class PlatformAccountRepository @Inject constructor(
                             }
                             playlistSongsCache.update { it + (cacheKey to CachedPlatformSongs(updatedAt, result,
                                 owner.accountId, songNetworkRevision.incrementAndGet())) }
+                            playlistCache.update { all ->
+                                val rows = all[playlist.source].orEmpty()
+                                if (rows.none { it.id == playlist.id }) all
+                                else all + (playlist.source to rows.map { row ->
+                                    if (row.id == playlist.id) {
+                                        row.copy(
+                                            trackCount = result.first.trackCount.takeIf { it >= 0 } ?: result.second.size,
+                                            artworkUrl = row.artworkUrl.ifBlank { result.first.artworkUrl },
+                                        )
+                                    } else row
+                                })
+                            }
                             publishSongRefresh(owner, playlist.id, MetadataRefreshState(updatedAtMs = updatedAt))
                             loadRevision.incrementAndGet()
                         }
@@ -2135,7 +3887,7 @@ class PlatformAccountRepository @Inject constructor(
                 favoriteStateLock.withLock {
                     requireCurrentProjection()
                     val tracks = if (playlist.favorite) {
-                        bindPluginFavoritesLocked(pluginId, musicPlugins.accountScope(pluginId))
+                        bindPluginFavoritesLocked(pluginId, owner)
                         val changes = pluginFavoriteChanges.values.filter { it.owner == owner && it.song.pluginId == pluginId }
                         val removed = changes.filterNot(PluginFavoriteChange::liked).mapTo(mutableSetOf()) { it.song.stableKey }
                         val loadedKeys = loadedTracks.mapTo(mutableSetOf(), Song::stableKey)
@@ -2148,7 +3900,13 @@ class PlatformAccountRepository @Inject constructor(
                         requireCurrentProjection()
                         pluginPlaylistOwners[playlist.id] = owner
                         playlistSongsCache.update { it + (key to CachedPlatformSongs(snapshot.updatedAtMs, result, owner)) }
-                        if (playlist.favorite) likedKeys.update { keys -> keys + tracks.map(Song::stableKey) }
+                        if (playlist.favorite) {
+                            val prefix = "PLUGIN:$pluginId:"
+                            likedKeys.update { keys ->
+                                keys.filterNot { it.startsWith(prefix) }.toSet() + tracks.map(Song::stableKey)
+                            }
+                            _pluginFavoriteRevision.update { it + 1 }
+                        }
                     }
                     result
                 }
@@ -2168,33 +3926,40 @@ class PlatformAccountRepository @Inject constructor(
         playlist: PlatformPlaylist,
         accountId: String,
         expectedMetadataOwner: MetadataOwner? = null,
-        transform: (List<Song>) -> List<Song>,
+        confirmedDetail: Pair<PlatformPlaylist, List<Song>>? = null,
+        qqReadRevision: Long? = null,
+        transform: (List<Song>) -> List<Song> = { it },
     ) {
         val owner = expectedMetadataOwner ?: metadataOwner(playlist.source)
         if (owner.accountId != accountId || !metadataOwnerIsCurrent(owner)) return
         val key = "${playlist.source.name}:${playlist.id}"
         songReads.invalidate { it.owner.source == playlist.source && it.playlistId == playlist.id }
-        withPlaylistSongLock(key) { loadRevision ->
-            if (!metadataOwnerIsCurrent(owner)) return@withPlaylistSongLock
+        playlistSongLanes.withPlaylistSongUpdate(key, qqReadRevision, { retainedSongs(owner, playlist.id) }) { loadRevision, cached, mayReplaceDetail ->
+            if (!metadataOwnerIsCurrent(owner)) return@withPlaylistSongUpdate
             val revision = synchronized(metadataGuard) {
                 loadRevision.incrementAndGet()
             }
-            val cached = retainedSongs(owner, playlist.id)
-            val disk = if (cached == null) playlistDiskCache.readSnapshot(playlist.source, accountId, playlist.id) else null
-            val currentSongs = cached?.value?.second ?: disk?.value?.songs ?: return@withPlaylistSongLock
-            val baseMeta = cached?.value?.first ?: disk?.value?.platformMeta ?: playlist
-            val updatedSongs = transform(currentSongs)
-            val updatedMeta = baseMeta.copy(trackCount = updatedSongs.size,
-                artworkUrl = updatedSongs.firstOrNull()?.remoteArtworkUrl?.takeIf(String::isNotBlank) ?: baseMeta.artworkUrl)
-            if (!metadataOwnerIsCurrent(owner)) return@withPlaylistSongLock
-            val updatedAt = System.currentTimeMillis()
+            val detail = confirmedDetail?.takeIf { mayReplaceDetail }
+            val disk = if (detail == null && cached == null) playlistDiskCache.readSnapshot(playlist.source, accountId, playlist.id) else null
+            val updatedSongs = detail?.second ?: transform(cached?.value?.second ?: disk?.value?.songs ?: return@withPlaylistSongUpdate)
+            val baseMeta = detail?.first ?: cached?.value?.first ?: disk?.value?.platformMeta ?: playlist
+            val updatedMeta = baseMeta.withConfirmedSongs(updatedSongs)
+            if (!metadataOwnerIsCurrent(owner)) return@withPlaylistSongUpdate
+            val retainedReadTime = if (playlist.source == MusicSource.QQ && playlist.favorite && detail == null)
+                cached?.loadedAt ?: disk?.updatedAtMs else null
+            val updatedAt = retainedReadTime ?: System.currentTimeMillis()
             synchronized(metadataGuard) {
-                if (metadataOwners[owner.source] != owner || loadRevision.get() != revision) return@withPlaylistSongLock
-                playlistSongsCache.update { it + (key to CachedPlatformSongs(updatedAt, updatedMeta to updatedSongs, accountId)) }
+                if (metadataOwners[owner.source] != owner || loadRevision.get() != revision) return@withPlaylistSongUpdate
+                val networkRevision = when {
+                    detail != null -> songNetworkRevision.incrementAndGet()
+                    qqReadRevision != null -> cached?.networkReadRevision ?: 0L
+                    else -> 0L
+                }
+                playlistSongsCache.update { it + (key to CachedPlatformSongs(updatedAt, updatedMeta to updatedSongs, accountId, networkRevision)) }
                 playlistCache.update { all -> all + (playlist.source to all[playlist.source].orEmpty().map { row ->
                     if (row.id == playlist.id) updatedMeta else row
                 }) }
-                publishSongRefresh(owner, playlist.id, MetadataRefreshState(updatedAtMs = updatedAt))
+                publishSongRefresh(owner, playlist.id, MetadataRefreshState(updatedAtMs = updatedAt, isCached = retainedReadTime != null))
             }
             playlistDiskCache.write(playlist.source, accountId, playlist.id, updatedSongs, updatedAt, platformMeta = updatedMeta,
                 commit = { replace -> commitMetadata(owner, replace) { loadRevision.get() == revision } }) {
@@ -2204,6 +3969,14 @@ class PlatformAccountRepository @Inject constructor(
     }
 
     suspend fun removeFromPlaylist(playlist: PlatformPlaylist, song: Song, expectedOwner: String? = null) = withContext(Dispatchers.IO) {
+        if (playlist.source == MusicSource.QQ) {
+            mutateQqTrack(playlist, song, desired = false, expectedOwner = expectedOwner)
+            return@withContext
+        }
+        if (playlist.source == MusicSource.QISHUI) {
+            mutateQishuiPlaylist(playlist, song, desired = false, expectedOwner = expectedOwner)
+            return@withContext
+        }
         if (playlist.source == MusicSource.PLUGIN) {
             mutatePluginPlaylist(playlist, song, expectedOwner, removing = true)
             return@withContext
@@ -2215,28 +3988,41 @@ class PlatformAccountRepository @Inject constructor(
         }
         check(playlist.source == song.source) { "歌曲来源与目标歌单不一致" }
         check(playlist.writable) { "该歌单不可编辑" }
-        if ((playlist.favorite && playlist.source in setOf(MusicSource.QQ, MusicSource.KUGOU)) ||
-            (playlist.source == MusicSource.QQ && playlist.id == QQ_FAVORITES_ID)) {
+        if (playlist.favorite && playlist.source in setOf(MusicSource.KUGOU, MusicSource.BODIAN)) {
             toggleLiked(song, currentlyLiked = true, expectedOwner = expectedOwner)
             return@withContext
         }
         val boundCookie = if (expectedOwner == null) null else requireCookie(playlist.source, expectedOwner)
         when (playlist.source) {
-            MusicSource.QQ -> {
-                if (playlist.id == QQ_FAVORITES_ID) qqSetLiked(song, false, boundCookie ?: requireCookie(MusicSource.QQ))
-                else qqRemove(playlist, song, boundCookie)
-            }
             MusicSource.KUGOU -> kugouRemove(playlist, song, boundCookie)
+            MusicSource.BODIAN -> bodianRemoveSong(playlist, song, boundCookie ?: requireCookie(MusicSource.BODIAN))
             else -> error("该来源不支持从云端歌单移除")
         }
         requireMetadataOwner(owner)
         updateCachedPlaylistSongs(playlist, accountId, owner) { current ->
-            current.filterNot { it.stableKey == song.stableKey }
+            current.filterNot { it.matchesPlatformTrack(song) }
         }
         _playlistMutations.emit(PlatformPlaylistMutation(playlist.source, playlist.id))
     }
 
-    suspend fun addToPlaylist(playlist: PlatformPlaylist, song: Song, expectedOwner: String? = null) = withContext(Dispatchers.IO) {
+    suspend fun addToPlaylist(
+        playlist: PlatformPlaylist, song: Song, expectedOwner: String? = null, expectedCredentialGeneration: String? = null,
+    ) = withContext(Dispatchers.IO) {
+        if (playlist.source == MusicSource.QQ) {
+            mutateQqTrack(playlist, song, desired = true, expectedOwner = expectedOwner,
+                expectedCredentialGeneration = expectedCredentialGeneration)
+            return@withContext
+        }
+        if (playlist.source == MusicSource.QISHUI) {
+            mutateQishuiPlaylist(
+                playlist = playlist,
+                song = song,
+                desired = true,
+                expectedOwner = expectedOwner,
+                expectedCredentialGeneration = expectedCredentialGeneration,
+            )
+            return@withContext
+        }
         if (playlist.source == MusicSource.PLUGIN) {
             mutatePluginPlaylist(playlist, song, expectedOwner, removing = false)
             return@withContext
@@ -2248,25 +4034,24 @@ class PlatformAccountRepository @Inject constructor(
         }
         check(playlist.source == song.source) { "歌曲来源与目标歌单不一致" }
         check(playlist.writable) { "该歌单不可编辑" }
-        if ((playlist.favorite && playlist.source in setOf(MusicSource.QQ, MusicSource.KUGOU)) ||
-            (playlist.source == MusicSource.QQ && playlist.id == QQ_FAVORITES_ID)) {
+        if (playlist.favorite && playlist.source in setOf(MusicSource.KUGOU, MusicSource.BODIAN)) {
             toggleLiked(song, currentlyLiked = false, expectedOwner = expectedOwner)
             return@withContext
         }
-        check(expectedOwner == null || playlist.source == MusicSource.QQ || playlist.source == MusicSource.KUGOU) {
+        check(expectedOwner == null || playlist.source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN)) {
             "该来源暂不支持账号隔离的批量写入"
         }
         val boundCookie = if (expectedOwner == null) null else requireCookie(playlist.source, expectedOwner)
         when (song.source) {
             MusicSource.SPOTIFY -> spotify.addToPlaylist(playlist.id, song)
-            MusicSource.QQ -> qqAdd(playlist, song, boundCookie)
             MusicSource.KUGOU -> kugouAdd(playlist, song, boundCookie)
-            MusicSource.QISHUI -> qishuiAdd(playlist.id, song)
+            MusicSource.BODIAN -> bodianAddSong(playlist, song, boundCookie ?: requireCookie(MusicSource.BODIAN))
+            MusicSource.QISHUI -> error("汽水音乐仅同步歌单目录")
             else -> error("该来源不支持云端歌单写入")
         }
         requireMetadataOwner(owner)
         updateCachedPlaylistSongs(playlist, accountId, owner) { current ->
-            if (current.any { it.stableKey == song.stableKey }) current else listOf(song) + current
+            if (current.any { it.matchesPlatformTrack(song) }) current else listOf(song) + current
         }
         _playlistMutations.emit(PlatformPlaylistMutation(playlist.source, playlist.id))
     }
@@ -2295,50 +4080,90 @@ class PlatformAccountRepository @Inject constructor(
         _playlistMutations.emit(PlatformPlaylistMutation(playlist.source, playlist.id))
     }
 
-    private suspend fun loadQqDailySongs(): List<Song> {
-        val cookie = requireCookie(MusicSource.QQ)
-        val cookieValues = cookieMap(cookie)
-        val uin = qqUin(cookie).ifBlank { "0" }
-        val musicKey = listOf(
-            "qm_keyst", "qqmusic_key", "music_key", "p_skey", "skey",
-            "psrf_qqaccess_token", "psrf_qqrefresh_token", "wxrefresh_token", "wxskey",
-        ).firstNotNullOfOrNull { key -> cookieValues[key]?.takeIf(String::isNotBlank) }.orEmpty()
-        val seen = linkedSetOf<String>()
-        val songs = mutableListOf<Song>()
+    private val qqDailyReadClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
 
-        for (attempt in 0 until 4) {
-            if (songs.size >= 20) break
+    private suspend fun loadAccountQqDaily(forceRefresh: Boolean, allowStaleOnFailure: Boolean): List<Song> {
+        val source = MusicSource.QQ
+        val store = context.platformAccountStore
+        val preview = dailyPreviewState(source)
+        val requestedAt = System.currentTimeMillis()
+        return dailySongLoadLocks.computeIfAbsent(source) { Mutex() }.withLock {
+            val prefs = store.data.first()
+            val credential = prefs[Keys.QQ]
+            val cookie = decryptCookie(prefs, source)
+            val owner = qqUin(cookie)
+            if (credential == null || owner.isBlank()) {
+                preview.clear()
+                return@withLock emptyList()
+            }
+            val window = currentDailyWindowDate()
+            val token = preview.bind(owner)
+            fun isCurrent(latest: Preferences): Boolean = latest[Keys.QQ] == credential &&
+                preview.isCurrent(token) && currentDailyWindowDate() == window
+            suspend fun checkSession() {
+                currentCoroutineContext().ensureActive()
+                check(isCurrent(store.data.first())) { "QQ 音乐账号或推荐日期已变化，请重新加载每日推荐" }
+            }
+            val cached = prefs[Keys.QQ_DAILY_SONGS]?.let { encoded ->
+                runCatching { json.decodeFromString<CachedPlatformDailyPayload>(encoded) }.getOrNull()
+            }?.takeIf { it.canRestore(source, owner, window) }
+            val result = try {
+                val values = normalizeQqQrCookies(cookieMap(cookie))
+                val comm = qqDailyAccountComm(values, owner)
+                if (cached != null && (!forceRefresh || cached.loadedAt >= requestedAt)) {
+                    cached
+                } else {
+                    val daily = loadQqDailySongs(cookie, comm, values["euin"] ?: values["encryptUin"].orEmpty(), ::checkSession)
+                    CachedPlatformDailyPayload(window.toString(), System.currentTimeMillis(), daily.songs.map(::sanitizeDailySong), owner, daily.id)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                checkSession()
+                if (!isTransientMetadataFailure(failure)) {
+                    preview.discard(token)
+                    store.edit { latest -> if (isCurrent(latest)) latest.remove(Keys.QQ_DAILY_SONGS) }
+                    throw failure
+                }
+                if (!allowStaleOnFailure || cached == null) throw failure
+                cached
+            }
+            if (result !== cached) store.edit { latest ->
+                check(isCurrent(latest)) { "QQ 音乐账号或推荐日期已变化，请重新加载每日推荐" }
+                latest[Keys.QQ_DAILY_SONGS] = json.encodeToString(result)
+            }
+            checkSession()
+            check(preview.publish(token, window, result.songs, qualityReady = true)) { "每日推荐已更新，请重新加载" }
+            result.songs
+        }
+    }
+
+    private suspend fun loadQqDailySongs(cookie: String, comm: JsonObject, encryptedHostUin: String,
+        checkSession: suspend () -> Unit): QqDailyPlaylist =
+        readQqDailyPlaylist(encryptedHostUin) { module, method, param ->
+            checkSession()
             val payload = buildJsonObject {
-                put("comm", buildJsonObject {
-                    put("uin", uin); put("format", "json"); put("ct", if (musicKey.isBlank()) 24 else 19); put("cv", 0)
-                    if (musicKey.isNotBlank()) put("authst", musicKey)
-                })
-                put("radio", buildJsonObject {
-                    put("module", "music.radioProxy.MbTrackRadioSvr")
-                    put("method", "get_radio_track")
-                    put("param", buildJsonObject {})
+                put("comm", comm)
+                put("req", buildJsonObject {
+                    put("module", module)
+                    put("method", method)
+                    put("param", param)
                 })
             }
             val request = Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg")
                 .post(payload.toString().toRequestBody(JSON))
-                .header("Cookie", cookie).header("Referer", "https://y.qq.com/")
-                .header("User-Agent", QQ_PC_UA).build()
-            val root = executeJson(request)
-            val data = root.obj("radio")?.obj("data")
-            val rows = listOf("track", "songList", "vec_song", "tracks")
-                .firstNotNullOfOrNull { key -> data?.array(key)?.takeIf(JsonArray::isNotEmpty) }
-                .orEmpty()
-            if (rows.isEmpty()) break
-            rows.mapNotNull { raw ->
-                val item = raw as? JsonObject ?: return@mapNotNull null
-                qqSong(item.obj("Track") ?: item.obj("track_info") ?: item)
-            }.forEach { song ->
-                if (seen.add(song.stableKey)) songs += song
+                .header("Cookie", qqRequestCookie(cookie)).header("Referer", "https://y.qq.com/").build()
+            try {
+                qqDailyReadClient.newCall(request).readCancellable { response ->
+                    if (!response.isSuccessful) throw MetadataResponseException(response.code,
+                        "QQ 音乐未提供每日推荐（HTTP ${response.code}），请检查登录状态后重试")
+                    response.body?.string()?.let(::qqResponseJson) ?: error("QQ 音乐未返回每日推荐数据，请检查登录状态后重试")
+                }
+            } catch (failure: java.io.IOException) {
+                if (failure is javax.net.ssl.SSLException) error("暂时无法验证 QQ 音乐连接，请稍后重试")
+                throw java.io.IOException("无法连接 QQ 音乐，请检查网络后重新加载每日推荐")
             }
         }
-        Log.i("PlatformDaily", "QQ daily songs=${songs.size}")
-        return songs.take(20)
-    }
 
     private suspend fun loadKugouDailySongs(): List<Song> {
         val cookie = requireCookie(MusicSource.KUGOU)
@@ -2384,9 +4209,45 @@ class PlatformAccountRepository @Inject constructor(
         if (listOf("file_hash", "hq_hash", "sq_hash", "res_hash").all {
                 existing[it]?.length == 32
             }) return song
-        val albumAudioId = existing["album_audio_id"]?.toLongOrNull()?.takeIf { it > 0L }
-            ?: return song
-        val cookie = playbackCookie ?: cookieOrNull(MusicSource.KUGOU) ?: return song
+        val cookie = playbackCookie ?: cookieOrNull(MusicSource.KUGOU)
+        var working = song
+        var albumAudioId = working.platformData["album_audio_id"]?.toLongOrNull()?.takeIf { it > 0L }
+        // Listening History replays reconstruct Kugou tracks with only remoteId (hash) and empty
+        // platformData. Hydrate album_audio_id, album_id, and quality hashes from /api/v3/song/info.
+        if (albumAudioId == null) {
+            val hash = working.remoteId?.trim()?.takeIf { it.length == 32 }
+            if (hash != null) {
+                val infoRoot = runCatching {
+                    val req = Request.Builder()
+                        .url("https://m.kugou.com/api/v3/song/info?hash=${Uri.encode(hash)}")
+                        .get()
+                        .header("Referer", "https://www.kugou.com/")
+                        .header("User-Agent", KUGOU_PC_UA)
+                        .apply { cookie?.let { header("Cookie", kugouRequestCookie(it)) } }
+                        .build()
+                    executeJson(req)
+                }.getOrNull()
+                val infoData = infoRoot?.obj("data")
+                if (infoData != null) {
+                    val extra = infoData.obj("extra")
+                    val hydrated = buildMap<String, String> {
+                        infoData.firstText("album_audio_id", "audio_id", "mixsongid", "MixSongID")?.let {
+                            if (it.toLongOrNull() != null) put("album_audio_id", it)
+                        }
+                        infoData.firstText("album_id", "AlbumID")?.let { put("album_id", it) }
+                        extra?.firstText("128hash", "hash")?.takeIf { it.length == 32 }?.let { put("file_hash", it) }
+                        extra?.firstText("320hash")?.takeIf { it.length == 32 }?.let { put("hq_hash", it) }
+                        extra?.firstText("sqhash")?.takeIf { it.length == 32 }?.let { put("sq_hash", it) }
+                        extra?.firstText("highhash", "hash_high")?.takeIf { it.length == 32 }?.let { put("res_hash", it) }
+                    }
+                    if (hydrated.isNotEmpty()) {
+                        working = working.copy(platformData = working.platformData + hydrated)
+                        albumAudioId = working.platformData["album_audio_id"]?.toLongOrNull()?.takeIf { it > 0L }
+                    }
+                }
+            }
+        }
+        if (albumAudioId == null || cookie == null) return working
         val body = buildJsonObject {
             put("data", buildJsonArray {
                 add(buildJsonObject { put("entity_id", albumAudioId) })
@@ -2408,94 +4269,91 @@ class PlatformAccountRepository @Inject constructor(
                 "event=metadata source=KUGOU endpoint=kmr_v2 result=error " +
                     "errorClass=${error.javaClass.simpleName}",
             )
-        }.getOrNull() ?: return song
+        }.getOrNull() ?: return working
         val item = findFirstArray(root, setOf("data", "info", "list"))
-            .firstOrNull() as? JsonObject ?: return song
+            .firstOrNull() as? JsonObject ?: return working
         val resources = kugouResourceData(item)
-        if (resources.isEmpty()) return song
+        if (resources.isEmpty()) return working
         Log.i(
             "SongguoMusicQuality",
             "event=metadata source=KUGOU endpoint=kmr_v2 result=available " +
                 "std=${resources["file_hash"] != null} hq=${resources["hq_hash"] != null} " +
                 "sq=${resources["sq_hash"] != null} hires=${resources["res_hash"] != null}",
         )
-        return song.copy(
-            remoteId = resources["hash"] ?: song.remoteId,
-            platformData = song.platformData + resources,
+        // NEVER overwrite a non-blank song.remoteId: Artist/Album/Catalog rows store uppercase
+        // remoteId and changing it breaks Song.stableKey / matchesPlatformTrack validation!
+        return working.copy(
+            remoteId = working.remoteId?.takeIf(String::isNotBlank) ?: resources["hash"],
+            platformData = working.platformData + resources,
         )
     }
 
-    private suspend fun loadQqPlaylists(): List<PlatformPlaylist> {
-        val cookie = requireCookie(MusicSource.QQ)
-        val uin = qqUin(cookie).takeIf(String::isNotBlank) ?: error("QQ 登录缺少账号标识")
-        val createdUrl = Uri.parse("https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss").buildUpon()
-            .appendQueryParameter("hostuin", uin).appendQueryParameter("sin", "0").appendQueryParameter("size", "100")
-            .appendQueryParameter("format", "json").appendQueryParameter("inCharset", "utf8")
-            .appendQueryParameter("outCharset", "utf-8").build().toString()
-        val collectedUrl = Uri.parse("https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg").buildUpon().apply {
-            linkedMapOf(
-                "format" to "json", "inCharset" to "utf8", "outCharset" to "utf-8",
-                "platform" to "yqq.json", "needNewCode" to "0", "loginUin" to uin,
-                "hostUin" to "0", "notice" to "0", "g_tk" to "5381", "ct" to "20",
-                "cid" to "205360956", "userid" to uin, "reqtype" to "3", "sin" to "0", "ein" to "99",
-            ).forEach { (key, value) -> appendQueryParameter(key, value) }
-        }.build().toString()
-        val (favoriteRoot, createdRoot, collectedRoot) = coroutineScope {
-            val favoriteRequest = async {
-                readAttemptOrNull { getReadJson(qqProfileOrderUrl(uin, "1", 0, 0), cookie, "https://y.qq.com/") }
+    private suspend fun loadQqPlaylists(owner: MetadataOwner, previous: List<PlatformPlaylist>): QqLibraryDirectory {
+        val cookie = requireCookie(MusicSource.QQ, owner.accountId)
+        val uin = qqUin(cookie)
+        check(uin.isNotBlank() && uin == owner.accountId) { "QQ 登录账号不一致，请重新读取音乐库" }
+        val values = normalizeQqQrCookies(cookieMap(cookie))
+        val encryptedOwner = qqPlaylistEncryptedOwner(values)
+        val hasMusicTicket = !values["qm_keyst"].isNullOrBlank()
+        return readQqLibraryDirectory(uin, previous) { group ->
+            when (group) {
+                QqLibraryGroup.FAVORITES -> {
+                    val section = if (hasMusicTicket && encryptedOwner != null) QqPlaylistSection.MUSICU_DETAIL
+                        else QqPlaylistSection.FAVORITES
+                    val response = if (section == QqPlaylistSection.MUSICU_DETAIL) {
+                        qqMusicuPlaylistPage(cookie, uin, "201", 0L, encryptedOwner, offset = 0, size = 1)
+                    } else qqRead(qqProfileOrderUrl(uin, "1", 0, 1), cookie)
+                    val page = parseQqPlaylistPage(response, section)
+                    val cover = page.rows.firstOrNull()?.let { parseQqPlaylistSong(it as JsonObject, section).remoteArtworkUrl }.orEmpty()
+                    val total = page.total
+                    check(total == null || page.rows.size <= total && (page.hasMore != true || page.rows.size < total)) {
+                        "QQ 喜欢歌单数量与封面条目不一致"
+                    }
+                    val count = total ?: when {
+                        page.hasMore == false -> page.rows.size
+                        page.rows.isEmpty() -> error("QQ 暂未确认喜欢歌单的曲目总数")
+                        else -> qqProfileSongs(cookie, uin).size.also { check(it >= page.rows.size) { "QQ 喜欢歌单在读取期间发生变化" } }
+                    }
+                    listOf(qqFavoritePlaylist(uin).copy(trackCount = count, artworkUrl = cover))
+                }
+                QqLibraryGroup.CREATED -> loadQqCreatedPlaylists(cookie, uin, confirmEmptySummary = true)
+                QqLibraryGroup.COLLECTED -> if (hasMusicTicket) {
+                    val encrypted = qqCollectedAccountId(values, cookie, uin)
+                    readQqCollectedPlaylistPages(uin) { offset, size ->
+                        requireMetadataOwner(owner)
+                        executeQqMusicuRead(qqCollectedRequest(cookie, uin, encrypted, offset, size))
+                    }
+                } else {
+                    readQqCatalogPages(QqPlaylistSection.COLLECTED, 100, uin) { offset, size ->
+                        requireMetadataOwner(owner)
+                        executeQqMusicuRead(qqCollectedCgiRequest(qqProfileOrderUrl(uin, "3", offset, offset + size - 1), cookie)).also {
+                            if (offset == 0) validateQqCatalogStart(it, QqPlaylistSection.COLLECTED)
+                        }
+                    }
+                }
             }
-            val createdRequest = async { getReadJson(createdUrl, cookie, "https://y.qq.com/portal/profile.html") }
-            val collectedRequest = async {
-                readAttemptOrNull { getReadJson(collectedUrl, cookie, "https://y.qq.com/") }
-            }
-            Triple(favoriteRequest.await(), createdRequest.await(), collectedRequest.await())
         }
-        val favoriteData = favoriteRoot?.obj("data")
-        val favoriteSong = favoriteData?.array("songlist")?.firstOrNull()
-            ?.let { it as? JsonObject }?.obj("data")
-        val favorite = PlatformPlaylist(
-            MusicSource.QQ,
-            QQ_FAVORITES_ID,
-            "我喜欢的歌曲",
-            favoriteData?.number("totalsong") ?: 0,
-            qqSongArtwork(favoriteSong),
-            writable = true,
-            platformData = mapOf("virtual" to "favorite_songs"),
-            owned = true,
-            favorite = true,
-        )
-        val created = createdRoot.obj("data")?.array("disslist").orEmpty().mapNotNull { raw ->
-            val item = raw as? JsonObject ?: return@mapNotNull null
-            val dirId = item.text("dirid")?.takeUnless { it == "0" }.orEmpty()
-            val id = item.text("dissid")?.takeUnless { it == "0" }
-                ?: item.text("tid")?.takeUnless { it == "0" }
-                ?: dirId.takeIf(String::isNotBlank)?.let { "$QQ_DIR_PREFIX$it" }
-                ?: return@mapNotNull null
-            val name = item.text("diss_name") ?: item.text("title") ?: return@mapNotNull null
-            PlatformPlaylist(
-                MusicSource.QQ,
-                id,
-                name,
-                item.numberOf("song_count", "song_num", "song_cnt"),
-                normalizeArtwork(item.text("diss_cover") ?: item.text("cover")),
-                platformData = buildMap { if (dirId.isNotBlank()) put("dirid", dirId) },
-                owned = true,
-            )
-        }
-        val collected = collectedRoot?.obj("data")?.array("cdlist").orEmpty().mapNotNull { raw ->
-                val item = raw as? JsonObject ?: return@mapNotNull null
-                val id = item.text("dissid")?.takeUnless { it == "0" } ?: return@mapNotNull null
-                val name = item.text("dissname") ?: return@mapNotNull null
-                PlatformPlaylist(
-                    MusicSource.QQ, id, name, item.numberOf("songnum", "song_count"),
-                    normalizeArtwork(item.text("logo")), writable = false,
-                    platformData = mapOf("collected" to "true"),
-                    owned = false,
-                    creatorName = item.firstText("nickname", "creator", "uin").orEmpty(),
-                )
+    }
+
+    private suspend fun loadQqCreatedPlaylists(cookie: String, owner: String, confirmEmptySummary: Boolean = false): List<PlatformPlaylist> {
+        if (!normalizeQqQrCookies(cookieMap(cookie))["qm_keyst"].isNullOrBlank()) {
+            val request = qqMusicLibraryRequest(cookie, owner, "music.musicasset.PlaylistBaseRead", "GetPlaylistByUin",
+                buildJsonObject { put("uin", owner) })
+            try {
+                parseQqOwnedCatalog(executeQqMusicuRead(request), owner)?.let { return it }
+            } catch (_: QqPlaylistWriteUnknown) {
+                // Some sessions receive only an incomplete directory envelope. Read the paged web directory instead.
             }
-        return (listOf(favorite) + created + collected)
-            .distinctBy { it.id }
+        }
+        return readQqCatalogPages(QqPlaylistSection.CREATED, 100, owner) { offset, size ->
+            val url = Uri.parse("https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss").buildUpon()
+                .appendQueryParameter("hostuin", owner).appendQueryParameter("sin", offset.toString()).appendQueryParameter("size", size.toString())
+                .appendQueryParameter("format", "json").appendQueryParameter("inCharset", "utf8")
+                .appendQueryParameter("outCharset", "utf-8").build().toString()
+            qqRead(url, cookie, "https://y.qq.com/portal/profile.html").also {
+                if (confirmEmptySummary && offset == 0) validateQqCatalogStart(it, QqPlaylistSection.CREATED)
+            }
+        }
     }
 
     private fun qqProfileOrderUrl(uin: String, reqType: String, start: Int, end: Int): String =
@@ -2509,27 +4367,77 @@ class PlatformAccountRepository @Inject constructor(
             ).forEach { (key, value) -> appendQueryParameter(key, value) }
         }.build().toString()
 
-    private suspend fun loadQqPlaylistSongs(playlist: PlatformPlaylist): Pair<PlatformPlaylist, List<Song>> {
-        val cookie = requireCookie(MusicSource.QQ)
-        val uin = qqUin(cookie).takeIf(String::isNotBlank) ?: error("QQ 登录缺少账号标识")
-        val songs = when {
-            playlist.id == QQ_FAVORITES_ID -> {
-                val root = getReadJson(qqProfileOrderUrl(uin, "1", 0, 499), cookie, "https://y.qq.com/")
-                root.obj("data")?.array("songlist").orEmpty().mapNotNull { raw ->
-                    (raw as? JsonObject)?.let { row -> qqSong(row.obj("data") ?: row) }
-                }
+    private suspend fun qqProfileSongs(cookie: String, uin: String, catalogCount: Int? = null): List<Song> =
+        qqOwnedPlaylistSongs(qqFavoritePlaylist(uin), cookie, uin, catalogCount)
+
+    private suspend fun qqOwnedPlaylistSongs(playlist: PlatformPlaylist, cookie: String, uin: String, catalogCount: Int? = null): List<Song> {
+        val dirId = qqDirectoryId(playlist) ?: error("QQ 歌单目录编号无效")
+        val tid = qqPublishedPlaylistId(playlist)
+        val values = normalizeQqQrCookies(cookieMap(cookie))
+        val encryptedUin = qqPlaylistEncryptedOwner(values)
+        if (!values["qm_keyst"].isNullOrBlank() && (tid > 0L || encryptedUin != null)) {
+            return readQqSongPages(QqPlaylistSection.MUSICU_DETAIL, 100, catalogCount = catalogCount) { offset, size ->
+                qqMusicuPlaylistPage(cookie, uin, dirId, tid, encryptedUin, offset, size)
             }
-            playlist.id.startsWith(QQ_DIR_PREFIX) -> {
-                val dirId = playlist.id.removePrefix(QQ_DIR_PREFIX)
-                val url = Uri.parse("https://s.plcloud.music.qq.com/fcgi-bin/fcg_musiclist_getinfo.fcg").buildUpon().apply {
-                    linkedMapOf(
-                        "uin" to uin, "dirid" to dirId, "new" to "0", "dirinfo" to "1",
-                        "miniportal" to "1", "fromDir2Diss" to "1", "mobile" to "1",
-                        "from" to "0", "to" to "500", "format" to "json", "g_tk" to "5381",
-                    ).forEach { (key, value) -> appendQueryParameter(key, value) }
-                }.build().toString()
-                getReadJson(url, cookie, "https://y.qq.com/w/myalbum.html")
-                    .array("SongList").orEmpty().mapNotNull { raw -> qqDirectorySong(raw as? JsonObject ?: return@mapNotNull null) }
+        }
+        // Older sessions may have no encrypted account ID or a separately published playlist ID.
+        return if (dirId == "201") readQqSongPages(QqPlaylistSection.FAVORITES, 500, catalogCount = catalogCount) { offset, size ->
+            qqRead(qqProfileOrderUrl(uin, "1", offset, offset + size - 1), cookie)
+        } else qqDirectorySongs(cookie, uin, dirId, catalogCount)
+    }
+
+    private fun qqPlaylistEncryptedOwner(values: Map<String, String>): String? =
+        listOf("encryptUin", "euin", "encrypt_uin", "encryptuin").firstNotNullOfOrNull { values[it]?.takeIf(String::isNotBlank) }
+
+    private suspend fun qqCollectedAccountId(values: Map<String, String>, cookie: String, uin: String): String {
+        qqCollectedEncryptedOwner(values::get)?.let { return it }
+        val url = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg".toHttpUrl().newBuilder()
+            .addQueryParameter("cid", "205360838").addQueryParameter("userid", uin)
+            .addQueryParameter("reqfrom", "1").addQueryParameter("format", "json").build()
+        return qqCollectedProfileOwner(executeQqMusicuRead(qqCollectedCgiRequest(url.toString(), cookie)), uin)
+    }
+
+    private suspend fun qqMusicuPlaylistPage(
+        cookie: String, uin: String, dirId: String, tid: Long, encryptedUin: String?, offset: Int, size: Int,
+    ): JsonObject {
+        val request = qqMusicLibraryRequest(cookie, uin, "music.srfDissInfo.DissInfo", "CgiGetDiss",
+            qqPlaylistPageParams(dirId.toLong(), tid, encryptedUin, offset, size))
+        return executeQqMusicuRead(request).also { validateQqOwnedPlaylistPage(it, uin, dirId, tid, encryptedUin, offset == 0) }
+    }
+
+    private suspend fun executeQqMusicuRead(request: Request): JsonObject =
+        qqDailyReadClient.newCall(request.newBuilder().cacheControl(okhttp3.CacheControl.FORCE_NETWORK).build()).readCancellable { response ->
+            if (!response.isSuccessful) throw MetadataResponseException(response.code, "QQ 歌单读取失败（HTTP ${response.code}）")
+            qqResponseJson(response.body.string()) ?: error("QQ 歌单响应格式无效")
+        }
+
+    private suspend fun qqDirectorySongs(cookie: String, uin: String, dirId: String, catalogCount: Int? = null): List<Song> =
+        readQqSongPages(QqPlaylistSection.DIRECTORY, 500, dirId, catalogCount) { offset, size ->
+            val url = Uri.parse("https://s.plcloud.music.qq.com/fcgi-bin/fcg_musiclist_getinfo.fcg").buildUpon().apply {
+                linkedMapOf(
+                    "uin" to uin, "dirid" to dirId, "new" to "0", "dirinfo" to "1", "miniportal" to "1",
+                    "fromDir2Diss" to "1", "mobile" to "1", "from" to offset.toString(), "to" to (offset + size - 1).toString(),
+                    "format" to "json", "g_tk" to "5381",
+                ).forEach { (key, value) -> appendQueryParameter(key, value) }
+            }.build().toString()
+            qqRead(url, cookie, "https://y.qq.com/w/myalbum.html")
+        }
+
+    private suspend fun loadQqPlaylistSongs(playlist: PlatformPlaylist, cookie: String, owner: MetadataOwner): Pair<PlatformPlaylist, List<Song>> {
+        val uin = qqUin(cookie).takeIf(String::isNotBlank) ?: error("QQ 登录缺少账号标识")
+        val dirId = qqDirectoryId(playlist)
+        val catalogCount = playlist.trackCount.takeIf { it > 0 || playlist.platformData["qq_count_known"] == "true" }
+        val collected = !playlist.owned && !playlist.writable && !playlist.favorite
+        val values = normalizeQqQrCookies(cookieMap(cookie))
+        val songs = when {
+            dirId != null -> qqOwnedPlaylistSongs(playlist, cookie, uin, catalogCount)
+            playlist.id.startsWith(QQ_DIR_PREFIX) -> error("QQ 歌单目录编号无效")
+            collected && !values["qm_keyst"].isNullOrBlank() -> {
+                val encrypted = qqCollectedAccountId(values, cookie, uin)
+                readQqCollectedSongPages(playlist) { offset, size ->
+                    requireMetadataOwner(owner)
+                    executeQqMusicuRead(qqCollectedRequest(cookie, uin, encrypted, offset, size, playlist.id.toLong()))
+                }
             }
             else -> {
                 val url = Uri.parse("https://i.y.qq.com/qzone-music/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg").buildUpon().apply {
@@ -2540,212 +4448,404 @@ class PlatformAccountRepository @Inject constructor(
                         "outCharset" to "utf-8", "notice" to "0", "platform" to "yqq", "needNewCode" to "0",
                     ).forEach { (key, value) -> appendQueryParameter(key, value) }
                 }.build().toString()
-                val root = getReadJson(url, cookie, "https://y.qq.com/")
-                root.array("cdlist")?.firstOrNull()?.let { it as? JsonObject }
-                    ?.array("songlist").orEmpty().mapNotNull { (it as? JsonObject)?.let(::qqSong) }
+                suspend fun readAccountSongs() = readQqSongPages(QqPlaylistSection.STANDARD, 500, playlist.id, catalogCount) { _, _ ->
+                    if (collected) executeQqMusicuRead(qqCollectedCgiRequest(url, cookie)).also { validateQqCollectedDocument(it, playlist.id) }
+                    else qqRead(url, cookie)
+                }
+                if (collected) {
+                    readQqCollectedPlaylistSongs(playlist, ::readAccountSongs) { id ->
+                        requireMetadataOwner(owner)
+                        qqCatalog.publicPlaylist(id)
+                    }
+                } else readAccountSongs()
             }
         }
         return playlist.copy(trackCount = songs.size) to songs
     }
 
-    private fun qqDirectorySong(item: JsonObject): Song? {
-        item.obj("data")?.let { return qqSong(it) }
-        val type = item.number("type")
-        val packed = (item["data"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-        if (packed.isNotBlank() && type % 10 in 2..4) {
-            val values = packed.split('|')
-            fun value(index: Int) = values.getOrNull(index).orEmpty().trim()
-            val mid = value(0).takeIf(String::isNotBlank) ?: return null
-            val albumMid = value(4)
-            return Song(
-                id = stablePlatformId("QQ:$mid"), title = value(1), artist = value(3), album = value(5),
-                albumId = stablePlatformId("QQ_ALBUM:$albumMid"), durationMs = value(7).toLongOrNull()?.times(1_000L) ?: 0,
-                path = null, dateAddedSec = 0, track = 0, source = MusicSource.QQ, remoteId = mid,
-                remoteArtworkUrl = albumMid.takeIf(String::isNotBlank)?.let { qqArtwork(it) },
-                platformData = buildMap {
-                    if (mid.toLongOrNull() != null) put("songid", mid) else put("songmid", mid)
-                    if (validCatalogId(MusicSource.QQ, albumMid)) put("album_mid", albumMid)
-                },
-                catalogAlbum = albumMid.takeIf { validCatalogId(MusicSource.QQ, it) }?.let {
-                    CatalogAlbum(MusicSource.QQ, it, value(5), value(3), qqArtwork(it))
-                },
-            )
+    private suspend fun createQqAccountPlaylist(name: String, expectedOwner: String?, onCreated: (PlatformPlaylist) -> Unit): List<PlatformPlaylist> =
+        withQqCatalogWrite(expectedOwner) { owner, cookie ->
+            val before = loadQqCreatedPlaylists(cookie, owner.accountId)
+            requireMetadataOwner(owner)
+            val receipt = try { qqCreatePlaylist(name, cookie, owner.accountId) } catch (_: QqPlaylistWriteUnknown) { null }
+            val confirmed = readQqMutationResult(read = {
+                val rows = readQqCreatedAfterWrite(owner, cookie) ?: return@readQqMutationResult null
+                confirmedQqCreatedPlaylist(before, rows, name, receipt)?.let { it to rows }
+            }) ?: error("QQ 目录未能确认新建的歌单，请稍后刷新核对")
+            val rows = publishQqOwnedCatalog(owner, confirmed.second)
+            onCreated(confirmed.first)
+            rows
         }
-        return qqSong(item)
+
+    private suspend fun deleteQqAccountPlaylist(playlistId: String, expectedOwner: String?): List<PlatformPlaylist> =
+        withQqCatalogWrite(expectedOwner) { owner, cookie ->
+            val before = loadQqCreatedPlaylists(cookie, owner.accountId)
+            val selected = cachedPlaylist(MusicSource.QQ, playlistId)
+            val selectedDir = selected?.takeIf { it.platformData["qq_owner"] == owner.accountId }?.let(::qqDirectoryId)
+            val target = before.singleOrNull { it.id == playlistId || (selectedDir != null && qqDirectoryId(it) == selectedDir) }
+                ?: error("未找到当前 QQ 账号的自建歌单，请刷新后重试")
+            requireMetadataOwner(owner)
+            try { qqDeletePlaylist(target, cookie, owner.accountId) } catch (_: QqPlaylistWriteUnknown) { /* Confirm from the directory. */ }
+            val directory = qqDirectoryId(target)
+            val rows = readQqMutationResult(read = {
+                readQqCreatedAfterWrite(owner, cookie)?.takeIf { current ->
+                    current.none { it.id == target.id || qqDirectoryId(it) == directory }
+                }
+            }) ?: error("QQ 目录未能确认删除，请稍后刷新核对")
+            val remaining = publishQqOwnedCatalog(owner, rows)
+            for (id in setOf(playlistId, target.id)) {
+                invalidatePlaylistSongs(MusicSource.QQ, id)
+                playlistDiskCache.remove(MusicSource.QQ, owner.accountId, id)
+            }
+            requireMetadataOwner(owner)
+            remaining
+        }
+
+    private suspend fun readQqCreatedAfterWrite(owner: MetadataOwner, cookie: String): List<PlatformPlaylist>? {
+        requireMetadataOwner(owner)
+        val rows = try {
+            loadQqCreatedPlaylists(cookie, owner.accountId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        requireMetadataOwner(owner)
+        return rows
     }
 
-    private fun qqSong(item: JsonObject): Song? {
-        val song = parseQqCatalogSong(item) ?: return null
-        // Preserve the numeric keys used in locally saved QQ playlists and sessions.
-        return song.copy(
-            id = song.platformData["songid"]?.toLongOrNull() ?: stablePlatformId("QQ:${song.remoteId}"),
-            albumId = stablePlatformId("QQ_ALBUM:${song.platformData["album_mid"].orEmpty()}"),
-        )
+    private suspend fun <T> withQqCatalogWrite(expectedOwner: String?, write: suspend (MetadataOwner, String) -> T): T {
+        val source = MusicSource.QQ
+        val owner = metadataOwner(source)
+        check(owner.accountId.isNotBlank() && (expectedOwner == null || owner.accountId == expectedOwner)) { "QQ 音乐账号已切换，请重试" }
+        return favoriteWriteLanes.withLock("QQ:account:${owner.accountId}") {
+            restoreCachedPlaylists(source)
+            playlistLoadLocks.computeIfAbsent(source) { Mutex() }.withLock {
+                requireMetadataOwner(owner)
+                val cookie = requireCookie(source, owner.accountId)
+                requireMetadataOwner(owner)
+                write(owner, cookie)
+            }
+        }
     }
 
-    private fun qqSongArtwork(item: JsonObject?): String = item?.firstText("albummid", "diskid")
-        ?.takeIf(String::isNotBlank)?.let(::qqArtwork).orEmpty()
-
-    private fun qqArtwork(albumMid: String) = "https://y.gtimg.cn/music/photo_new/T002R500x500M000$albumMid.jpg"
-
-    private suspend fun qqCreatePlaylist(name: String): PlatformPlaylist {
-        val cookie = requireCookie(MusicSource.QQ)
-        val values = cookieMap(cookie)
-        val uin = qqUin(cookie).takeIf(String::isNotBlank) ?: error("QQ 登录缺少账号标识")
-        val authKey = listOf(
-            "qm_keyst", "qqmusic_key", "music_key", "musickey", "p_skey", "skey",
-        ).firstNotNullOfOrNull { key -> values[key]?.takeIf(String::isNotBlank) }
-            ?: error("QQ 登录缺少可写票据")
-        val payload = buildJsonObject {
-            put("comm", buildJsonObject {
-                put("ct", 24)
-                put("cv", 0)
-                put("format", "json")
-                put("uin", uin)
-                put("authst", authKey)
-            })
-            put("req", buildJsonObject {
-                put("module", "music.musicasset.PlaylistBaseWrite")
-                put("method", "AddPlaylist")
-                put("param", buildJsonObject { put("dirName", name) })
-            })
+    /** Caller holds the account's catalog lock. Only the owned section was checked by this read. */
+    private suspend fun publishQqOwnedCatalog(owner: MetadataOwner, owned: List<PlatformPlaylist>): List<PlatformPlaylist> {
+        requireMetadataOwner(owner)
+        val source = owner.source
+        val previous = retainedCatalog(owner)
+        val remaining = synchronized(metadataGuard) {
+            if (metadataOwners[source] != owner) throw CancellationException("Account changed")
+            val existing = playlistCache.value[source].orEmpty()
+            val combined = (existing.filter { it.favorite } + owned + existing.filterNot { it.owned }).distinctBy(PlatformPlaylist::id)
+            playlistCache.update { it + (source to combined) }
+            playlistLoadRevisions.computeIfAbsent(source) { AtomicLong() }.incrementAndGet()
+            combined
         }
-        val root = executeJson(
-            Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg")
-                .post(payload.toString().toRequestBody(JSON))
-                .header("Cookie", cookie)
-                .header("Referer", "https://y.qq.com/")
-                .header("User-Agent", QQ_PC_UA)
-                .build(),
-        )
-        val requestResult = root.obj("req") ?: error("QQ 歌单创建返回格式无效")
-        val requestCode = requestResult.firstLong("code") ?: -1L
-        check(requestCode == 0L) { "QQ 歌单创建失败（code=$requestCode）" }
-        val responseData = requestResult.obj("data") ?: requestResult
-        val retCode = findLong(responseData, setOf("retCode")) ?: 0L
-        check(retCode == 0L) { "QQ 歌单创建失败（retCode=$retCode）" }
-        val dirId = findLong(responseData, setOf("dirId"))?.takeIf { it > 0L }
-        val tid = findLong(responseData, setOf("tid"))?.takeIf { it > 0L }
-        check(dirId != null || tid != null) { "QQ 已响应创建请求，但未返回有效歌单 ID" }
+        val completeCatalog = catalogRefresh.value[source]?.takeIf { it.owner == owner }?.state?.errorMessage == null
+        if (previous != null && completeCatalog) playlistCatalogDiskCache.writePlatform(source, owner.accountId, remaining, previous.updatedAtMs,
+            commit = { replace -> commitMetadata(owner, replace) }) { metadataOwnerIsCurrent(owner) }
+        requireMetadataOwner(owner)
+        return remaining
+    }
+
+    private suspend fun qqCreatePlaylist(name: String, cookie: String, owner: String): PlatformPlaylist {
+        val request = qqMusicLibraryRequest(cookie, owner, QQ_PLAYLIST_BASE_WRITE, "AddPlaylist", buildJsonObject { put("dirName", name) })
+        val data = qqPlaylistWriteData(sendQqWrite(request))
+        // New responses put the IDs in result; older responses put them directly in data.
+        val result = data["result"] as? JsonObject ?: data
+        val dirId = (result.qqId("dirId") ?: result.qqId("dirid"))?.takeUnless { it == "201" }
+        val tid = result.qqId("tid")
+        if (dirId == null && tid == null) throw QqPlaylistWriteUnknown()
         return PlatformPlaylist(
-            source = MusicSource.QQ,
-            id = tid?.toString() ?: "$QQ_DIR_PREFIX$dirId",
-            name = findText(responseData, setOf("dirName"))?.ifBlank { name } ?: name,
-            writable = true,
-            platformData = buildMap { dirId?.let { put("dirid", it.toString()) } },
-            owned = true,
+            source = MusicSource.QQ, id = tid ?: "$QQ_DIR_PREFIX$dirId",
+            name = result.qqField("dirName")?.takeIf(String::isNotBlank) ?: name,
+            writable = dirId != null,
+            platformData = buildMap { put("qq_owner", owner); dirId?.let { put("dirid", it) } }, owned = true,
         )
     }
 
-    private suspend fun qqDeletePlaylist(playlist: PlatformPlaylist, cookie: String) {
-        check(playlist.source == MusicSource.QQ && playlist.owned && playlist.writable && !playlist.favorite) {
-            "该 QQ 音乐歌单不能删除"
-        }
-        val dirId = (playlist.platformData["dirid"]
-            ?: playlist.id.removePrefix(QQ_DIR_PREFIX).takeIf { playlist.id.startsWith(QQ_DIR_PREFIX) })
-            ?.toLongOrNull()?.takeIf { it > 0L }
-            ?: error("QQ 音乐歌单缺少可写目录 ID，请刷新后重试")
-        check(dirId != 201L) { "QQ 音乐系统喜欢歌单不能删除" }
+    private suspend fun qqDeletePlaylist(playlist: PlatformPlaylist, cookie: String, owner: String) {
+        check(playlist.source == MusicSource.QQ && playlist.owned && playlist.writable && !playlist.favorite &&
+            playlist.platformData["qq_owner"] == owner) { "该 QQ 音乐歌单不能删除" }
+        val dirId = qqDirectoryId(playlist)?.toLongOrNull() ?: error("QQ 音乐歌单缺少可写目录 ID，请刷新后重试")
+        val request = qqMusicLibraryRequest(cookie, owner, QQ_PLAYLIST_BASE_WRITE, "DelPlaylist", buildJsonObject { put("dirId", dirId) })
+        qqPlaylistWriteData(sendQqWrite(request))
+    }
 
-        val values = cookieMap(cookie)
-        val uin = qqUin(cookie).takeIf(String::isNotBlank) ?: error("QQ 登录缺少账号标识")
-        val authKey = listOf(
-            "qm_keyst", "qqmusic_key", "music_key", "musickey", "p_skey", "skey",
-        ).firstNotNullOfOrNull { key -> values[key]?.takeIf(String::isNotBlank) }
-            ?: error("QQ 登录缺少可写票据")
-        val payload = buildJsonObject {
-            put("comm", buildJsonObject {
-                put("ct", 24)
-                put("cv", 0)
-                put("format", "json")
-                put("uin", uin)
-                put("authst", authKey)
+    private suspend fun readQqDirectoryMembership(owner: MetadataOwner, cookie: String, playlist: PlatformPlaylist, song: Song): QqDirectoryObservation {
+        requireMetadataOwner(owner)
+        val rows = qqOwnedPlaylistSongs(playlist, cookie, owner.accountId)
+        requireMetadataOwner(owner)
+        val (track, present) = readQqTrackMembership(rows, song, qqCatalog::resolveSongIdentifiers)
+        requireMetadataOwner(owner)
+        return QqDirectoryObservation(rows, track, present)
+    }
+
+    private suspend fun resolveQqWritablePlaylist(owner: MetadataOwner, cookie: String, selected: PlatformPlaylist): PlatformPlaylist {
+        val playlist = playlistMetadata(MusicSource.QQ, selected.id)
+        if (playlist.platformData["qq_owner"] == owner.accountId) return playlist
+        check(playlist.platformData["qq_owner"] == null) { "QQ 歌单所属账号已更改，请刷新" }
+        val directory = qqDirectoryId(playlist) ?: error("QQ 歌单缺少可核对的目录编号")
+        val alternate = loadQqCreatedPlaylists(cookie, owner.accountId).findPlatformPlaylist(MusicSource.QQ, playlist.id)
+        requireMetadataOwner(owner)
+        return alternate?.takeIf { it.owned && it.writable && qqDirectoryId(it) == directory }
+            ?: error("当前 QQ 账号尚未确认这个自建歌单，请刷新")
+    }
+
+    private fun qqSongHeart(owner: MetadataOwner, cookie: String, song: Song) = QqSongHeart(song, cookie, owner.accountId) { request ->
+        requireMetadataOwner(owner)
+        executeQqMusicuRead(request).also { requireMetadataOwner(owner) }
+    }
+
+    /** A response for one MID cannot replace the account's full favorites list. */
+    private suspend fun publishQqFavoriteRead(
+        owner: MetadataOwner, state: FavoriteStateLedger, read: FavoriteStateLedger.ReadLease, observed: QqSongHeartStatus, requestedKey: String,
+    ): Boolean {
+        requireMetadataOwner(owner)
+        if (owner.accountId != read.accountId || !state.isCurrent(read)) throw CancellationException("Account changed")
+        if (!state.acceptRead(read, observed.key, observed.liked, System.currentTimeMillis())) QqHeartIssue.STATE_CHANGED.fail()
+        publishFavoriteState(MusicSource.QQ, state)
+        persistFavoriteState(MusicSource.QQ, state)
+        val liked = observed.confirmedFor(requestedKey, state)
+        favoriteCheckedAt.mark(observed.key)
+        if (requestedKey != observed.key) favoriteCheckedAt.mark(requestedKey)
+        return liked
+    }
+
+    private suspend fun refreshQqLiked(song: Song): Boolean {
+        val owner = metadataOwner(MusicSource.QQ)
+        check(owner.accountId.isNotBlank()) { "请先登录 QQ 音乐" }
+        val key = song.favoriteIdentityKey()
+        restoreLiked(MusicSource.QQ)
+        return favoriteReadLanes.withLock(key) {
+            requireMetadataOwner(owner)
+            val recent = favoriteStateLock.withLock {
+                favoriteStates[MusicSource.QQ]?.takeIf { it.token().accountId == owner.accountId && favoriteCheckedAt.isRecent(key) }?.lookup(key)
+            }
+            if (recent != null) return@withLock recent
+            withFavoriteRead(MusicSource.QQ) { lease ->
+                val cookie = requireCookie(MusicSource.QQ, owner.accountId)
+                val result = qqSongHeart(owner, cookie, song).status()
+                favoriteStateLock.withLock {
+                    publishQqFavoriteRead(owner, favoriteStates.getValue(MusicSource.QQ), checkNotNull(lease), result, key)
+                }
+            }
+        }
+    }
+
+    private suspend fun mutateQqTrack(
+        selected: PlatformPlaylist?, song: Song, desired: Boolean?, expectedOwner: String?, expectedCredentialGeneration: String? = null,
+    ): Boolean {
+        require(song.source == MusicSource.QQ && (selected == null || selected.source == MusicSource.QQ)) { "歌曲来源与目标歌单不一致" }
+        val favorite = selected == null || selected.id == QQ_FAVORITES_ID
+        val ids = song.qqSongIdentifiers()
+        if (ids.id == null && ids.mid == null) {
+            if (favorite) QqHeartIssue.TRACK_UNKNOWN.fail()
+            error("缺少有效的 QQ 曲目标识，无法操作歌单")
+        }
+        val owner = metadataOwner(MusicSource.QQ)
+        val account = owner.accountId
+        check(account.isNotBlank()) { "请先登录 QQ 音乐" }
+        check((expectedOwner == null || expectedOwner == account) &&
+            (expectedCredentialGeneration.isNullOrBlank() || expectedCredentialGeneration == owner.credentialHash)) { "音乐账号已切换，请重试" }
+        check(selected?.platformData?.get("qq_owner")?.let { it == account } != false) { "QQ 歌单所属账号已更改，请刷新" }
+        // A number-only identity and a MID-only identity can refer to the same song.
+        return favoriteWriteLanes.withLock("QQ:account:$account") {
+            requireMetadataOwner(owner)
+            val cookie = requireCookie(MusicSource.QQ, account)
+            if (selected != null) {
+                check(selected.writable && selected.owned) { "该 QQ 歌单不可编辑" }
+                check(expectedOwner != null || selected.platformData["qq_owner"] == account) { "请刷新并重新选择当前 QQ 账号的歌单" }
+            }
+            val playlist = if (favorite) qqFavoritePlaylist(account, cachedPlaylist(MusicSource.QQ, QQ_FAVORITES_ID))
+                else resolveQqWritablePlaylist(owner, cookie, checkNotNull(selected))
+            val dirId = qqDirectoryId(playlist) ?: error("QQ 歌单缺少可编辑目录编号，请刷新后重试")
+            check(playlist.writable && (selected == null || qqDirectoryId(selected)?.let { it == dirId } != false)) { "QQ 歌单归属已更改，请刷新" }
+
+            if (favorite) return@withLock mutateQqSongHeart(owner, cookie, playlist, song, desired)
+            suspend fun cacheObservation(observed: QqDirectoryObservation, readRevision: Long) {
+                updateCachedPlaylistSongs(playlist, account, owner, confirmedDetail = playlist to observed.rows,
+                    qqReadRevision = readRevision, transform = observed::reconcile)
+            }
+
+            val preflightRevision = songNetworkRevision.get()
+            val before = readQqDirectoryMembership(owner, cookie, playlist, song)
+            val target = qqTrackWriteTarget(before.present, desired) ?: run {
+                cacheObservation(before, preflightRevision)
+                requireMetadataOwner(owner)
+                return@withLock before.present
+            }
+            val track = resolveQqWriteSong(before.track, qqCatalog::playlistWriteMetadata)
+            check(qqPlaylistMembership(before.rows, track) == before.present) { "QQ 曲目标识与歌单不一致，已停止操作" }
+            val request = qqTrackWriteRequest(cookie, account, playlist, track, target)
+            requireMetadataOwner(owner)
+            var readback: QqDirectoryObservation? = null
+            var readbackRevision = preflightRevision
+            try {
+                confirmQqTrackWrite(target, write = {
+                    submitQqTrackChange(owner, request, favorite = false)
+                }, readBack = {
+                    try {
+                        val revision = songNetworkRevision.get()
+                        readQqDirectoryMembership(owner, cookie, playlist, track).also {
+                            readback = it
+                            readbackRevision = revision
+                        }.present
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                })
+            } finally {
+                withContext(NonCancellable) {
+                    val actual = readback
+                    if (actual != null && metadataOwnerIsCurrent(owner)) {
+                        cacheObservation(actual, readbackRevision)
+                        _playlistMutations.emit(PlatformPlaylistMutation(MusicSource.QQ, playlist.id))
+                    }
+                }
+            }
+            requireMetadataOwner(owner)
+            target
+        }
+    }
+
+    private suspend fun mutateQqSongHeart(
+        owner: MetadataOwner, cookie: String, playlist: PlatformPlaylist, song: Song, desired: Boolean?,
+    ): Boolean {
+        val source = MusicSource.QQ
+        val account = owner.accountId
+        restoreLiked(source)
+        val heart = qqSongHeart(owner, cookie, song)
+        val before = withFavoriteRead(source) { read ->
+            val status = heart.status()
+            favoriteStateLock.withLock {
+                publishQqFavoriteRead(owner, favoriteStates.getValue(source), checkNotNull(read), status, song.favoriteIdentityKey())
+            }
+        }
+        val target = qqTrackWriteTarget(before, desired) ?: return before
+        val track = heart.trackForWrite()
+        val request = qqTrackWriteRequest(cookie, account, playlist, track, target)
+        requireMetadataOwner(owner)
+        val change = favoriteStateLock.withLock {
+            val state = favoriteStates.getValue(source)
+            check(state.token().accountId == account) { "音乐账号已切换，请重试" }
+            state.beginMutation(track.favoriteIdentityKey(), target, showPending = false)
+                .also { publishFavoriteState(source, state) }
+        }
+        var readback: QqSongHeartStatus? = null
+        var readRevision = songNetworkRevision.get()
+        try {
+            confirmQqTrackWrite(target, unconfirmed = ::unconfirmedQqSongHeart, write = { submitQqTrackChange(owner, request, favorite = true) }, readBack = {
+                try {
+                    val revision = songNetworkRevision.get()
+                    heart.status().also { readback = it; readRevision = revision }.liked
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (refused: QqMusicuRejected) {
+                    throw refused
+                } catch (http: MetadataResponseException) {
+                    if (http.statusCode in 400..499) throw http
+                    null
+                } catch (_: Exception) {
+                    null
+                }
             })
-            put("req", buildJsonObject {
-                put("module", "music.musicasset.PlaylistBaseWrite")
-                put("method", "DelPlaylist")
-                put("param", buildJsonObject { put("dirId", dirId) })
-            })
+        } finally {
+            withContext(NonCancellable) {
+                val actual = readback
+                val current = favoriteStateLock.withLock {
+                    val state = favoriteStates.getValue(source)
+                    val sameOwner = metadataOwnerIsCurrent(owner)
+                    val now = System.currentTimeMillis()
+                    if (!state.finishMutation(change, sameOwner && actual?.liked == target, now) || !sameOwner) return@withLock false
+                    favoriteCheckedAt.removeAll { it.startsWith("QQ:") }
+                    if (actual != null) {
+                        val read = state.beginRead()
+                        try { state.acceptRead(read, actual.key, actual.liked, now) } finally { state.endRead(read) }
+                        favoriteCheckedAt.mark(actual.key)
+                    }
+                    publishFavoriteState(source, state)
+                    if (actual != null) persistFavoriteState(source, state)
+                    true
+                }
+                if (current && actual != null && metadataOwnerIsCurrent(owner)) {
+                    updateCachedPlaylistSongs(playlist, account, owner, qqReadRevision = readRevision) { rows ->
+                        reconcileQqSongHeart(rows, track, actual.liked)
+                    }
+                    _playlistMutations.emit(PlatformPlaylistMutation(source, playlist.id))
+                }
+            }
         }
-        val root = executeJson(
-            Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg")
-                .post(payload.toString().toRequestBody(JSON))
-                .header("Cookie", cookie)
-                .header("Referer", "https://y.qq.com/")
-                .header("User-Agent", QQ_PC_UA)
-                .build(),
-        )
-        val requestResult = root.obj("req") ?: error("QQ 歌单删除返回格式无效")
-        val requestCode = requestResult.firstLong("code") ?: -1L
-        check(requestCode == 0L) { "QQ 歌单删除失败（code=$requestCode）" }
-        val responseData = requestResult.obj("data") ?: requestResult
-        val retCode = findLong(responseData, setOf("retCode")) ?: -1L
-        check(retCode == 0L) { "QQ 歌单删除失败（retCode=$retCode）" }
+        requireMetadataOwner(owner)
+        val verified = track.qqSongIdentifiers()
+        if (target) dailyHearts.recordConfirmed("QQ", account, "QQ:${verified.mid}", true)
+        else listOfNotNull(verified.mid, verified.id).forEach { dailyHearts.recordConfirmed("QQ", account, "QQ:$it", false) }
+        return target
     }
 
-    private suspend fun qqSetLiked(song: Song, liked: Boolean, cookie: String) {
-        if (liked) qqAddToDir("201", song, cookie) else {
-            val uin = qqUin(cookie)
-            val url = Uri.parse("https://c.y.qq.com/qzone/fcg-bin/fcg_music_delbatchsong.fcg").buildUpon()
-                .appendQueryParameter("g_tk", qqGtk(cookie).toString())
-                .appendQueryParameter("loginUin", uin).appendQueryParameter("uin", uin)
-                .appendQueryParameter("dirid", "201").appendQueryParameter("ids", qqSongId(song))
-                .appendQueryParameter("types", "3").appendQueryParameter("formsender", "4")
-                .appendQueryParameter("flag", "2").appendQueryParameter("utf8", "1")
-                .appendQueryParameter("format", "json").build().toString()
-            checkApiSuccess(getJson(url, cookie, "https://y.qq.com/n/ryqq/playlist"), "QQ 取消红心失败")
+    private suspend fun submitQqTrackChange(owner: MetadataOwner, request: Request, favorite: Boolean): QqWriteReceipt {
+        requireMetadataOwner(owner)
+        return try {
+            val reply = sendQqWrite(request)
+            if (favorite) qqSongHeartWriteReceipt(reply) else {
+                qqPlaylistWriteData(reply)
+                QqWriteReceipt.ACCEPTED
+            }
+        } catch (_: QqPlaylistWriteUnknown) {
+            QqWriteReceipt.UNKNOWN
+        } catch (refused: QqMusicuRejected) {
+            if (favorite) throw QqMusicuRejected(refused.code, favorite = true)
+            throw refused
         }
     }
 
-    private suspend fun qqAdd(playlist: PlatformPlaylist, song: Song, cookieOverride: String? = null) {
-        val dirId = when {
-            playlist.id == QQ_FAVORITES_ID -> "201"
-            !playlist.platformData["dirid"].isNullOrBlank() -> playlist.platformData.getValue("dirid")
-            playlist.id.startsWith(QQ_DIR_PREFIX) -> playlist.id.removePrefix(QQ_DIR_PREFIX)
-            else -> playlist.id
+    private suspend fun sendQqWrite(request: Request): JsonObject? {
+        val once = request.newBuilder().tag(java.util.concurrent.atomic.AtomicBoolean::class.java, java.util.concurrent.atomic.AtomicBoolean())
+        request.body?.let { once.method(request.method, albumCollectionOneShotBody(it)) }
+        return try {
+            qqWriteClient.newCall(once.build()).readCancellable { response ->
+                when {
+                    response.isSuccessful -> qqResponseJson(response.body.string())
+                    response.code == 401 || response.code == 403 -> throw QqMusicuRejected(response.code.toLong())
+                    else -> null
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (refused: QqMusicuRejected) {
+            throw refused
+        } catch (_: Exception) {
+            null
         }
-        qqAddToDir(dirId, song, cookieOverride)
     }
 
-    private suspend fun qqAddToDir(dirId: String, song: Song, cookieOverride: String? = null) {
-        val mid = qqSongMid(song) ?: error("缺少 QQ 歌曲 MID")
-        val cookie = cookieOverride ?: requireCookie(MusicSource.QQ)
-        val uin = qqUin(cookie)
-        val url = Uri.parse("https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_add2songdir.fcg").buildUpon()
-            .appendQueryParameter("g_tk", qqGtk(cookie).toString())
-            .appendQueryParameter("loginUin", uin).appendQueryParameter("uin", uin)
-            .appendQueryParameter("hostUin", uin).appendQueryParameter("format", "json")
-            .appendQueryParameter("midlist", mid)
-            .appendQueryParameter("typelist", "13").appendQueryParameter("dirid", dirId)
-            .appendQueryParameter("formsender", "4").appendQueryParameter("r2", "0")
-            .appendQueryParameter("r3", "1").appendQueryParameter("utf8", "1").build().toString()
-        checkApiSuccess(getJson(url, cookie, "https://y.qq.com/n/ryqq/playlist"), "QQ 歌单写入失败")
+    private fun qqResponseJson(body: String): JsonObject? {
+        val text = body.trim()
+        val jsonText = if (text.startsWith('{')) text else {
+            val open = text.indexOf('(')
+            if (open <= 0 || !text.substring(0, open).trim().matches(Regex("[a-zA-Z_$][a-zA-Z0-9_$.]*"))) return null
+            val call = text.removeSuffix(";").trimEnd()
+            if (!call.endsWith(')')) return null
+            call.substring(open + 1, call.length - 1)
+        }
+        return runCatching { json.parseToJsonElement(jsonText) as? JsonObject }.getOrNull()
     }
 
-    private suspend fun qqRemove(playlist: PlatformPlaylist, song: Song, cookieOverride: String? = null) {
-        val dirId = playlist.platformData["dirid"]
-            ?: playlist.id.removePrefix(QQ_DIR_PREFIX).takeIf { playlist.id.startsWith(QQ_DIR_PREFIX) }
-            ?: error("QQ 歌单缺少可编辑目录 ID")
-        val cookie = cookieOverride ?: requireCookie(MusicSource.QQ)
-        val uin = qqUin(cookie)
-        val url = Uri.parse("https://c.y.qq.com/qzone/fcg-bin/fcg_music_delbatchsong.fcg").buildUpon()
-            .appendQueryParameter("g_tk", qqGtk(cookie).toString())
-            .appendQueryParameter("loginUin", uin).appendQueryParameter("uin", uin)
-            .appendQueryParameter("dirid", dirId).appendQueryParameter("ids", qqSongId(song))
-            .appendQueryParameter("types", "3").appendQueryParameter("formsender", "4")
-            .appendQueryParameter("flag", "2").appendQueryParameter("utf8", "1")
-            .appendQueryParameter("format", "json").build().toString()
-        checkApiSuccess(getJson(url, cookie, "https://y.qq.com/n/ryqq/playlist"), "QQ 歌单移除失败")
+    private suspend fun qqRead(url: String, cookie: String, referer: String = "https://y.qq.com/"): JsonObject {
+        val request = Request.Builder().url(url).get().cacheControl(okhttp3.CacheControl.FORCE_NETWORK)
+            .header("Cookie", qqRequestCookie(cookie)).header("Referer", referer).build()
+        return try {
+            client.newCall(request).readCancellable { response ->
+                if (!response.isSuccessful) throw MetadataResponseException(response.code, "QQ 歌单读取失败（HTTP ${response.code}）")
+                response.body?.string()?.let(::qqResponseJson) ?: error("QQ 歌单响应格式无效，保留已有内容")
+            }
+        } catch (error: java.io.IOException) {
+            throw java.io.IOException("QQ 歌单读取失败，请检查网络后刷新")
+        }
     }
-
-    private fun qqSongId(song: Song) = song.platformData["songid"]
-        ?.takeIf(String::isNotBlank) ?: song.id.toString()
-
-    private fun qqSongMid(song: Song): String? = sequenceOf(
-        song.platformData["songmid"],
-        song.platformData["mid"],
-        song.remoteId,
-    ).mapNotNull { it?.trim()?.takeIf(String::isNotBlank) }.firstOrNull()
 
     private suspend fun loadKugouCatalogRoot(cookie: String, page: Int = 1, readOnly: Boolean = false): JsonObject {
         val auth = kugouAuth(cookie)
@@ -2758,6 +4858,7 @@ class PlatformAccountRepository @Inject constructor(
             "dfid" to auth.dfid, "mid" to auth.mid, "uuid" to "-", "appid" to auth.edition.appId,
             "clientver" to auth.edition.clientVersion, "clienttime" to now, "token" to auth.token,
             "userid" to auth.userId, "plat" to "1",
+            "page" to page.toString(), "pagesize" to "50",
         )
         params["signature"] = kugouAndroidSignature(params, body.toString(), auth.edition.androidSalt)
         val url = Uri.parse("https://gateway.kugou.com/v7/get_all_list").buildUpon().also { builder ->
@@ -2775,57 +4876,15 @@ class PlatformAccountRepository @Inject constructor(
     private suspend fun loadKugouPlaylists(): List<PlatformPlaylist> {
         val cookie = requireCookie(MusicSource.KUGOU)
         val auth = kugouAuth(cookie)
-        val root = loadKugouCatalogRoot(cookie, readOnly = true)
-        val playlists = extractKugouPlaylistRows(root).mapNotNull { row ->
-            val item = row.item
-            if (isKugouAlbumCollection(item)) return@mapNotNull null
-            val globalCollectionId = item.text("global_collection_id")?.takeIf(String::isNotBlank)
-            val accountListId = kugouAccountListId(item, row.category)
-            val creatorListId = item.text("list_create_listid")?.takeUnless { it == "0" }
-            val specialId = item.text("specialid")?.takeUnless { it == "0" }
-                ?: item.text("global_specialid")?.takeIf(String::isNotBlank)
-                ?: globalCollectionId
-            val name = item.text("name") ?: item.text("specialname") ?: item.text("listname") ?: return@mapNotNull null
-            val favorite = isKugouMyFavoritePlaylist(item)
-            val wireType = item.firstLong("type", "list_type")?.toInt()
-            val creatorId = item.firstText(
-                "list_create_userid", "create_userid", "creator_userid", "user_id", "userid", "uid",
-            )?.filter(Char::isDigit).orEmpty()
-            val owned = when {
-                favorite -> true
-                creatorId.isNotBlank() -> creatorId == auth.userId
-                wireType != null -> wireType == 0
-                row.category == KugouPlaylistCategory.CREATED -> true
-                row.category == KugouPlaylistCategory.COLLECTED -> false
-                else -> accountListId.isNotBlank() && globalCollectionId.isNullOrBlank()
-            }
-            val writableListId = accountListId.takeIf { owned && it.isNotBlank() }
-            val id = writableListId?.let { "$KUGOU_CLOUD_PREFIX$it" }
-                ?: specialId
-                ?: accountListId.takeIf(String::isNotBlank)?.let { "$KUGOU_CLOUD_PREFIX$it" }
-                ?: return@mapNotNull null
-            val creator = item.firstText(
-                "list_create_username", "username", "nickname", "creator_name",
-            ).orEmpty()
-            PlatformPlaylist(
-                MusicSource.KUGOU,
-                id,
-                name,
-                item.numberOf("count", "songcount", "song_count"),
-                normalizeArtwork(item.text("pic") ?: item.text("imgurl")),
-                writable = writableListId != null,
-                platformData = buildMap {
-                    writableListId?.let { put("listid", it) }
-                    if (accountListId.isNotBlank()) put("account_listid", accountListId)
-                    creatorListId?.let { put("list_create_listid", it) }
-                    specialId?.let { put("specialid", it) }
-                    globalCollectionId?.let { put("global_collection_id", it) }
-                    item.firstText("is_def")?.let { put("is_def", it) }
-                    put("category", if (owned) "created" else "collected")
-                },
-                owned = owned,
-                creatorName = creator,
-                favorite = owned && favorite,
+        val allRows = loadAllKugouCatalogPages { page ->
+            loadKugouCatalogRoot(cookie, page = page, readOnly = true)
+        }
+        val playlists = allRows.mapNotNull { row ->
+            parseKugouPlaylistRow(
+                row = row,
+                ownerUserId = auth.userId,
+                cloudPrefix = KUGOU_CLOUD_PREFIX,
+                normalizeCover = ::normalizeArtwork,
             )
         }.distinctBy { it.id }
         val accountAvatar = refreshedSessions.value[MusicSource.KUGOU]?.avatarUrl.orEmpty()
@@ -2945,8 +5004,10 @@ class PlatformAccountRepository @Inject constructor(
                     }
                 }
             }
+            val rawListIdForRows = playlist.platformData["listid"]?.takeIf(String::isNotBlank)
+                ?: kugouListId(playlist.id)
             kugouDisplayOrder(
-                allRows.mapNotNull { (it as? JsonObject)?.let(::kugouSong) },
+                allRows.mapNotNull { (it as? JsonObject)?.let { row -> kugouSong(row, fileIdListId = rawListIdForRows) } },
             )
         } else {
             val specialId = playlist.platformData["global_collection_id"]
@@ -3016,7 +5077,7 @@ class PlatformAccountRepository @Inject constructor(
             platformData = playlist.platformData + ("unavailable_track_count" to unavailable.toString())) to songs
     }
 
-    private fun kugouSong(item: JsonObject): Song? {
+    private fun kugouSong(item: JsonObject, fileIdListId: String? = null): Song? {
         val catalog = parseKugouCatalogReferences(item)
         val albumInfo = item.obj("albuminfo")
         val hashes = kugouResourceData(item)
@@ -3035,7 +5096,7 @@ class PlatformAccountRepository @Inject constructor(
         title = stripAudioFileExtension(title)
         val albumId = item.firstText("album_id", "AlbumID") ?: albumInfo?.firstText("id").orEmpty()
         val albumAudioId = item.firstText(
-            "mixsongid", "MixSongID", "EMixSongID", "AlbumAudioID", "album_audio_id", "audio_id", "Audioid",
+            "mixsongid", "MixSongID", "AlbumAudioID", "album_audio_id", "audio_id", "Audioid", "EMixSongID",
         ).orEmpty()
         val rawDuration = item.firstLong("timelen", "duration", "timeLength", "time_length", "time_len") ?: 0L
         val durationMs = if (rawDuration > 10_000L) rawDuration else rawDuration * 1_000L
@@ -3048,7 +5109,7 @@ class PlatformAccountRepository @Inject constructor(
         val explicitVip = item.firstText(
             "vip_required", "vipRequired", "need_vip", "needVip", "only_vip_playable", "onlyVipPlayable",
         )?.lowercase() in setOf("1", "true", "yes", "vip", "svip")
-        val requiresVip = (mediaPrivilege ?: 0L) >= 9L || fee > 0L || explicitVip
+        val requiresVip = (mediaPrivilege ?: 0L) >= 8L || fee > 0L || explicitVip
         return Song(
             id = item.firstLong("mixsongid", "MixSongID", "EMixSongID", "album_audio_id", "audio_id", "Audioid")
                 ?: stablePlatformId("KUGOU:$hash"),
@@ -3061,7 +5122,10 @@ class PlatformAccountRepository @Inject constructor(
             catalogAlbum = catalog.album,
             platformData = buildMap {
                 putAll(hashes); put("album_id", albumId); put("album_audio_id", albumAudioId)
-                item.firstText("fileid", "file_id")?.let { put("fileid", it) }
+                item.firstText("fileid", "file_id")?.let { fid ->
+                    put("fileid", fid)
+                    if (!fileIdListId.isNullOrBlank()) put("fileid_listid", fileIdListId)
+                }
                 mediaPrivilege?.let {
                     put("media_privilege", it.toString())
                     put("privilege", it.toString())
@@ -3128,6 +5192,18 @@ class PlatformAccountRepository @Inject constructor(
             val flag = data?.firstText("is_vip") ?: root.firstText("is_vip")
             return (flag != null) to (flag in setOf("1", "true"))
         }
+        val data = root["data"] as? JsonObject
+        val busiVip = data?.array("busi_vip")
+        if (busiVip != null) {
+            // Concept union_vip returns historical expired busi_vip entries carrying vip_type=6 with
+            // is_vip=0. Only count entries that are explicitly active (is_vip == 1).
+            val anyActiveBusi = busiVip.any { entry ->
+                val obj = entry as? JsonObject ?: return@any false
+                obj.firstLong("is_vip") == 1L || obj.firstText("is_vip")?.equals("true", ignoreCase = true) == true
+            }
+            val topIsVip = data.firstLong("is_vip") == 1L || root.firstLong("is_vip") == 1L
+            return true to (legacyVip || topIsVip || anyActiveBusi)
+        }
         val mobileValue = findMaxLong(root, setOf(
             "vip_type", "vipType", "viptype", "is_vip", "svip", "vip", "vip_level",
             "music_vip_level", "union_vip_type",
@@ -3175,8 +5251,7 @@ class PlatformAccountRepository @Inject constructor(
         return result.also { checkKugouApiSuccess(it, failureMessage) }
     }
 
-    private suspend fun kugouCreatePlaylist(name: String): PlatformPlaylist? {
-        val cookie = requireCookie(MusicSource.KUGOU)
+    private suspend fun kugouCreatePlaylist(name: String, cookie: String): PlatformPlaylist? {
         val auth = kugouAuth(cookie)
         val body = buildJsonObject {
             put("userid", auth.userId)
@@ -3355,7 +5430,10 @@ class PlatformAccountRepository @Inject constructor(
             val rawListId = favorite.platformData["listid"].orEmpty()
             check(rawListId.isNotBlank()) { "酷狗我喜欢缺少当前账号的可写 listid，未执行删除" }
             check(rawListId.all(Char::isDigit)) { "酷狗“我喜欢”歌单 ID 无效：$rawListId" }
-            val fileId = song.platformData["fileid"]
+            val scopedFileId = song.platformData["fileid"]?.takeIf {
+                song.platformData["fileid_listid"] == rawListId
+            }
+            val fileId = scopedFileId
                 ?: kugouFindFileId(favorite.id, song.remoteId.orEmpty(), cookie)
                 ?: error("酷狗收藏歌单中未找到该歌曲，未执行删除")
             val numericFileId = fileId.toLongOrNull() ?: error("酷狗歌曲文件 ID 无效：$fileId")
@@ -3466,7 +5544,10 @@ class PlatformAccountRepository @Inject constructor(
         val rawListId = playlist.platformData["listid"].orEmpty()
         check(rawListId.isNotBlank()) { "酷狗歌单缺少当前账号的可写 listid，未执行删除" }
         check(rawListId.all(Char::isDigit)) { "酷狗歌单 ID 无效：$rawListId" }
-        val fileId = song.platformData["fileid"]
+        val scopedFileId = song.platformData["fileid"]?.takeIf {
+            song.platformData["fileid_listid"] == rawListId
+        }
+        val fileId = scopedFileId
             ?: kugouFindFileId(playlist.id, song.remoteId.orEmpty(), cookie)
             ?: error("酷狗歌单中未找到该歌曲，未执行删除")
         val numericFileId = fileId.toLongOrNull() ?: error("酷狗歌曲文件 ID 无效：$fileId")
@@ -3492,49 +5573,234 @@ class PlatformAccountRepository @Inject constructor(
         return parseKugouCloudListId(raw).ifBlank { raw }
     }
 
-    private suspend fun loadQishuiPlaylists(): List<PlatformPlaylist> {
-        val cookie = requireCookie(MusicSource.QISHUI)
-        val me = qishuiGet("/luna/pc/me", emptyMap(), cookie)
-        val userId = findText(me, setOf("user_id", "userId", "uid", "id")) ?: error("汽水账号资料缺少用户 ID")
-        val root = qishuiGet("/luna/pc/user/playlist", mapOf("user_id" to userId, "cursor" to "", "count" to "50"), cookie)
-        val rows = findFirstArray(root, setOf("playlists", "playlist", "items", "list"))
-        return rows.mapNotNull { raw ->
-            val item = raw as? JsonObject ?: return@mapNotNull null
-            val id = item.text("playlist_id") ?: item.text("id") ?: return@mapNotNull null
-            val name = item.text("title") ?: item.text("name") ?: return@mapNotNull null
-            PlatformPlaylist(MusicSource.QISHUI, id, name, item.number("media_count"))
-        }.distinctBy { it.id }
+    private suspend fun qishuiLibraryPage(login: QishuiLogin, path: String, query: Map<String, String>,
+        itemTypes: List<String> = emptyList()): JsonObject {
+        requireQishuiLogin(login)
+        return qishuiGet(path, query, login.cookie, itemTypes).also { requireQishuiLogin(login) }
     }
 
-    private suspend fun refreshQishuiSession(base: PlatformSession, cookie: String): PlatformSession {
-        val root = qishuiGet("/luna/pc/me", emptyMap(), cookie)
-        val data = root.obj("data") ?: root
-        val profile = listOf("my_info", "myInfo", "user", "user_info", "userInfo", "account", "me")
-            .firstNotNullOfOrNull { data.obj(it) }
-            ?: data
-        val userId = profile.firstText("id", "user_id", "userId", "uid", "sec_uid", "open_id")
-            ?: data.firstText("user_id", "userId", "uid", "id")
-            ?: base.userId
-        val nickname = profile.firstText(
-            "nickname", "nick_name", "nickName", "display_name", "displayName", "name", "public_name", "douyin_id",
-        ) ?: base.nickname
-        val avatar = profile.firstText(
-            "larger_avatar_url", "medium_avatar_url", "avatar_url", "avatarUrl", "avatar", "user_avatar", "pic", "icon",
-        )?.let(::normalizeArtwork).orEmpty().ifBlank { base.avatarUrl }
-        val vipValue = findLong(
-            profile,
-            setOf("vip_type", "vipType", "vip_level", "vipLevel", "member_type", "memberType", "is_vip"),
+    /**
+     * Reads Qishui's mixed collection list; falls back to the non-PC `/luna/me/collection/mixed`
+     * endpoint when `/luna/pc/me/collection/mixed` returns an empty envelope on page 0.
+     */
+    private suspend fun qishuiMixedCollectionPage(
+        login: QishuiLogin,
+        cursor: String,
+        itemTypes: List<String>,
+    ): JsonObject {
+        val pcRoot = qishuiLibraryPage(
+            login,
+            "/luna/pc/me/collection/mixed",
+            mapOf("aid" to "386088", "cursor" to cursor, "count" to "50"),
+            itemTypes,
         )
-        return base.copy(
-            loggedIn = true,
-            writeReady = true,
-            userId = userId,
-            nickname = nickname,
-            avatarUrl = avatar,
-            vipType = vipValue?.toInt()?.coerceAtLeast(0) ?: base.vipType,
-            vipKnown = vipValue != null || base.vipKnown,
-            message = "",
-        )
+        val pcData = (pcRoot["data"] as? JsonObject) ?: pcRoot
+        val pcItems = pcData["mixed_collections"] as? JsonArray
+        if (cursor.isNotEmpty() || (pcItems != null && pcItems.isNotEmpty())) return pcRoot
+        return runCatching {
+            qishuiLibraryPage(
+                login,
+                "/luna/me/collection/mixed",
+                mapOf(
+                    "aid" to "386088",
+                    "app_name" to "luna_pc",
+                    "version_name" to "3.7.0",
+                    "version_code" to "30070000",
+                    "cursor" to cursor,
+                    "count" to "50",
+                ),
+                itemTypes,
+            )
+        }.getOrElse { pcRoot }
+    }
+
+    private fun qishuiPlaylistReader(login: QishuiLogin) = QishuiAccountPlaylists(login.session.userId, login.session.credentialGeneration) { path, query ->
+        qishuiLibraryPage(login, path, query)
+    }
+
+    private suspend fun qishuiLikedDetail(login: QishuiLogin): PlatformPlaylist {
+        val owner = qishuiMetadataOwner(login)
+        val cached = retainedCatalog(owner)?.takeIf { it.isFresh() }?.value.orEmpty()
+        val directoryStatus = catalogRefresh.value[owner.source]?.takeIf { it.owner == owner }?.state
+        val prior = cached.confirmedQishuiHeartPlaylist(owner.accountId)?.takeIf {
+            directoryStatus?.errorMessage == null && it.belongsToQishuiLibrary(owner.accountId, owner.credentialHash)
+        }
+        val liked = prior ?: qishuiLikedPlaylist(loadPlaylists(owner.source, forceRefresh = true, allowStaleOnFailure = false), owner.accountId)
+        // Only songs observed by this network read may establish current heart membership.
+        return qishuiPlaylistReader(login).detail(liked.copy(qishuiTracks = null))
+    }
+
+    private suspend fun qishuiMetadataOwner(login: QishuiLogin): MetadataOwner {
+        val owner = metadataOwner(MusicSource.QISHUI)
+        if (owner.accountId != login.session.userId || owner.credentialHash != login.session.credentialGeneration) {
+            throw CancellationException("汽水账号已切换")
+        }
+        return owner
+    }
+
+    private fun qishuiCollectionFor(owner: MetadataOwner): QishuiLibraryCollectionState = qishuiCollectionState.value.takeIf {
+        it.accountId == owner.accountId && it.generation == owner.credentialHash
+    } ?: QishuiLibraryCollectionState(owner.accountId, owner.credentialHash)
+
+    internal suspend fun restoreQishuiLibraryCollection() {
+        val login = captureQishuiLogin()?.takeIf { validQishuiId(it.session.userId) } ?: return
+        restoreQishuiLibraryCollection(qishuiMetadataOwner(login))
+    }
+
+    private suspend fun restoreQishuiLibraryCollection(owner: MetadataOwner) {
+        if (qishuiCollectionFor(owner).refresh.updatedAtMs != null) return
+        val disk = qishuiCollectionFiles.read(owner.source.name, owner.accountId, "mixed", QishuiLibraryCollection.serializer(),
+            decodeValueDirectly = true) ?: return
+        if (disk.value.rows.any { row -> row.source != owner.source || row.platformData[QISHUI_DIRECTORY_OWNER] != owner.accountId ||
+                !validQishuiId(row.id) || row.name.isBlank() || row.trackCount < -1 || row.qishuiTracks.orEmpty().any {
+                    it.source != owner.source || it.remoteId?.let(::validQishuiId) != true
+                } }) return
+        requireMetadataOwner(owner)
+        val rows = disk.value.rows.map { it.bindQishuiDirectory(owner.credentialHash, owner.accountId) }
+        commitMetadata(owner, {
+            val current = qishuiCollectionFor(owner)
+            if (current.refresh.updatedAtMs == null) qishuiCollectionState.value = current.copy(rows = rows,
+                sectionWarnings = if (current.refresh.errorMessage == null) disk.value.sectionWarnings else current.sectionWarnings,
+                refresh = current.refresh.copy(updatedAtMs = disk.updatedAtMs, isCached = true, errorMessage = current.refresh.errorMessage ?: disk.value.warning))
+        })
+    }
+
+    internal suspend fun loadQishuiLibraryCollection(forceRefresh: Boolean = false): List<PlatformPlaylist> = withContext(Dispatchers.IO) {
+        val login = identifiedQishuiLibraryLogin()
+        val owner = qishuiMetadataOwner(login)
+        restoreQishuiLibraryCollection(owner)
+        val cached = qishuiCollectionFor(owner)
+        if (!forceRefresh && !cached.refresh.isCached && cached.refresh.errorMessage == null &&
+            cached.refresh.updatedAtMs?.let { MetadataSnapshot(Unit, it).isFresh() } == true) {
+            requireMetadataOwner(owner)
+            return@withContext cached.rows
+        }
+        qishuiCollectionReads.read(owner) {
+            // Serialize likes detail and mutations for the same account generation.
+            val checks = QishuiFavoriteChecks(favoriteCheckedAt, owner.credentialHash)
+            favoriteWriteLanes.withLock(checks.collectionKey) {
+                requireMetadataOwner(owner)
+                val before = qishuiCollectionFor(owner)
+                commitMetadata(owner, { qishuiCollectionState.value = before.copy(refresh = before.refresh.copy(isRefreshing = true)) })
+                try {
+                    withQishuiFavorites(login) { }
+                    val fetched = withFavoriteRead(MusicSource.QISHUI) { lease ->
+                        val collection = readQishuiAccountCollections(owner.accountId,
+                            loadMixed = { cursor -> qishuiMixedCollectionPage(login, cursor, listOf("album", "playlist")) },
+                            loadArtists = { cursor ->
+                                qishuiLibraryPage(
+                                    login,
+                                    "/luna/me/collection/artist",
+                                    mapOf(
+                                        "aid" to "386088",
+                                        "app_name" to "luna_pc",
+                                        "version_name" to "3.7.0",
+                                        "version_code" to "30070000",
+                                        "cursor" to cursor,
+                                        "count" to "50",
+                                    ),
+                                )
+                            },
+                            loadLiked = { qishuiLikedDetail(login) })
+                        withQishuiFavorites(login) { state ->
+                            if (lease == null || !state.isCurrent(lease)) throw CancellationException("汽水账号已切换")
+                            val observations = collection.rows.firstOrNull { it.qishuiLibraryKind == QishuiLibraryKind.LIKED_TRACKS }?.qishuiFavoriteObservation()
+                            if (observations == null) checks.recordRead(null)
+                            else if (observations.accept(state, lease, System.currentTimeMillis())) {
+                                checks.recordRead(observations)
+                                publishFavoriteState(owner.source, state)
+                                persistFavoriteState(owner.source, state)
+                            }
+                        }
+                        collection
+                    }
+                    val now = System.currentTimeMillis()
+                    val retainedRows = fetched.retainingPartial(before.rows)
+                    val rows = retainedRows.map { it.bindQishuiDirectory(owner.credentialHash, owner.accountId) }
+                    val observed = fetched.confirmedKinds.orEmpty().isNotEmpty() || fetched.rows.isNotEmpty()
+                    val refresh = MetadataRefreshState(updatedAtMs = if (observed) now else before.refresh.updatedAtMs,
+                        isCached = fetched.usedPreviousRows(retainedRows), errorMessage = fetched.warning)
+                    requireMetadataOwner(owner)
+                    if (!commitMetadata(owner, { qishuiCollectionState.value = before.copy(rows = rows, refresh = refresh,
+                        confirmedKinds = fetched.confirmedKinds.orEmpty(), sectionWarnings = fetched.sectionWarnings) })) {
+                        throw CancellationException("汽水账号已切换")
+                    }
+                    if (observed) {
+                        qishuiCollectionFiles.write(owner.source.name, owner.accountId, "mixed", fetched.copy(rows = rows),
+                            QishuiLibraryCollection.serializer(), now, commit = { replace -> commitMetadata(owner, replace) }) { metadataOwnerIsCurrent(owner) }
+                    }
+                    rows
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    requireMetadataOwner(owner)
+                    commitMetadata(owner, { qishuiCollectionState.value = before.copy(confirmedKinds = emptySet(), sectionWarnings = emptyMap(),
+                        refresh = before.refresh.copy(isRefreshing = false, isCached = before.refresh.updatedAtMs != null,
+                            errorMessage = "汽水收藏读取失败，${error.message ?: "请刷新重试"}")) })
+                    throw error
+                }
+            }
+        }.also { requireMetadataOwner(owner) }
+    }
+
+    private suspend fun qishuiPlaylistMetadata(id: String, force: Boolean): PlatformPlaylist {
+        val login = identifiedQishuiLibraryLogin()
+        val owner = qishuiMetadataOwner(login)
+        restoreCachedPlaylists(owner.source)
+        restoreQishuiLibraryCollection(owner)
+        val item = resolveQishuiLibraryItem(id, owner.accountId, owner.credentialHash,
+            retainedCatalog(owner)?.value.orEmpty(), qishuiCollectionFor(owner).rows, force,
+            loadDirectory = { loadPlaylists(owner.source, forceRefresh = force, allowStaleOnFailure = false) },
+            loadCollection = { loadQishuiLibraryCollection(force) })
+        requireMetadataOwner(owner)
+        if (item != null) return item
+        val fromDirectory = !qishuiMixedView(id) || id == QISHUI_LIKED_VIEW_ID
+        val directoryIssue = catalogRefresh.value[owner.source]?.takeIf { fromDirectory && it.owner == owner }?.state?.errorMessage
+        (directoryIssue ?: qishuiCollectionFor(owner).issueForItem(id))?.let { error(it) }
+        throw QishuiLibraryItemMissing()
+    }
+
+    private suspend fun loadQishuiPlaylistSongs(playlist: PlatformPlaylist, force: Boolean): Pair<PlatformPlaylist, List<Song>> {
+        val login = identifiedQishuiLibraryLogin()
+        val owner = qishuiMetadataOwner(login)
+        if (!playlist.belongsToQishuiLibrary(owner.accountId, owner.credentialHash)) throw CancellationException("汽水账号已切换")
+        fun listed() = qishuiLibraryDetail(playlist.id, owner.accountId, owner.credentialHash,
+            playlistCache.value[owner.source].orEmpty(), qishuiCollectionFor(owner).rows)
+        val row = listed() ?: qishuiPlaylistMetadata(playlist.id, force)
+        requireMetadataOwner(owner)
+        if (!row.belongsToQishuiLibrary(owner.accountId, owner.credentialHash)) throw CancellationException("汽水账号已切换")
+        availableQishuiPlaylistSongs(row, retainedSongs(owner, row.id), force)?.let { return it }
+        val cacheKey = "${owner.source.name}:${row.id}"
+        return songReads.read(PlaylistReadKey(owner, row.id)) {
+            val current = listed() ?: throw QishuiLibraryItemMissing()
+            if (current.qishuiNativePlaylistId != row.qishuiNativePlaylistId) throw CancellationException("汽水歌单目录已更新")
+            val previous = retainedSongs(owner, row.id)?.takeIf { cached ->
+                cached.qishuiDirectoryRow?.let { it.belongsToQishuiLibrary(owner.accountId, owner.credentialHash) &&
+                    it.qishuiNativePlaylistId == current.qishuiNativePlaylistId } == true
+            }
+            publishSongRefresh(owner, row.id, MetadataRefreshState(isRefreshing = true, updatedAtMs = previous?.loadedAt, isCached = previous != null))
+            try {
+                val seed = current.copy(qishuiTracks = previous?.value?.second ?: current.qishuiTracks)
+                val detail = qishuiPlaylistReader(login).detail(seed)
+                val result = detail to detail.qishuiTracks.orEmpty()
+                val now = System.currentTimeMillis()
+                requireMetadataOwner(owner)
+                val committed = commitMetadata(owner, {
+                    playlistSongsCache.update { it + (cacheKey to CachedPlatformSongs(now, result, owner.accountId, qishuiDirectoryRow = current)) }
+                    publishSongRefresh(owner, row.id, MetadataRefreshState(updatedAtMs = now, errorMessage = detail.qishuiTrackListNote))
+                }) { listed() == current }
+                if (!committed) throw CancellationException("汽水歌单目录已更新")
+                result
+            } catch (cancelled: CancellationException) {
+                commitMetadata(owner, { publishSongRefresh(owner, row.id, MetadataRefreshState(updatedAtMs = previous?.loadedAt, isCached = previous != null)) })
+                throw cancelled
+            } catch (error: Exception) {
+                requireMetadataOwner(owner)
+                publishSongRefresh(owner, row.id, MetadataRefreshState(updatedAtMs = previous?.loadedAt, isCached = previous != null,
+                    errorMessage = error.message ?: "汽水歌单曲目读取失败"))
+                throw error
+            }
+        }.also { requireMetadataOwner(owner) }
     }
 
     /** Normalizes both flat search fields and KMR's nested `audio_info` aliases. */
@@ -3586,48 +5852,532 @@ class PlatformAccountRepository @Inject constructor(
         }
     }
 
-    private suspend fun qishuiSetLiked(song: Song, liked: Boolean) {
-        val id = song.remoteId ?: error("缺少汽水歌曲 ID")
-        qishuiPost(if (liked) "/luna/pc/me/collection/media" else "/luna/pc/me/collection/media/delete",
-            buildJsonObject { put("media", buildJsonArray { add(buildJsonObject { put("type", "track"); put("id", id) }) }); put("scene", "") })
-    }
-
-    private suspend fun qishuiAdd(playlistId: String, song: Song) {
-        val id = song.remoteId ?: error("缺少汽水歌曲 ID")
-        qishuiPost("/luna/pc/me/playlist/media/append", buildJsonObject {
-            put("playlist_id", playlistId)
-            put("media", buildJsonArray { add(buildJsonObject { put("id", id); put("type", "track") }) })
+    private suspend fun qishuiSetLiked(login: QishuiLogin, id: String, liked: Boolean): PlatformPlaylist {
+        val path = if (liked) "/luna/pc/me/collection/media" else "/luna/pc/me/collection/media/delete"
+        val bodyText = buildJsonObject {
+            put("media", buildJsonArray { add(buildJsonObject { put("type", "track"); put("id", id) }) })
+            if (liked) put("scene", "")
+        }.toString()
+        val request = qishuiPostRequest(path, bodyText, login.cookie)
+        requireQishuiLogin(login)
+        return confirmQishuiFavoriteWrite(id, liked, write = {
+            albumCollectionWriteClient.newCall(request).execute().use { response ->
+                when {
+                    response.isSuccessful -> runCatching { json.parseToJsonElement(response.body?.string().orEmpty()) as? JsonObject }.getOrNull()
+                    response.code in 400..499 && response.code != 408 -> throw QishuiBusinessRejection.httpDenied(response.code)
+                    else -> null
+                }
+            }
+        }, read = {
+            requireQishuiLogin(login)
+            qishuiLikedDetail(login)
         })
     }
 
-    private suspend fun qishuiPost(path: String, body: JsonObject) {
-        val cookie = requireCookie(MusicSource.QISHUI)
-        val url = qishuiUrl(path, emptyMap())
-        val request = Request.Builder().url(url).post(body.toString().toRequestBody(JSON))
-            .header("Cookie", cookie).header("Referer", "https://www.qishui.com/")
-            .header("User-Agent", QISHUI_UA).header("x-luna-background-type", "foreground")
-            .header("x-luna-is-background-req", "0").header("x-luna-is-local-user", "1").build()
-        checkApiSuccess(executeJson(request), "汽水音乐写入失败")
+    private fun qishuiRequest(path: String, extra: Map<String, String>, cookie: String, itemTypes: List<String> = emptyList()): Request.Builder = try {
+        Request.Builder().url(qishuiAccountUrl(path, extra, itemTypes)).header("Cookie", cookie).header("Accept", "application/json")
+    } catch (_: IllegalArgumentException) {
+        error("汽水音乐请求参数无效")
     }
 
-    private suspend fun qishuiGet(path: String, extra: Map<String, String>, cookie: String): JsonObject {
-        val request = Request.Builder().url(qishuiUrl(path, extra)).get().header("Cookie", cookie)
-            .header("User-Agent", QISHUI_UA).header("x-luna-background-type", "foreground")
-            .header("x-luna-is-background-req", "0").header("x-luna-is-local-user", "1").build()
-        return executeJson(request)
+    private fun qishuiResponse(response: okhttp3.Response): JsonObject {
+        if (!response.isSuccessful) {
+            val message = when (response.code) {
+                401 -> "汽水音乐登录授权失效，请重新登录"
+                403 -> "汽水音乐未授权当前会话读取此项"
+                429 -> "汽水音乐限制了请求频率，请稍后重试"
+                else -> "汽水音乐请求失败"
+            }
+            throw MetadataResponseException(response.code, "$message（HTTP ${response.code}）")
+        }
+        val text = response.body?.string().orEmpty()
+        check(text.isNotBlank()) { "汽水音乐未返回此项数据（HTTP ${response.code}）" }
+        return runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: error("汽水音乐响应格式无效")
     }
 
-    private fun qishuiUrl(path: String, extra: Map<String, String>): String {
-        val now = System.currentTimeMillis().toString()
-        val params = linkedMapOf(
-            "aid" to "386088", "app_name" to "luna_pc", "region" to "cn", "geo_region" to "cn",
-            "device_id" to now, "iid" to (System.currentTimeMillis() + 1).toString(), "version_name" to "3.3.0",
-            "version_code" to "30030000", "channel" to "official", "device_platform" to "windows",
-            "device_type" to "Windows", "os_version" to "Windows 11", "fp" to now,
-        ) + extra
-        val builder = Uri.parse("https://api.qishui.com$path").buildUpon()
-        params.forEach { (k, v) -> builder.appendQueryParameter(k, v) }
-        return builder.build().toString()
+    private suspend fun qishuiGet(path: String, extra: Map<String, String>, cookie: String, itemTypes: List<String> = emptyList()): JsonObject = try {
+        val request = qishuiRequest(path, extra, cookie, itemTypes).get().build()
+        albumCollectionWriteClient.newCall(request).readCancellable(::qishuiResponse)
+    } catch (_: java.io.IOException) {
+        throw java.io.IOException("汽水音乐连接失败，请稍后重试")
+    }
+
+    private fun qishuiPcClientParams(): Map<String, String> {
+        val prefs = context.getSharedPreferences("qishui_passport_web_runtime", Context.MODE_PRIVATE)
+        val deviceId = prefs.getString("device_id", null)?.takeIf { it.matches(Regex("^\\d{16}$")) }
+            ?: "7412345678901234"
+        val installId = prefs.getString("install_id", null)?.takeIf { it.matches(Regex("^\\d{15}$")) }
+            ?: "741234567890123"
+        return mapOf(
+            "ac" to "wifi",
+            "aid" to "386088",
+            "app_name" to "luna_pc",
+            "build_mode" to "master",
+            "cdid" to "",
+            "channel" to "official",
+            "device_id" to deviceId,
+            "device_platform" to "windows",
+            "device_type" to "Windows",
+            "fp" to deviceId,
+            "geo_region" to "cn",
+            "iid" to installId,
+            "network_carrier" to "",
+            "os_region" to "cn",
+            "os_version" to "Windows 10",
+            "region" to "cn",
+            "resolution" to "",
+            "sim_region" to "",
+            "tz_name" to "Asia/Shanghai",
+            "version_code" to "30070000",
+            "version_name" to "3.7.0",
+        )
+    }
+
+    private fun qishuiPostRequest(
+        path: String,
+        jsonBody: String,
+        cookie: String,
+        extra: Map<String, String> = emptyMap(),
+        localUserHeader: String = "0",
+    ): Request {
+        val bytes = jsonBody.toByteArray(Charsets.UTF_8)
+        val params = sortedMapOf<String, String>().apply {
+            putAll(qishuiPcClientParams())
+            putAll(extra)
+        }
+        val stub = MessageDigest.getInstance("MD5").digest(bytes)
+            .joinToString("") { "%02X".format(it.toInt() and 255) }
+        return qishuiRequest(path, params, cookie)
+            .header("User-Agent", QISHUI_PC_USER_AGENT)
+            .header("X-Luna-Background-Type", "foreground")
+            .header("X-Luna-Is-Background-Req", "0")
+            .header("X-Luna-Is-Local-User", localUserHeader)
+            .header("X-SS-STUB", stub)
+            .post(albumCollectionOneShotBody(bytes.toRequestBody(JSON)))
+            .build()
+    }
+
+    private suspend fun qishuiPost(
+        login: QishuiLogin,
+        path: String,
+        jsonBody: String,
+        extra: Map<String, String> = emptyMap(),
+        localUserHeader: String = "0",
+    ): JsonObject {
+        requireQishuiLogin(login)
+        val request = qishuiPostRequest(path, jsonBody, login.cookie, extra, localUserHeader)
+        return try {
+            albumCollectionWriteClient.newCall(request).readCancellable(::qishuiResponse)
+        } catch (_: java.io.IOException) {
+            throw java.io.IOException("汽水音乐连接失败，请稍后重试")
+        }.also { requireQishuiLogin(login) }
+    }
+
+    private suspend fun invalidateQishuiCollectionAfterWrite(login: QishuiLogin) {
+        val owner = qishuiMetadataOwner(login)
+        qishuiCollectionReads.invalidate { it.source == MusicSource.QISHUI }
+        commitMetadata(owner, {
+            val current = qishuiCollectionFor(owner)
+            qishuiCollectionState.value = current.copy(
+                refresh = current.refresh.copy(isCached = true, updatedAtMs = null),
+            )
+        })
+    }
+
+    private suspend fun loadQishuiDailySongs(login: QishuiLogin): List<Song> {
+        val collected = linkedMapOf<String, Song>()
+        val targetSize = 18
+        for (batch in 1..3) {
+            requireQishuiLogin(login)
+            val body = buildJsonObject {
+                put("played_media", buildJsonArray {
+                    collected.values.take(30).forEach { song ->
+                        val trackId = song.remoteId ?: return@forEach
+                        add(buildJsonObject {
+                            put("type", "track")
+                            put("media_id", trackId)
+                            put("duration", (song.durationMs / 1000L).coerceAtLeast(0L))
+                            put("played_mills", -1)
+                        })
+                    }
+                })
+                put("is_first_request", batch == 1)
+                put("is_did_first_request", false)
+                put("feed_counts", buildJsonObject { put("mix_session_count", batch) })
+            }.toString()
+            val songs = try {
+                val root = qishuiPost(login, "/luna/pc/feed/song-tab", body)
+                parseQishuiFeedTracks(root)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (collected.isNotEmpty()) break
+                throw error
+            }
+            if (songs.isEmpty()) break
+            songs.forEach { song ->
+                song.remoteId?.let { collected.putIfAbsent(it, song) }
+            }
+            if (collected.size >= targetSize) break
+        }
+        check(collected.isNotEmpty()) { "汽水音乐每日推荐暂时为空，请稍后重试" }
+        return collected.values.toList()
+    }
+
+    internal suspend fun reportQishuiPlayed(song: Song) = withContext(Dispatchers.IO) {
+        if (song.source != MusicSource.QISHUI) return@withContext
+        val trackId = song.remoteId?.takeIf(::validQishuiId) ?: return@withContext
+        val login = captureQishuiLogin() ?: return@withContext
+        val body = buildJsonObject {
+            put("media", buildJsonArray {
+                add(buildJsonObject {
+                    put("type", "track")
+                    put("id", trackId)
+                })
+            })
+        }.toString()
+        try {
+            val request = qishuiPostRequest(
+                path = "/luna/pc/me/recently-played-media",
+                jsonBody = body,
+                cookie = login.cookie,
+                localUserHeader = "1",
+            )
+            albumCollectionWriteClient.newCall(request).execute().use { /* fire-and-forget official play report */ }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            /* Playback remains owned by Media3. */
+        }
+    }
+
+    private suspend fun createQishuiAccountPlaylist(
+        normalizedName: String,
+        expectedOwner: String?,
+        onCreated: (PlatformPlaylist) -> Unit,
+    ): List<PlatformPlaylist> {
+        require(normalizedName.length <= 30 && normalizedName.none(Char::isISOControl)) {
+            "汽水歌单名称最多 30 个字符且不能包含控制字符"
+        }
+        val login = identifiedQishuiLibraryLogin()
+        val owner = qishuiMetadataOwner(login)
+        check(expectedOwner == null || expectedOwner == owner.accountId) { "音乐账号已变化，请重新选择" }
+        val body = buildJsonObject {
+            put("name", normalizedName)
+            put("is_private", false)
+            put("media", buildJsonArray { })
+        }.toString()
+        val response = qishuiPost(login, "/luna/pc/me/playlist", body)
+        requireQishuiPcWriteSuccess(response, "汽水音乐未确认新建歌单请求，请刷新后重试")
+        val createdId = parseQishuiCreatedPlaylistId(response)
+            ?: error("汽水音乐未返回新建歌单标识，请刷新确认")
+        val optimistic = PlatformPlaylist(
+            source = MusicSource.QISHUI,
+            id = createdId,
+            name = normalizedName,
+            trackCount = 0,
+            artworkUrl = "",
+            writable = true,
+            favorite = false,
+            platformData = mapOf(
+                "qishuiOwnership" to QishuiPlaylistOwnership.OWNED.name,
+                QISHUI_DIRECTORY_OWNER to owner.accountId,
+                QISHUI_DIRECTORY_GENERATION to owner.credentialHash,
+                "qishuiNativePlaylistId" to createdId,
+                "qishuiPlaylistType" to "2",
+            ),
+            owned = true,
+            creatorName = login.session.nickname,
+        ).bindQishuiDirectory(owner.credentialHash, owner.accountId)
+        requireMetadataOwner(owner)
+        onCreated(optimistic)
+        val refreshed = try {
+            loadPlaylists(MusicSource.QISHUI, forceRefresh = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        requireMetadataOwner(owner)
+        return playlistLoadLocks.computeIfAbsent(MusicSource.QISHUI) { Mutex() }.withLock {
+            requireMetadataOwner(owner)
+            val previous = retainedCatalog(owner)
+            val base = if (refreshed != null) playlistCache.value[MusicSource.QISHUI].orEmpty() else previous?.value.orEmpty()
+            val merged = if (base.any { it.id == optimistic.id }) {
+                base
+            } else {
+                val favoriteIndex = base.indexOfFirst(PlatformPlaylist::favorite)
+                if (favoriteIndex >= 0) {
+                    buildList(base.size + 1) {
+                        addAll(base.subList(0, favoriteIndex + 1))
+                        add(optimistic)
+                        addAll(base.subList(favoriteIndex + 1, base.size))
+                    }
+                } else {
+                    listOf(optimistic) + base
+                }
+            }
+            val updatedAt = if (refreshed != null) playlistCacheLoadedAt.value[MusicSource.QISHUI] ?: System.currentTimeMillis()
+            else previous?.updatedAtMs ?: (System.currentTimeMillis() - PLAYLIST_CACHE_MS)
+            synchronized(metadataGuard) {
+                if (metadataOwners[MusicSource.QISHUI] != owner) throw CancellationException("汽水账号已切换")
+                playlistCache.update { it + (MusicSource.QISHUI to merged) }
+                playlistCacheLoadedAt.update { it + (MusicSource.QISHUI to updatedAt) }
+                val state = catalogRefresh.value[MusicSource.QISHUI]?.takeIf { it.owner == owner }?.state ?: MetadataRefreshState()
+                publishCatalogRefresh(owner, state.copy(updatedAtMs = updatedAt, isCached = refreshed == null))
+            }
+            playlistCatalogDiskCache.writePlatform(
+                MusicSource.QISHUI,
+                owner.accountId,
+                merged,
+                updatedAt,
+                commit = { replace -> commitMetadata(owner, replace) },
+            ) { metadataOwnerIsCurrent(owner) }
+            requireMetadataOwner(owner)
+            merged
+        }
+    }
+
+    private suspend fun updateQishuiAccountPlaylist(
+        playlistId: String,
+        normalizedName: String,
+        description: String?,
+        expectedOwner: String?,
+    ): PlatformPlaylist {
+        require(normalizedName.length <= 30 && normalizedName.none(Char::isISOControl)) {
+            "汽水歌单名称最多 30 个字符且不能包含控制字符"
+        }
+        val login = identifiedQishuiLibraryLogin()
+        val owner = qishuiMetadataOwner(login)
+        check(expectedOwner == null || expectedOwner == owner.accountId) { "音乐账号已切换，请重试" }
+        val lock = playlistLoadLocks.computeIfAbsent(MusicSource.QISHUI) { Mutex() }
+        return lock.withLock {
+            requireMetadataOwner(owner)
+            val currentList = playlistCache.value[MusicSource.QISHUI].orEmpty()
+            val target = currentList.firstOrNull { it.id == playlistId }
+                ?: error("未找到该汽水歌单，请刷新后重试")
+            check(target.isQishuiOrdinaryWritable()) { "只能编辑自己创建的普通汽水歌单" }
+            val nativeId = checkNotNull(target.qishuiNativePlaylistId)
+            val cleanDesc = description?.trim()
+            val body = buildJsonObject {
+                put("playlist_id", nativeId)
+                put("name", normalizedName)
+                if (cleanDesc != null) put("description", cleanDesc)
+            }.toString()
+            val response = qishuiPost(login, "/luna/pc/me/playlist/update", body)
+            requireQishuiPcWriteSuccess(response, "汽水音乐未确认编辑歌单结果，请刷新确认")
+            requireMetadataOwner(owner)
+            val updatedAt = System.currentTimeMillis()
+            val extraDesc = if (cleanDesc != null) mapOf("description" to cleanDesc) else emptyMap()
+            val updatedPlaylist = synchronized(metadataGuard) {
+                if (metadataOwners[MusicSource.QISHUI] != owner) throw CancellationException("汽水账号已切换")
+                val updatedList = playlistCache.value[MusicSource.QISHUI].orEmpty().map { row ->
+                    if (row.id != playlistId) row
+                    else row.copy(name = normalizedName, platformData = row.platformData + extraDesc)
+                }
+                playlistCache.update { it + (MusicSource.QISHUI to updatedList) }
+                playlistCacheLoadedAt.update { it + (MusicSource.QISHUI to updatedAt) }
+                val cacheKey = "${MusicSource.QISHUI.name}:$playlistId"
+                playlistSongsCache.get(cacheKey)?.let { cached ->
+                    val updatedMeta = cached.value.first.copy(
+                        name = normalizedName,
+                        platformData = cached.value.first.platformData + extraDesc,
+                    )
+                    val updatedDir = cached.qishuiDirectoryRow?.copy(
+                        name = normalizedName,
+                        platformData = cached.qishuiDirectoryRow.platformData + extraDesc,
+                    )
+                    playlistSongsCache.update {
+                        it + (cacheKey to cached.copy(value = updatedMeta to cached.value.second, qishuiDirectoryRow = updatedDir))
+                    }
+                }
+                updatedList.firstOrNull { it.id == playlistId }
+                    ?: target.copy(name = normalizedName, platformData = target.platformData + extraDesc)
+            }
+            playlistCatalogDiskCache.writePlatform(
+                MusicSource.QISHUI,
+                owner.accountId,
+                playlistCache.value[MusicSource.QISHUI].orEmpty(),
+                updatedAt,
+                commit = { replace -> commitMetadata(owner, replace) },
+            ) { metadataOwnerIsCurrent(owner) }
+            _playlistMutations.emit(PlatformPlaylistMutation(MusicSource.QISHUI, playlistId))
+            updatedPlaylist
+        }
+    }
+
+    private suspend fun setQishuiPlaylistCollected(
+        playlistId: String,
+        collect: Boolean,
+        expectedOwner: String?,
+    ) {
+        val login = identifiedQishuiLibraryLogin()
+        val owner = qishuiMetadataOwner(login)
+        check(expectedOwner == null || expectedOwner == owner.accountId) { "音乐账号已切换，请重试" }
+        val nativeId = playlistId.removePrefix("song-library:playlist:").trim()
+            .takeIf(::validQishuiId)
+            ?: error("汽水歌单编号无效")
+        val path = if (collect) "/luna/pc/me/collection/playlist" else "/luna/pc/me/collection/playlist/delete"
+        val body = buildJsonObject {
+            put("playlist_ids", buildJsonArray { add(JsonPrimitive(nativeId)) })
+        }.toString()
+        val response = qishuiPost(login, path, body)
+        requireQishuiPcWriteSuccess(
+            response,
+            if (collect) "汽水音乐未确认收藏歌单结果，请刷新确认" else "汽水音乐未确认取消收藏歌单结果，请刷新确认",
+        )
+        requireMetadataOwner(owner)
+        invalidateQishuiCollectionAfterWrite(login)
+        catalogReads.invalidate { it.source == MusicSource.QISHUI }
+        runCatching { loadQishuiLibraryCollection(forceRefresh = true) }
+        runCatching { loadPlaylists(MusicSource.QISHUI, forceRefresh = true) }
+        _playlistMutations.emit(PlatformPlaylistMutation(MusicSource.QISHUI, playlistId))
+    }
+
+    private suspend fun deleteQishuiAccountPlaylist(
+        playlistId: String,
+        expectedOwner: String?,
+    ): List<PlatformPlaylist> {
+        val login = identifiedQishuiLibraryLogin()
+        val owner = qishuiMetadataOwner(login)
+        check(expectedOwner == null || expectedOwner == owner.accountId) { "音乐账号已切换，请重试" }
+        // Re-read authoritative directory before a destructive delete.
+        loadPlaylists(MusicSource.QISHUI, forceRefresh = true, allowStaleOnFailure = false)
+        requireMetadataOwner(owner)
+        val lock = playlistLoadLocks.computeIfAbsent(MusicSource.QISHUI) { Mutex() }
+        return lock.withLock {
+            requireMetadataOwner(owner)
+            val target = playlistCache.value[MusicSource.QISHUI].orEmpty().firstOrNull { it.id == playlistId }
+                ?: error("未找到该汽水歌单，请刷新后重试")
+            check(target.isQishuiOrdinaryWritable()) { "只能删除自己创建的普通汽水歌单" }
+            val nativeId = checkNotNull(target.qishuiNativePlaylistId)
+            val body = buildJsonObject {
+                put("playlist_ids", buildJsonArray { add(JsonPrimitive(nativeId)) })
+            }.toString()
+            val response = qishuiPost(login, "/luna/pc/me/playlist/delete", body)
+            requireQishuiPcWriteSuccess(response, "汽水音乐未确认删除歌单结果，请刷新确认")
+            requireMetadataOwner(owner)
+            val updatedAt = System.currentTimeMillis()
+            val remaining = synchronized(metadataGuard) {
+                if (metadataOwners[MusicSource.QISHUI] != owner) throw CancellationException("汽水账号已切换")
+                playlistCache.value[MusicSource.QISHUI].orEmpty().filterNot { it.id == playlistId }.also { value ->
+                    playlistCache.update { it + (MusicSource.QISHUI to value) }
+                    playlistCacheLoadedAt.update { it + (MusicSource.QISHUI to updatedAt) }
+                    publishCatalogRefresh(owner, MetadataRefreshState(updatedAtMs = updatedAt))
+                }
+            }
+            invalidatePlaylistSongs(MusicSource.QISHUI, playlistId)
+            catalogReads.invalidate { it.source == MusicSource.QISHUI }
+            playlistDiskCache.remove(MusicSource.QISHUI, owner.accountId, playlistId)
+            playlistCatalogDiskCache.writePlatform(
+                MusicSource.QISHUI,
+                owner.accountId,
+                remaining,
+                updatedAt,
+                commit = { replace -> commitMetadata(owner, replace) },
+            ) { metadataOwnerIsCurrent(owner) }
+            requireMetadataOwner(owner)
+            remaining
+        }
+    }
+
+    private suspend fun mutateQishuiPlaylist(
+        playlist: PlatformPlaylist,
+        song: Song,
+        desired: Boolean,
+        expectedOwner: String? = null,
+        expectedCredentialGeneration: String? = null,
+    ) {
+        check(playlist.source == MusicSource.QISHUI && song.source == MusicSource.QISHUI) { "歌曲来源与目标歌单不一致" }
+        val trackId = song.remoteId?.takeIf(::validQishuiId) ?: error("缺少汽水歌曲 ID")
+        val captured = captureQishuiLogin() ?: throw QishuiBusinessRejection.loginRequired()
+        if (!expectedCredentialGeneration.isNullOrBlank() &&
+            captured.session.credentialGeneration != expectedCredentialGeneration
+        ) {
+            throw CancellationException("汽水账号已切换")
+        }
+        val login = identifyQishuiLogin(captured)
+        val owner = qishuiMetadataOwner(login)
+        check(expectedOwner == null || (expectedOwner.isNotBlank() && owner.accountId == expectedOwner)) {
+            "音乐账号已切换，请重试"
+        }
+        if (playlist.favorite) {
+            qishuiFavorite(
+                song = song,
+                action = if (desired) QishuiFavoriteAction.LIKE else QishuiFavoriteAction.UNLIKE,
+                expectedOwner = owner.accountId,
+                expectedCredentialGeneration = owner.credentialHash,
+            )
+            _playlistMutations.emit(PlatformPlaylistMutation(MusicSource.QISHUI, playlist.id))
+            return
+        }
+        check(playlist.isQishuiOrdinaryWritable()) { "该汽水歌单不可编辑" }
+        val nativeId = checkNotNull(playlist.qishuiNativePlaylistId)
+        val laneKey = "QISHUI:$nativeId"
+        playlistSongLanes.withLock(laneKey) {
+            requireMetadataOwner(owner)
+            val path = if (desired) "/luna/pc/me/playlist/media/append" else "/luna/pc/me/playlist/media/delete"
+            val body = buildJsonObject {
+                put("playlist_id", nativeId)
+                put("media", buildJsonArray {
+                    add(buildJsonObject {
+                        put("id", trackId)
+                        put("type", "track")
+                    })
+                })
+            }.toString()
+            val response = qishuiPost(login, path, body)
+            requireQishuiPcWriteSuccess(
+                response,
+                if (desired) "汽水音乐未确认加入歌单结果，请刷新后重试" else "汽水音乐未确认移出歌单结果，请刷新后重试",
+            )
+            requireMetadataOwner(owner)
+            val cacheKey = "${MusicSource.QISHUI.name}:${playlist.id}"
+            songReads.invalidate { it.owner.source == MusicSource.QISHUI && it.playlistId == playlist.id }
+            val now = System.currentTimeMillis()
+            synchronized(metadataGuard) {
+                if (metadataOwners[MusicSource.QISHUI] != owner) throw CancellationException("汽水账号已切换")
+                val cachedEntry = playlistSongsCache.get(cacheKey)?.takeIf { it.accountId == owner.accountId }
+                val currentRow = playlistCache.value[MusicSource.QISHUI].orEmpty().firstOrNull { it.id == playlist.id }
+                if (cachedEntry != null) {
+                    val previousSongs = cachedEntry.value.second
+                    val nextSongs = if (desired) {
+                        if (previousSongs.any { it.matchesPlatformTrack(song) }) previousSongs else listOf(song) + previousSongs
+                    } else {
+                        previousSongs.filterNot { it.matchesPlatformTrack(song) }
+                    }
+                    val nextRow = (currentRow ?: cachedEntry.qishuiDirectoryRow ?: playlist).copy(
+                        trackCount = nextSongs.size,
+                        qishuiTracks = nextSongs,
+                    )
+                    val nextDetail = cachedEntry.value.first.copy(
+                        trackCount = nextSongs.size,
+                        qishuiTracks = nextSongs,
+                    )
+                    playlistCache.update { all ->
+                        all + (MusicSource.QISHUI to all[MusicSource.QISHUI].orEmpty().map { row ->
+                            if (row.id == playlist.id) nextRow else row
+                        })
+                    }
+                    playlistSongsCache.update {
+                        it + (cacheKey to CachedPlatformSongs(now, nextDetail to nextSongs, owner.accountId, qishuiDirectoryRow = nextRow))
+                    }
+                    publishSongRefresh(owner, playlist.id, MetadataRefreshState(updatedAtMs = now))
+                } else {
+                    if (currentRow != null && currentRow.trackCount >= 0) {
+                        val nextCount = (currentRow.trackCount + if (desired) 1 else -1).coerceAtLeast(0)
+                        val nextRow = currentRow.copy(trackCount = nextCount, qishuiTracks = null)
+                        playlistCache.update { all ->
+                            all + (MusicSource.QISHUI to all[MusicSource.QISHUI].orEmpty().map { row ->
+                                if (row.id == playlist.id) nextRow else row
+                            })
+                        }
+                    }
+                    playlistSongsCache.update { it - cacheKey }
+                }
+            }
+            _playlistMutations.emit(PlatformPlaylistMutation(MusicSource.QISHUI, playlist.id))
+        }
     }
 
     // These entry points are used only by explicitly classified account reads. Mutation
@@ -3694,8 +6444,9 @@ class PlatformAccountRepository @Inject constructor(
                 "notice" to "0", "platform" to "yqq.json", "needNewCode" to "0",
             ).forEach { (key, value) -> appendQueryParameter(key, value) }
         }.build().toString()
+        val safeCookie = qqRequestCookie(cookie)
         val root = executeJson(
-            Request.Builder().url(url).get().header("Cookie", cookie)
+            Request.Builder().url(url).get().header("Cookie", safeCookie)
                 .header("Referer", "https://y.qq.com/n/ryqq/profile")
                 .header("User-Agent", QQ_PC_UA).build(),
         )
@@ -3744,7 +6495,7 @@ class PlatformAccountRepository @Inject constructor(
             })
         }
         val request = Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg")
-            .post(payload.toString().toRequestBody(JSON)).header("Cookie", cookie)
+            .post(payload.toString().toRequestBody(JSON)).header("Cookie", qqRequestCookie(cookie))
             .header("Referer", "https://y.qq.com/").header("User-Agent", QQ_PC_UA).build()
         return executeJson(request)
     }
@@ -3765,7 +6516,7 @@ class PlatformAccountRepository @Inject constructor(
             })
         }
         val request = Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg")
-            .post(payload.toString().toRequestBody(JSON)).header("Cookie", cookie)
+            .post(payload.toString().toRequestBody(JSON)).header("Cookie", qqRequestCookie(cookie))
             .header("Referer", "https://y.qq.com/").header("User-Agent", QQ_PC_UA).build()
         return executeJson(request)
     }
@@ -3777,6 +6528,310 @@ class PlatformAccountRepository @Inject constructor(
         return base.copy(
             vipType = if (isVip) 1 else 0,
             vipKnown = responseKnown,
+        )
+    }
+
+    private suspend fun refreshBodianSession(base: PlatformSession, cookie: String): PlatformSession {
+        if (!base.loggedIn) return base
+        val auth = parseBodianAuth(cookie) ?: return base
+        val data = bodianApi.get(
+            path = "ucenter/users/pub/${auth.uid}",
+            params = mapOf("fromUid" to auth.uid, "platform" to "ios"),
+            auth = auth,
+        )
+        val userInfo = data.bodianObj("userInfo") ?: data
+        val nickname = userInfo.bodianText("nickname", "name").ifBlank { base.nickname }
+        val avatar = bodianArtworkUrl(userInfo.bodianText("headImg", "pic", "avatar")).ifBlank { base.avatarUrl }
+        val vipRaw = userInfo.bodianLong("vip", "isVip", "vipType", "vip_type", "svip")
+            ?: data.bodianLong("vip", "isVip", "vipType", "vip_type")
+        val vipExpire = userInfo.bodianLong("vipEndTime", "vipExpireTime", "vip_expire_time")
+        val vipExpireSec = vipExpire?.let { if (it > 9_999_999_999L) it / 1_000L else it }
+        val vipActive = when {
+            vipRaw != null -> vipRaw > 0L
+            vipExpireSec != null -> vipExpireSec > System.currentTimeMillis() / 1000L
+            else -> null
+        }
+        return base.copy(
+            nickname = nickname,
+            avatarUrl = avatar,
+            vipType = if (vipActive == true) 1 else 0,
+            vipKnown = vipActive != null,
+        )
+    }
+
+    private suspend fun loadBodianDailySongs(): List<Song> {
+        val cookie = requireCookie(MusicSource.BODIAN)
+        val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
+        val dailyDetail = runCatching {
+            bodianApi.get("service/home/aiPlaylistDetail", mapOf("index" to "0", "fromUid" to auth.uid), auth)
+        }.getOrNull()
+        val dailySongs = dailyDetail?.let(::parseBodianDailySongsPayload).orEmpty()
+        if (dailySongs.isNotEmpty()) return dailySongs
+
+        val discoverModule = runCatching {
+            bodianApi.get("service/home/module", mapOf("moduleId" to "1", "fromUid" to auth.uid), auth)
+        }.getOrNull()
+        val moduleDaily = discoverModule?.let(::parseBodianDailySongsPayload).orEmpty()
+        if (moduleDaily.isNotEmpty()) return moduleDaily
+
+        val fallback = bodianApi.get("service/home/module", mapOf("moduleId" to "3", "fromUid" to auth.uid), auth)
+        return parseBodianDailySongsPayload(fallback)
+    }
+
+    private suspend fun bodianFondPlaylistId(auth: BodianAuth): String {
+        val data = bodianApi.get("service/playlist/fond", mapOf("userId" to auth.uid, "fromUid" to auth.uid), auth)
+        return data.bodianLong("id", "playlistId", "playListId")?.takeIf { it > 0L }?.toString().orEmpty()
+    }
+
+    private suspend fun loadBodianPlaylists(): List<PlatformPlaylist> {
+        val cookie = requireCookie(MusicSource.BODIAN)
+        val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
+        val userParams = mapOf("userId" to auth.uid, "fromUid" to auth.uid)
+        val result = mutableListOf<PlatformPlaylist>()
+        val seenRawIds = mutableSetOf<String>()
+
+        val fondData = runCatching {
+            bodianApi.get("service/playlist/fond", userParams, auth)
+        }.getOrNull()
+        val fondRawId = fondData?.bodianLong("id", "playlistId", "playListId")?.takeIf { it > 0L }?.toString()
+        if (fondData != null && fondRawId != null) {
+            parseBodianPlaylist(fondData, forcedSource = BODIAN_SOURCE_OWN, owned = true, favorite = true)?.let { fond ->
+                result += fond
+                seenRawIds += fondRawId
+            }
+        }
+
+        val createdData = bodianApi.get("service/playlist/userCreate", userParams, auth)
+        createdData.bodianArray("playLists", "list").forEach { wire ->
+            val rawId = wire.bodianLong("id", "playlistId", "playListId")?.takeIf { it > 0L }?.toString() ?: return@forEach
+            val isFond = rawId == fondRawId
+            if (isFond) {
+                val idx = result.indexOfFirst { it.favorite }
+                if (idx >= 0) {
+                    parseBodianPlaylist(wire, forcedSource = BODIAN_SOURCE_OWN, owned = true, favorite = true)?.let { enriched ->
+                        result[idx] = enriched.copy(
+                            name = result[idx].name.ifBlank { enriched.name },
+                            artworkUrl = result[idx].artworkUrl.ifBlank { enriched.artworkUrl },
+                            trackCount = maxOf(result[idx].trackCount, enriched.trackCount),
+                        )
+                    }
+                }
+                return@forEach
+            }
+            if (seenRawIds.add(rawId)) {
+                parseBodianPlaylist(wire, forcedSource = BODIAN_SOURCE_OWN, owned = true, favorite = false)?.let { result += it }
+            }
+        }
+
+        runCatching {
+            for (pn in 1..10) {
+                val collected = bodianApi.get(
+                    path = "service/collect/$BODIAN_SOURCE_OTHERS/list",
+                    params = userParams + mapOf("pn" to pn.toString(), "rn" to "100"),
+                    auth = auth,
+                )
+                val rows = collected.bodianArray("playLists", "list")
+                rows.forEach { wire ->
+                    val rawId = wire.bodianLong("id", "playlistId", "playListId")?.takeIf { it > 0L }?.toString() ?: return@forEach
+                    val st = wire.bodianInt("sourceType", "source") ?: BODIAN_SOURCE_OTHERS
+                    if (st != BODIAN_SOURCE_ALBUM && st != BODIAN_SOURCE_ARTIST && seenRawIds.add("c:$rawId")) {
+                        val effectiveSource = st.takeIf { it > 0 } ?: BODIAN_SOURCE_OTHERS
+                        parseBodianPlaylist(wire, forcedSource = effectiveSource, owned = false, favorite = false)?.let {
+                            result += it
+                        }
+                    }
+                }
+                if (rows.size < 100) break
+            }
+        }
+        return result
+    }
+
+    private suspend fun loadBodianPlaylistSongs(
+        playlist: PlatformPlaylist,
+        cookie: String,
+    ): Pair<PlatformPlaylist, List<Song>> {
+        val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
+        val parsed = parseBodianPlaylistId(playlist.id) ?: error("波点歌单编号无效")
+        val sourceOrder = listOf(parsed.sourceType, BODIAN_SOURCE_OWN, BODIAN_SOURCE_OTHERS, BODIAN_SOURCE_LIKED)
+            .filter { it > 0 }
+            .distinct()
+        var infoObj: JsonObject? = null
+        var matchedSource = if (playlist.owned || playlist.favorite) BODIAN_SOURCE_OWN else BODIAN_SOURCE_OTHERS
+        for (st in sourceOrder) {
+            try {
+                val candidate = bodianApi.get("service/playlist/info/${parsed.rawId}", mapOf("source" to st.toString()), auth)
+                if (candidate.bodianText("name", "title").isNotBlank() || candidate.bodianLong("id") != null) {
+                    infoObj = candidate
+                    matchedSource = st
+                    break
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: BodianApiException) {
+                continue
+            }
+        }
+        val songs = buildList {
+            for (pn in 1..20) {
+                val page = try {
+                    bodianApi.get(
+                        path = "service/playlist/${parsed.rawId}/musicList",
+                        params = mapOf("pn" to pn.toString(), "rn" to "100", "source" to matchedSource.toString()),
+                        auth = auth,
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    if (pn == 1) throw error else break
+                }
+                val batch = page.bodianArray("list", "musicList").mapNotNull(::parseBodianSong)
+                if (batch.isEmpty()) break
+                addAll(batch)
+                val total = page.bodianInt("total") ?: 0
+                if ((total > 0 && size >= total) || batch.size < 100 || size >= 1000) break
+            }
+        }
+        val updatedMeta = infoObj?.let { info ->
+            val creatorId = info.bodianLong("creatorId", "creator_id")?.toString()
+            val isOwned = playlist.owned || playlist.favorite || creatorId == auth.uid
+            parseBodianPlaylist(
+                wire = info,
+                forcedSource = if (isOwned) BODIAN_SOURCE_OWN else matchedSource,
+                owned = isOwned,
+                favorite = playlist.favorite,
+            )?.copy(
+                id = playlist.id,
+                trackCount = songs.size,
+                artworkUrl = bodianArtworkUrl(info.bodianText("pic")).ifBlank { playlist.artworkUrl },
+            )
+        } ?: playlist.copy(trackCount = songs.size)
+        return updatedMeta to songs
+    }
+
+    private suspend fun bodianCreatePlaylist(name: String, cookie: String): PlatformPlaylist {
+        val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
+        val data = bodianApi.post(
+            path = "service/playlist",
+            body = buildJsonObject {
+                put("name", name)
+                put("private", false)
+            },
+            auth = auth,
+        )
+        val rawId = data.bodianLong("id", "playlistId", "playListId")?.takeIf { it > 0L }?.toString()
+            ?: error("波点音乐未返回新建歌单编号")
+        return PlatformPlaylist(
+            source = MusicSource.BODIAN,
+            id = bodianPlaylistId(BODIAN_SOURCE_OWN, rawId),
+            name = name,
+            trackCount = 0,
+            writable = true,
+            owned = true,
+            platformData = mapOf(
+                BODIAN_PLAYLIST_RAW_ID_KEY to rawId,
+                BODIAN_PLAYLIST_SOURCE_KEY to BODIAN_SOURCE_OWN.toString(),
+            ),
+        )
+    }
+
+    private suspend fun bodianDeletePlaylist(playlist: PlatformPlaylist, cookie: String) {
+        val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
+        val parsed = parseBodianPlaylistId(playlist.id) ?: error("波点歌单编号无效")
+        bodianApi.delete(
+            path = "service/playlist",
+            body = buildJsonObject {
+                put("playlistIds", buildJsonArray { add(JsonPrimitive(parsed.rawId.toLong())) })
+            },
+            auth = auth,
+        )
+    }
+
+    private suspend fun bodianAddSong(playlist: PlatformPlaylist, song: Song, cookie: String) {
+        val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
+        val parsed = parseBodianPlaylistId(playlist.id) ?: error("波点歌单编号无效")
+        val trackId = bodianTrackId(song)?.toLongOrNull() ?: error("缺少有效的波点歌曲编号")
+        bodianApi.post(
+            path = "service/playlist/music",
+            body = buildJsonObject {
+                put("playListId", parsed.rawId.toLong())
+                put("musicIdList", buildJsonArray { add(JsonPrimitive(trackId)) })
+            },
+            auth = auth,
+        )
+    }
+
+    private suspend fun bodianRemoveSong(playlist: PlatformPlaylist, song: Song, cookie: String) {
+        val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
+        val parsed = parseBodianPlaylistId(playlist.id) ?: error("波点歌单编号无效")
+        val trackId = bodianTrackId(song)?.toLongOrNull() ?: error("缺少有效的波点歌曲编号")
+        bodianApi.post(
+            path = "service/playlist/music/delete",
+            body = buildJsonObject {
+                put("playListId", parsed.rawId.toLong())
+                put("musicIdList", buildJsonArray { add(JsonPrimitive(trackId)) })
+            },
+            auth = auth,
+        )
+    }
+
+    private suspend fun bodianSetLiked(song: Song, target: Boolean, cookie: String) {
+        val auth = parseBodianAuth(cookie) ?: error("请先登录波点音乐")
+        val trackId = bodianTrackId(song)?.toLongOrNull() ?: error("缺少有效的波点歌曲编号")
+        val fondId = bodianFondPlaylistId(auth).toLongOrNull() ?: error("当前波点账号尚未初始化红心歌单")
+        bodianApi.post(
+            path = if (target) "service/playlist/music" else "service/playlist/music/delete",
+            body = buildJsonObject {
+                put("playListId", fondId)
+                put("musicIdList", buildJsonArray { add(JsonPrimitive(trackId)) })
+            },
+            auth = auth,
+        )
+    }
+
+    private suspend fun bodianIsSongLiked(song: Song): Boolean {
+        val trackId = bodianTrackId(song) ?: return false
+        val cookie = requireCookie(MusicSource.BODIAN)
+        val auth = parseBodianAuth(cookie) ?: return false
+        val fondId = bodianFondPlaylistId(auth)
+        if (fondId.isBlank()) return false
+        for (pn in 1..50) {
+            val page = bodianApi.get(
+                path = "service/playlist/$fondId/musicList",
+                params = mapOf("pn" to pn.toString(), "rn" to "100", "source" to BODIAN_SOURCE_OWN.toString()),
+                auth = auth,
+            )
+            val batch = page.bodianArray("list", "musicList")
+            if (batch.any { it.bodianLong("id", "musicId")?.toString() == trackId }) return true
+            if (batch.size < 100) break
+        }
+        return false
+    }
+
+    private suspend fun bodianCollectState(sourceType: Int, rawId: String, auth: BodianAuth): Boolean {
+        val data = bodianApi.get(
+            path = "service/collect/multipleState",
+            params = mapOf("source" to sourceType.toString(), "sourceIds" to rawId),
+            auth = auth,
+        )
+        return data.bodianArray("result", "list").any { row ->
+            row.bodianLong("id", "sourceId")?.toString() == rawId && row.bodianBool("collect", "isCollect", "collected") == true
+        }
+    }
+
+    private suspend fun bodianCollectWrite(sourceType: Int, rawId: String, collect: Boolean, auth: BodianAuth) {
+        val rawLong = rawId.toLongOrNull() ?: error("波点收藏目标编号无效")
+        val uidLong = auth.uid.toLongOrNull() ?: error("波点音乐账号信息无效")
+        bodianApi.post(
+            path = "service/collect",
+            body = buildJsonObject {
+                put("source", sourceType)
+                put("sourceId", buildJsonArray { add(JsonPrimitive(rawLong)) })
+                put("op", if (collect) 1 else 2)
+                put("uid", uidLong)
+                put("token", auth.token)
+            },
+            auth = auth,
         )
     }
 
@@ -3827,6 +6882,23 @@ class PlatformAccountRepository @Inject constructor(
                 val logged = listOf("sessionid", "sessionid_ss", "sid_guard", "sid_tt", "uid_tt", "uid_tt_ss").any { !map[it].isNullOrBlank() }
                 PlatformSession(source, logged, logged, message = if (logged) "" else "请使用汽水音乐扫码登录")
             }
+            MusicSource.BODIAN -> {
+                val auth = parseBodianAuth(cookie)
+                if (auth != null) {
+                    PlatformSession(
+                        source = source,
+                        loggedIn = true,
+                        writeReady = true,
+                        userId = auth.uid,
+                        nickname = auth.nickname,
+                        avatarUrl = auth.avatarUrl,
+                        vipType = auth.vipType,
+                        vipKnown = auth.vipKnown,
+                    )
+                } else {
+                    PlatformSession(source, false, false, message = "请使用波点音乐扫码登录")
+                }
+            }
             else -> PlatformSession(source, false, false)
         }
     }
@@ -3841,13 +6913,26 @@ class PlatformAccountRepository @Inject constructor(
         return cookie
     }
 
-    private fun decryptCookie(prefs: Preferences, source: MusicSource): String =
-        prefs[keyFor(source)]?.let { runCatching { crypto.decrypt(it) }.getOrDefault("") }.orEmpty()
+    private val decryptedCookieCache = java.util.concurrent.ConcurrentHashMap<MusicSource, Pair<String, String>>()
+
+    private fun decryptCookie(prefs: Preferences, source: MusicSource): String {
+        val encrypted = prefs[keyFor(source)] ?: run {
+            decryptedCookieCache.remove(source)
+            return ""
+        }
+        decryptedCookieCache[source]?.takeIf { it.first == encrypted }?.let { return it.second }
+        val decrypted = runCatching { crypto.decrypt(encrypted) }.getOrDefault("")
+        if (decrypted.isNotEmpty()) {
+            decryptedCookieCache[source] = encrypted to decrypted
+        }
+        return decrypted
+    }
 
     private fun keyFor(source: MusicSource) = when (source) {
         MusicSource.QQ -> Keys.QQ
         MusicSource.KUGOU -> Keys.KUGOU
         MusicSource.QISHUI -> Keys.QISHUI
+        MusicSource.BODIAN -> Keys.BODIAN
         else -> error("Unsupported cookie source")
     }
 
@@ -3873,11 +6958,6 @@ class PlatformAccountRepository @Inject constructor(
             .removePrefix("o").trimStart('0').filter(Char::isDigit)
     }
 
-    private fun qqGtk(cookie: String): Long {
-        val values = cookieMap(cookie)
-        return qqGtkHash(values["p_skey"] ?: values["skey"].orEmpty())
-    }
-
     private fun qqCookieNickname(values: Map<String, String>, uin: String): String {
         val padded = uin.takeIf(String::isNotBlank)?.let { "0$it" }.orEmpty()
         val keys = listOf("ptnick_$uin", "ptnick_$padded", "ptnick", "nick", "nickname", "qq_nickname")
@@ -3899,14 +6979,6 @@ class PlatformAccountRepository @Inject constructor(
     private fun JsonObject.firstLong(vararg keys: String) = keys.firstNotNullOfOrNull { key ->
         this[key]?.jsonPrimitive?.longOrNull ?: text(key)?.toLongOrNull()
     }
-    private fun normalizeArtwork(value: String?): String = value.orEmpty().trim().replace("{size}", "500").let {
-        when {
-            it.startsWith("//") -> "https:$it"
-            it.startsWith("http://") -> "https://${it.removePrefix("http://")}"
-            else -> it
-        }
-    }
-
     private fun findFirstArray(element: JsonElement, keys: Set<String>): JsonArray {
         if (element is JsonObject) {
             keys.forEach { key -> (element[key] as? JsonArray)?.let { if (it.isNotEmpty()) return it } }
@@ -4007,8 +7079,7 @@ class PlatformAccountRepository @Inject constructor(
         }.ifEmpty { listOf("酷狗未返回业务状态码") }.joinToString(", ")
     }
 
-    private fun md5(value: String) = MessageDigest.getInstance("MD5").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
-    private fun stablePlatformId(value: String) = md5(value).take(15).toLong(16)
+
 
     private companion object {
         val JSON = "application/json; charset=utf-8".toMediaType()
@@ -4018,9 +7089,6 @@ class PlatformAccountRepository @Inject constructor(
             val encoded = Base64.getDecoder().decode(KUGOU_LITE_RSA_PUBLIC_KEY)
             KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(encoded))
         }
-        const val QISHUI_UA = "LunaPC/3.3.0(359450208)"
-        const val QQ_FAVORITES_ID = "profile:favorites"
-        const val QQ_DIR_PREFIX = "profile:dir:"
         const val KUGOU_CLOUD_PREFIX = "cloudlist:"
         const val PLAYLIST_CACHE_MS = 10 * 60_000L
         const val PLAYLIST_SONG_CACHE_MS = 10 * 60_000L
@@ -4030,18 +7098,29 @@ class PlatformAccountRepository @Inject constructor(
         const val KUGOU_ANDROID_UA = "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
         const val KUGOU_PC_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
         const val QQ_PC_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        const val QISHUI_PC_USER_AGENT = "LunaPC/3.7.0(452316191)"
+        private val SHANGHAI_ZONE = java.time.ZoneId.of("Asia/Shanghai")
     }
 }
 
 internal class PlatformSecretCrypto {
     private val alias = "songguo_platform_accounts_v1"
+    @Volatile
+    private var cachedKey: SecretKey? = null
+
     private fun key(): SecretKey {
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getKey(alias, null) as? SecretKey)?.let { return it }
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
-            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
-            generateKey()
+        cachedKey?.let { return it }
+        return synchronized(this) {
+            cachedKey?.let { return@synchronized it }
+            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val resolved = (store.getKey(alias, null) as? SecretKey)
+                ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
+                    init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
+                    generateKey()
+                }
+            cachedKey = resolved
+            resolved
         }
     }
     fun encrypt(value: String): String {

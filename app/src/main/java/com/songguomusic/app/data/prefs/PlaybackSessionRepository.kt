@@ -95,14 +95,28 @@ internal fun updateRecentSessions(previous: List<RecentSession>, session: Recent
 }
 
 /** Keep the portable recent JSON below the backup codec's 32 MiB per-field limit. */
-internal fun encodeRecentArchive(sessions: List<RecentSession>, json: Json, maxBytes: Int = 28 * 1024 * 1024): String {
+internal fun encodeRecentArchive(
+    sessions: List<RecentSession>,
+    json: Json,
+    maxBytes: Int = 28 * 1024 * 1024,
+    rowCache: MutableMap<RecentSession, Pair<String, Int>>? = null,
+): String {
     val firstBySource = sessions.indices.distinctBy { sessions[it].bucket().source }.toSet()
     val priority = firstBySource + sessions.indices
     val selected = mutableMapOf<Int, String>()
     var size = 4 // Array brackets and the backup string's quotes.
     for (index in priority) {
-        val row = json.encodeToString(RecentSession.serializer(), sessions[index])
-        val escapedBytes = row.encodeToByteArray().size + row.count { it == '"' || it == '\\' }
+        val entry = sessions[index]
+        val (row, escapedBytes) = rowCache?.get(entry) ?: run {
+            val encoded = json.encodeToString(RecentSession.serializer(), entry)
+            val estBytes = encoded.encodeToByteArray().size + encoded.count { it == '"' || it == '\\' }
+            (encoded to estBytes).also {
+                if (rowCache != null) {
+                    if (rowCache.size >= 80) rowCache.clear()
+                    rowCache[entry] = it
+                }
+            }
+        }
         val bytes = escapedBytes + if (selected.isEmpty()) 0 else 1
         if (bytes <= maxBytes - size) {
             selected[index] = row
@@ -157,6 +171,7 @@ class PlaybackSessionRepository internal constructor(
 
     private val sessionDecoder = PlaybackSessionDecoder(json)
     private val recentDecoder = RecentSessionDecoder(json)
+    private val recentRowJsonCache = LinkedHashMap<RecentSession, Pair<String, Int>>(64, 0.75f, true)
 
     private data class ProgressPersistCache(
         val committedRevision: String,
@@ -204,6 +219,7 @@ class PlaybackSessionRepository internal constructor(
     private suspend fun writeQueueUnlocked(
         snapshots: List<Song>, index: Int, source: String, positionMs: Long, playlistKey: String?,
         orderedHistoryDay: Boolean, accountOwner: String?, replayEpochDay: Long?,
+        recentSession: RecentSession? = null,
     ): Preferences =
         store.edit { prefs ->
             prefs[PlaybackSessionKeys.IDS] = snapshots.joinToString(",") { it.id.toString() }
@@ -221,6 +237,10 @@ class PlaybackSessionRepository internal constructor(
             // This commit alone is recoverable if the process stops before a
             // later progress checkpoint. A head for the previous queue cannot apply.
             prefs[PlaybackSessionKeys.REVISION] = UUID.randomUUID().toString()
+            if (recentSession != null) {
+                val list = updateRecentSessions(decodeRecent(prefs[PlaybackSessionKeys.RECENT].orEmpty()), recentSession)
+                prefs[PlaybackSessionKeys.RECENT] = encodeRecentArchive(list, json, rowCache = recentRowJsonCache)
+            }
         }.also { committed ->
             val committedRevision = committed[PlaybackSessionKeys.REVISION]
             val stableKeys = committed[PlaybackSessionKeys.STABLE_KEYS]
@@ -249,8 +269,7 @@ class PlaybackSessionRepository internal constructor(
         PlaybackSessionStorage.mutex.withLock {
             // The proof spans two jobs. Detach catalog lists even when their public type is read-only.
             val canonical = canonicalOnlineQueue(queue, detachCatalog = true)
-            val committed = writeOnlineQueueUnlocked(canonical)
-            recordSessionUnlocked(recent())
+            val committed = writeOnlineQueueUnlocked(canonical, recent())
             OnlineQueueCommit(
                 canonical, requireNotNull(committed[PlaybackSessionKeys.REVISION]),
                 requireNotNull(committed[PlaybackSessionKeys.IDS]), requireNotNull(committed[PlaybackSessionKeys.SONGS]),
@@ -261,10 +280,10 @@ class PlaybackSessionRepository internal constructor(
     internal suspend fun saveResolvedOnlineQueue(queue: Session, recent: () -> RecentSession, first: OnlineQueueCommit?) =
         PlaybackSessionStorage.mutex.withLock {
             val canonical = canonicalOnlineQueue(queue)
-            if (first == null || first.session != canonical || !currentOnlineQueueMatchesUnlocked(first)) {
-                writeOnlineQueueUnlocked(canonical)
+            if (first != null && first.session == canonical && currentOnlineQueueMatchesUnlocked(first)) {
+                return@withLock
             }
-            recordSessionUnlocked(recent())
+            writeOnlineQueueUnlocked(canonical, recent())
         }
 
     private fun canonicalOnlineQueue(queue: Session, detachCatalog: Boolean = false): Session = queue.copy(
@@ -281,9 +300,9 @@ class PlaybackSessionRepository internal constructor(
         },
     )
 
-    private suspend fun writeOnlineQueueUnlocked(queue: Session): Preferences = writeQueueUnlocked(
+    private suspend fun writeOnlineQueueUnlocked(queue: Session, recentSession: RecentSession? = null): Preferences = writeQueueUnlocked(
         queue.songs, queue.index, queue.source, queue.positionMs, queue.playlistKey, queue.orderedHistoryDay, queue.accountOwner,
-        queue.replayEpochDay,
+        queue.replayEpochDay, recentSession = recentSession,
     )
 
     private suspend fun currentOnlineQueueMatchesUnlocked(first: OnlineQueueCommit): Boolean {
@@ -305,8 +324,7 @@ class PlaybackSessionRepository internal constructor(
                 cold[PlaybackSessionKeys.ACCOUNT_OWNER] != session.accountOwner ||
                 cold[PlaybackSessionKeys.STARTUP_SONG] != first.startupSong) return false
             val effective = PlaybackSessionStorage.overlay(cold, progressStore.data.first())
-            return effective !== cold &&
-                effective[PlaybackSessionKeys.INDEX] == session.index &&
+            return effective[PlaybackSessionKeys.INDEX] == session.index &&
                 effective[PlaybackSessionKeys.POSITION] == session.positionMs &&
                 effective[PlaybackSessionKeys.STARTUP_SONG] == first.startupSong
         } catch (cancelled: CancellationException) {
@@ -436,7 +454,7 @@ class PlaybackSessionRepository internal constructor(
     private suspend fun recordSessionUnlocked(session: RecentSession) {
         store.edit { prefs ->
             val list = updateRecentSessions(decodeRecent(prefs[PlaybackSessionKeys.RECENT].orEmpty()), session)
-            prefs[PlaybackSessionKeys.RECENT] = encodeRecentArchive(list, json)
+            prefs[PlaybackSessionKeys.RECENT] = encodeRecentArchive(list, json, rowCache = recentRowJsonCache)
         }
         Unit
     }

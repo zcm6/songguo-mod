@@ -13,5 +13,5 @@ import kotlinx.coroutines.flow.stateIn
 /** One decoration subscription for the navigation host, independent of playback and page data. */
 @HiltViewModel
 class UiBackgroundViewModel @Inject constructor(repository: HomeBackgroundRepository) : ViewModel() {
-    val image: StateFlow<Uri?> = repository.image.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val image: StateFlow<Uri?> = repository.image.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
 }

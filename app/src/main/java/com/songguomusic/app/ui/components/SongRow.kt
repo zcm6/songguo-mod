@@ -94,7 +94,7 @@ fun SongRow(
                 modifier = Modifier.width(36.dp),
             )
         }
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f).padding(end = 8.dp)) {
             Text(
                 text = song.title,
                 modifier = Modifier.fillMaxWidth().songMetadataMarquee(),

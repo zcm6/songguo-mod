@@ -27,7 +27,15 @@ data class FavoriteSnapshot(
     val complete: Boolean = false,
     val updatedAtMs: Long = 0L,
 ) {
-    fun lookup(key: String): Boolean? = known[key] ?: if (complete) false else null
+    internal val qqBridges by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        FavoriteIdentityBridges().apply { known.keys.forEach(::observe) }
+    }
+    internal val qqFacts by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        QqFavoriteFacts(qqBridges).apply { known.forEach { (key, liked) -> add(key, liked) } }
+    }
+
+    fun lookup(key: String): Boolean? = if (key.startsWith("QQ:")) qqFacts.lookup(key, complete)
+        else known[key] ?: if (complete) false else null
 }
 
 @Singleton

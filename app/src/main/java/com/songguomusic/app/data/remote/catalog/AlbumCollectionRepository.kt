@@ -36,7 +36,7 @@ class AlbumCollectionRepository @Inject constructor(
 
     fun owner(source: MusicSource): Flow<String?> = when (source) {
         MusicSource.NETEASE -> netease.session.map { it?.profile?.userId?.toString() }
-        MusicSource.QQ, MusicSource.KUGOU -> platforms.session(source).map {
+        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platforms.session(source).map {
             it?.takeIf { session -> session.loggedIn }?.userId?.takeIf(String::isNotBlank)
         }
         else -> flowOf(null)
@@ -54,6 +54,13 @@ class AlbumCollectionRepository @Inject constructor(
             requireOwner(album.source, expectedOwner)
             val target = canonical(album, numericRequired = false)
             requireOwner(target.source, expectedOwner)
+            if (target.source != MusicSource.NETEASE) {
+                platforms.isAlbumCollectedDirectly(target, expectedOwner)?.let { direct ->
+                    requireOwner(target.source, expectedOwner)
+                    clearUnknown(album, target, expectedOwner)
+                    return direct
+                }
+            }
             var offset = 0
             val seen = mutableSetOf<Int>()
             while (true) {
@@ -113,7 +120,7 @@ class AlbumCollectionRepository @Inject constructor(
                     requireOwner(target.source, expectedOwner)
                     when (target.source) {
                         MusicSource.NETEASE -> netease.setAlbumCollected(target.id.toLong(), desired, expectedOwner)
-                        MusicSource.QQ, MusicSource.KUGOU -> platforms.setAlbumCollected(target, desired, expectedOwner)
+                        MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platforms.setAlbumCollected(target, desired, expectedOwner)
                         else -> error("该音源暂不支持专辑收藏")
                     }
                     requireOwner(target.source, expectedOwner)

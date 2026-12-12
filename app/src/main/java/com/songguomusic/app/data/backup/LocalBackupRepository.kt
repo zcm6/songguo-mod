@@ -80,8 +80,9 @@ class LocalBackupRepository @Inject constructor(
             buildMap {
                 for ((prefKey, value) in current.asMap()) {
                     val key = prefKey.name
-                    // Recommendations are disposable caches; incomplete OAuth handshakes are not sessions.
-                    if (key.endsWith("daily_songs_json") || key in EXCLUDED_KEYS) continue
+                    // Recommendations and cached profiles are disposable; incomplete OAuth handshakes are not sessions.
+                    if (key.endsWith("daily_songs_json") || key == "bodian_daily_songs_v2_json" ||
+                        key == "qishui_profile_encrypted_v1" || key in EXCLUDED_KEYS) continue
                     val raw: Any = when {
                         name == "netease_auth" && key == "cookie_ciphertext" -> {
                             val plain = (value as? String)?.takeIf(String::isNotBlank)?.let {
@@ -416,12 +417,16 @@ class LocalBackupRepository @Inject constructor(
             "listening_stats" to mapOf("listen_ms" to "long"),
             "mine_layout" to mapOf("accounts_expanded" to "boolean"),
             "recommendation_layout" to mapOf("home_hidden_modules_v1" to "string_set"),
-            "platform_accounts" to mapOf("kugou_concept_benefit_attempts" to "string_set"),
+            "platform_accounts" to mapOf(
+                "kugou_concept_benefit_attempts" to "string_set",
+                "bodian_daily_checkin_days" to "string_set",
+            ),
             "spotify_session" to mapOf("expires_at" to "long"),
         )
         val KNOWN_STRINGS = mapOf(
             "settings" to setOf(
                 "play_mode", "netease_playback_quality", "qq_playback_quality", "kugou_playback_quality",
+                "qishui_playback_quality", "bodian_playback_quality",
                 "listening_calendar_excluded_sources_v1", "player_menu_material_mode_v1",
                 "liquid_glass_configuration_v1", "animation_speed_v1", "emily_visual_settings_v1",
                 "home_background_image_v1", "home_background_source_v1", "home_background_crop_v1",
@@ -444,7 +449,7 @@ class LocalBackupRepository @Inject constructor(
             "platform_accounts" to setOf(
                 "qq_cookie_encrypted", "kugou_cookie_encrypted",
                 "kugou_standard_cookie_encrypted", "kugou_concept_cookie_encrypted",
-                "qishui_cookie_encrypted",
+                "qishui_cookie_encrypted", "bodian_cookie_encrypted",
             ),
             "spotify_session" to setOf("client_id", "access_token", "refresh_token", "pkce_verifier", "oauth_state"),
         )

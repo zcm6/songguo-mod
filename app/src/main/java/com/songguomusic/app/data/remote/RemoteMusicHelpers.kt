@@ -33,6 +33,8 @@ internal fun stripAudioFileExtension(value: String): String =
 data class PlaylistSongsSnapshot<M>(
     val accountId: String?,
     val value: Pair<M, List<Song>>?,
+    /** A complete account directory read can distinguish removal from a cache miss. */
+    val confirmedAbsentGeneration: String? = null,
 )
 
 /** Keeps page requests busy up to [parallelism], while retaining the server's page order. */

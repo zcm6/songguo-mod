@@ -49,6 +49,7 @@ internal class PlayerSurfaceSession(source: Rect?, cover: PlayerCoverTransition?
     // A picker can remain open while Full changes hosts. Its menu handoff must
     // continue controlling that same menu's visibility after the move.
     val moreMenuHandoff = mutableStateOf<SurfaceHandoff?>(null)
+    var backPreviewFraction by mutableFloatStateOf(0f)
     var immersiveButtonScale by mutableFloatStateOf(1f)
         private set
     private var immersiveButtonRebound: Job? = null

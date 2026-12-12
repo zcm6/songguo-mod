@@ -35,6 +35,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -236,8 +237,7 @@ internal fun PlaylistTopBarMorph(
                     SearchReturningBack(backAvailable, onBack,
                         Modifier.size(PageHeaderMetrics.TouchSize).align(Alignment.CenterStart))
                 }
-                Box(Modifier.fillMaxWidth().height(TopBarHeight).align(Alignment.CenterEnd)
-                    .armSurfaceVisualOnTouch(shell)) {
+                Box(Modifier.fillMaxWidth().height(TopBarHeight).align(Alignment.CenterEnd)) {
                     // Only the empty optical carrier changes measure. Text keeps native final metrics.
                     Box(Modifier.align(Alignment.CenterEnd).layout { measurable, constraints ->
                         val live = bounds()
@@ -347,6 +347,8 @@ internal fun PlaylistTopBarMorph(
                                     moreExpanded = true
                                 } },
                                     trackSource = false, modifier = Modifier.fillMaxSize()
+                                        // Capture the shared capsule on the menu button's own hit target.
+                                        .armSurfaceVisualOnTouch(shell)
                                         .semantics { contentDescription = "更多" }) { }
                             }
                             // This owner remains mounted while search opens and while its menu retires.
@@ -449,8 +451,9 @@ private fun TravelingPlaylistTitle(
 
     Layout(content = {
         Text(header.title.replace('\n', ' ').replace('\r', ' '),
-            modifier = if (settled) Modifier.songMetadataMarquee(enabled = marquee)
-                .testTag("playlist_collapsed_title") else Modifier,
+            modifier = Modifier.semantics { heading() }.then(
+                if (settled) Modifier.songMetadataMarquee(enabled = marquee).testTag("playlist_collapsed_title") else Modifier,
+            ),
             style = titleStyle,
             textAlign = if (settled) TextAlign.Start else TextAlign.Center,
             maxLines = 1,
@@ -476,7 +479,15 @@ private fun TravelingPlaylistTitle(
             val x = if (currentMotion.spatialMotionEnabled) {
                 (startX * (1f - horizontalSpring.value)).coerceIn(-reboundPx, rightLimit)
             } else scrollX
-            label.place(x.roundToInt(), y.roundToInt())
+            val xi = x.roundToInt()
+            val yi = y.roundToInt()
+            val dx = x - xi
+            val dy = y - yi
+            if (dx == 0f && dy == 0f) label.place(xi, yi)
+            else label.placeWithLayer(xi, yi) {
+                translationX = dx
+                translationY = dy
+            }
         }
     }
 }

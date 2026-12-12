@@ -225,7 +225,10 @@ class MusicPluginRepository @Inject constructor(
         }
         val url = value.text("url").orEmpty()
         require(url.toHttpUrlOrNull() != null) { "插件未返回可用的流媒体地址" }
-        val headers = value["headers"]?.jsonObject?.mapValues { it.value.jsonPrimitive.content }.orEmpty()
+        val headers = (value["headers"] as? JsonObject)
+            ?.mapNotNull { (key, item) -> (item as? JsonPrimitive)?.contentOrNull?.let { key to it } }
+            ?.toMap()
+            .orEmpty()
         val data = song.platformData.toMutableMap()
         value.text("type")?.let { data["pluginStreamType"] = it }
         value.text("actualSource")?.let { data["pluginActualSource"] = it }

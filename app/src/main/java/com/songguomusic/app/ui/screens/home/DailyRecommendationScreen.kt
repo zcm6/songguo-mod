@@ -40,6 +40,7 @@ import com.songguomusic.app.ui.theme.SongText as Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +68,9 @@ import androidx.lifecycle.viewModelScope
 import androidx.media3.common.Player
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.neteaseServiceId
+import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.data.remote.DailyRecommendationRefresh
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.NeteaseRecommendationRefresh
 import com.songguomusic.app.data.remote.PlatformAccountRepository
@@ -76,6 +80,7 @@ import com.songguomusic.app.data.remote.RemotePlaylist
 import com.songguomusic.app.data.remote.hasFreshNeteaseQualityCatalog
 import com.songguomusic.app.data.remote.withNeteaseAvailabilityFrom
 import com.songguomusic.app.player.PlayerController
+import com.songguomusic.app.player.resolvedQueueSong
 import com.songguomusic.app.player.collectionPlaybackStartIndex
 import com.songguomusic.app.ui.components.AccountPlaylistSongRow
 import com.songguomusic.app.ui.components.LocalSongDownloadRequest
@@ -83,6 +88,12 @@ import com.songguomusic.app.ui.components.PageCardMetrics
 import com.songguomusic.app.ui.components.paintOnlyRetiringScene
 import com.songguomusic.app.ui.components.NeteaseAddToPlaylistDialog
 import com.songguomusic.app.ui.components.PlatformAddToPlaylistDialog
+import com.songguomusic.app.ui.screens.catalog.CatalogSongFavorites
+import com.songguomusic.app.ui.screens.catalog.platformSongFavorites
+import com.songguomusic.app.ui.screens.player.PlayerPlaylistPicker
+import com.songguomusic.app.ui.screens.player.currentRow
+import com.songguomusic.app.ui.screens.player.playerPlaylistDirectory
+import com.songguomusic.app.ui.screens.player.writableForPlayerSong
 import com.songguomusic.app.ui.screens.playlist.PlaylistGlassLazyColumn
 import com.songguomusic.app.ui.screens.playlist.SongCollectionPagePullRefresh
 import com.songguomusic.app.ui.screens.playlist.SongCollectionRefresh
@@ -99,20 +110,27 @@ import com.songguomusic.app.ui.motion.LocalSongPlayerListScope
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.screens.playlist.PlaylistSongDivider
 import dagger.hilt.android.lifecycle.HiltViewModel
+import java.time.LocalDate
 import kotlin.math.roundToInt
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.channels.awaitClose
@@ -147,7 +165,7 @@ class DailyRecommendationViewModel @Inject constructor(
         NeteaseRecommendationCollection.valueOf(savedStateHandle.get<String>("collection").orEmpty())
     }.getOrDefault(NeteaseRecommendationCollection.DAILY) else NeteaseRecommendationCollection.DAILY
     val supportsBatchActions: Boolean = source == MusicSource.NETEASE ||
-        source == MusicSource.QQ || source == MusicSource.KUGOU
+        source == MusicSource.QQ || source == MusicSource.KUGOU || source == MusicSource.QISHUI || source == MusicSource.BODIAN
     private val initialNeteaseAccountId: String? = if (source == MusicSource.NETEASE) {
         neteaseAccountRepository.peekActiveAccountId()
     } else null
@@ -166,17 +184,13 @@ class DailyRecommendationViewModel @Inject constructor(
     val playbackRequestKey = MutableStateFlow<String?>(null)
     val favoritePendingKeys = MutableStateFlow<Set<String>>(emptySet())
     val notice = MutableStateFlow<String?>(null)
-    val neteaseLikedSongIds = neteaseAccountRepository.likedSongIds
-    val platformLikedKeys = platformAccountRepository.likedKeys
-    val writableNeteasePlaylists = MutableStateFlow<List<RemotePlaylist>>(emptyList())
-    val writablePlatformPlaylists = MutableStateFlow<List<PlatformPlaylist>>(emptyList())
-    val playlistsLoading = MutableStateFlow(false)
     val batchBusy = MutableStateFlow(false)
     val accountId = MutableStateFlow(initialNeteaseAccountId)
+    val qqDailyLoadError = MutableStateFlow<String?>(null)
+    private var qqDailyWindow: LocalDate? = null
     private var loadJob: Job? = null
     private var batchJob: Job? = null
     private var singleActionJob: Job? = null
-    private var playlistsJob: Job? = null
     private val favoriteJobs = mutableMapOf<String, Job>()
     private val playbackAvailability = mutableMapOf<String, Song>()
 
@@ -185,7 +199,7 @@ class DailyRecommendationViewModel @Inject constructor(
             MusicSource.NETEASE ->
                 neteaseAccountRepository.session
                     .map { it?.profile?.userId?.takeIf { id -> id > 0 }?.toString().orEmpty() }
-            MusicSource.QQ, MusicSource.KUGOU ->
+            MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN ->
                 platformAccountRepository.session(source)
                     .map { it?.takeIf { session -> session.loggedIn }?.userId.orEmpty() }
             else -> kotlinx.coroutines.flow.flowOf("")
@@ -200,32 +214,45 @@ class DailyRecommendationViewModel @Inject constructor(
                     accountId.value = null
                     loggedIn.value = false
                     clearSongs()
+                    qqDailyWindow = null
+                    qqDailyLoadError.value = null
                 }
-                writableNeteasePlaylists.value = emptyList()
-                writablePlatformPlaylists.value = emptyList()
-                val retiring = listOfNotNull(loadJob, batchJob, singleActionJob, playlistsJob) + favoriteJobs.values.toList()
+                val retiring = listOfNotNull(loadJob, batchJob, singleActionJob) + favoriteJobs.values.toList()
                 retiring.forEach { it.cancel() }
                 retiring.forEach { it.join() }
                 loadJob = null
                 batchJob = null
                 singleActionJob = null
-                playlistsJob = null
                 favoriteJobs.clear()
                 favoritePendingKeys.value = emptySet()
                 batchBusy.value = false
                 resolvingKey.value = null
                 playbackRequestKey.value = null
-                playlistsLoading.value = false
                 loading.value = source == MusicSource.NETEASE && activeAccount.isNotBlank() && !sameSeededAccount
                 refreshing.value = false
                 accountId.value = activeAccount.takeIf(String::isNotBlank)
                 loggedIn.value = activeAccount.isNotBlank()
                 if (loggedIn.value && source != MusicSource.NETEASE) load()
+                if (loggedIn.value && source == MusicSource.QQ) {
+                    platformAccountRepository.dailySongsPreview(source).collect { preview ->
+                        val current = preview.forAccountWindow(activeAccount, DailyRecommendationRefresh.currentWindowDate())
+                        if (current != null) {
+                            songs.value = current.songs
+                            qqDailyLoadError.value = null
+                        } else if (!loading.value || songs.value.isNotEmpty()) {
+                            clearSongs()
+                            if (qqDailyLoadError.value == null) qqDailyLoadError.value = "每日推荐已更新，请重新加载"
+                        }
+                    }
+                }
             }
         }
     }
 
     internal fun refresh() = load(forceRefresh = true)
+
+    internal fun qqDailyBadgeRows(rows: List<Song>): Flow<List<Song>> =
+        remoteMusicRepository.withQqPlaybackBadges(flowOf(rows))
 
     internal suspend fun checkNeteaseRecommendations(expectedAccountId: String) {
         // A pull already running can finish first. Its fresh result is reused below.
@@ -234,8 +261,24 @@ class DailyRecommendationViewModel @Inject constructor(
         if (accountId.value == expectedAccountId) load()
     }
 
+    internal suspend fun checkQqDailyWindow(owner: String) {
+        if (accountId.value != owner || qqDailyWindow == DailyRecommendationRefresh.currentWindowDate()) return
+        clearSongs()
+        qqDailyLoadError.value = null
+        loadJob?.cancelAndJoin()
+        batchJob?.join()
+        if (accountId.value == owner) load()
+    }
+
     private fun load(forceRefresh: Boolean = false) {
         if (!loggedIn.value || loadJob?.isActive == true || batchBusy.value) return
+        val owner = accountId.value
+        val window = if (source == MusicSource.QQ) DailyRecommendationRefresh.currentWindowDate() else null
+        if (window != null && window != qqDailyWindow) {
+            clearSongs()
+            qqDailyLoadError.value = null
+            qqDailyWindow = window
+        }
         loading.value = true
         refreshing.value = forceRefresh
         loadJob = viewModelScope.launch {
@@ -251,14 +294,30 @@ class DailyRecommendationViewModel @Inject constructor(
                     platformAccountRepository.loadDailySongs(source, forceRefresh, allowStaleOnFailure = !forceRefresh)
                 }
                 currentCoroutineContext().ensureActive()
-                val loadedKeys = loaded.mapTo(HashSet(), Song::stableKey)
+                val current = if (window != null) {
+                    if (owner != accountId.value || window != DailyRecommendationRefresh.currentWindowDate()) return@launch
+                    val preview = platformAccountRepository.dailySongsPreview(source).value.forAccountWindow(owner, window)
+                        ?: error("每日推荐已更新，请重新加载")
+                    qqDailyLoadError.value = null
+                    preview.songs
+                } else loaded
+                val loadedKeys = current.mapTo(HashSet(), Song::stableKey)
                 playbackAvailability.keys.retainAll(loadedKeys)
-                songs.value = loaded
+                songs.value = current
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                notice.value = error.message ?: "${collection.title}加载失败"
-                if (forceRefresh) AppNoticeCenter.post("刷新暂未完成，请稍后重试", failure = true)
+                if (window != null && owner == accountId.value) {
+                    val valid = platformAccountRepository.dailySongsPreview(source).value
+                        .forAccountWindow(owner, DailyRecommendationRefresh.currentWindowDate())
+                    songs.value = valid?.songs.orEmpty()
+                    val message = error.message ?: "每日推荐暂时不可用，请重新加载"
+                    qqDailyLoadError.value = message
+                    if (forceRefresh && songs.value.isNotEmpty()) AppNoticeCenter.post(message, failure = true)
+                } else if (source != MusicSource.QQ) {
+                    notice.value = error.message ?: "${collection.title}加载失败"
+                    if (forceRefresh) AppNoticeCenter.post("刷新暂未完成，请稍后重试", failure = true)
+                }
             } finally {
                 loading.value = false
                 refreshing.value = false
@@ -268,13 +327,30 @@ class DailyRecommendationViewModel @Inject constructor(
 
     internal suspend fun warmPlaybackTransport() = neteaseAccountRepository.warmPlaybackTransport()
 
-    fun playAll(onStarted: () -> Unit) {
-        val index = collectionPlaybackStartIndex(songs.value.size, playerController.playMode.value) ?: return
-        play(index, onStarted)
+    fun playAll(displayed: List<Song>, displayedOwner: String?, onStarted: () -> Unit) {
+        val count = if (source == MusicSource.QQ) displayed.size else songs.value.size
+        val index = collectionPlaybackStartIndex(count, playerController.playMode.value) ?: return
+        play(index, displayed, displayedOwner, onStarted)
     }
 
-    fun play(index: Int, onStarted: () -> Unit) {
-        playResolved(index, false, onStarted)
+    fun play(index: Int, displayed: List<Song>, displayedOwner: String?, onStarted: () -> Unit) {
+        if (source != MusicSource.QQ) {
+            playResolved(index, false, onStarted)
+            return
+        }
+        val selected = displayed.getOrNull(index) ?: return
+        val guard = playerController.captureHistoryPlaybackGuard()
+        launchSingle(selected, playback = true, expectedOwner = displayedOwner) { owner ->
+            val current = platformAccountRepository.dailySongsPreview(source).value
+            if (!current.matchesQqDailyBatch(owner, DailyRecommendationRefresh.currentWindowDate(), displayed)) {
+                AppNoticeCenter.post("每日推荐已更新，请重新点选歌曲", failure = true)
+                return@launchSingle
+            }
+            if (!playerController.isHistoryPlaybackGuardCurrent(guard)) return@launchSingle
+            if (playerController.playQqQueueSelection(displayed, index, "${source.displayName} · $DAILY_RECOMMENDATION_TITLE")) {
+                onStarted()
+            } else AppNoticeCenter.post("未能选中这首 QQ 音乐，请重试", failure = true)
+        }
     }
 
     fun playFromCd(index: Int, onPlaying: () -> Unit) {
@@ -284,21 +360,24 @@ class DailyRecommendationViewModel @Inject constructor(
     private fun playResolved(index: Int, confirmPlaying: Boolean, onStarted: () -> Unit) {
         val snapshot = songs.value.toList()
         val selected = snapshot.getOrNull(index) ?: return
+        val guard = playerController.captureHistoryPlaybackGuard()
         launchSingle(selected, playback = true) { owner ->
             playerController.warmTrackForPlayback(selected)
             val resolution = resolvePlayback(selected, owner)
             currentCoroutineContext().ensureActive()
             checkBatchOwner(owner)
             val playable = resolution.song
+            if (!playerController.isHistoryPlaybackGuardCurrent(guard)) return@launchSingle
             if (playable == null) {
                 notice.value = resolution.message ?: "这首歌暂时无法播放"
-            } else if (playable.stableKey != selected.stableKey) {
-                notice.value = "歌曲信息已变化，请重试"
             } else {
                 val listName = if (source == MusicSource.NETEASE) collection.title else "每日推荐"
-                playerController.playOnlineQueue(snapshot, index, playable, "${source.displayName}$listName")
+                if (!playerController.playOnlineQueue(snapshot, index, playable, "${source.displayName}$listName")) {
+                    notice.value = "歌曲信息已变化，请重试"
+                    return@launchSingle
+                }
                 resolution.message?.let { notice.value = it }
-                if (confirmPlaying && !awaitCdPlayback(playable.stableKey)) return@launchSingle
+                if (confirmPlaying && !awaitCdPlayback(selected.stableKey)) return@launchSingle
                 checkBatchOwner(owner)
                 onStarted()
             }
@@ -324,35 +403,88 @@ class DailyRecommendationViewModel @Inject constructor(
     }.first()
 
     fun playNext(song: Song) {
-        if (song.platformData["unplayable_reason"] != null) return
+        if (song.source != MusicSource.QQ && song.platformData["unplayable_reason"] != null) return
+        val guard = playerController.captureHistoryPlaybackGuard()
         launchSingle(song) { owner ->
             val resolution = resolvePlayback(song, owner)
             currentCoroutineContext().ensureActive()
             checkBatchOwner(owner)
-            resolution.song?.let {
-                playerController.playNext(it)
+            if (!playerController.isHistoryPlaybackGuardCurrent(guard)) return@launchSingle
+            resolution.song?.let { resolved ->
+                val next = resolvedQueueSong(song, resolved) ?: error("歌曲信息已变化，请重新选择")
+                playerController.playNext(next)
                 notice.value = "《${song.title}》已设为下一首"
             } ?: run { notice.value = resolution.message ?: "当前歌曲暂时无法播放" }
         }
     }
 
-    fun toggleFavorite(song: Song) {
-        if (song.source != source || !loggedIn.value || batchBusy.value || song.stableKey in favoritePendingKeys.value) return
-        val owner = accountId.value ?: return
-        val songKey = song.stableKey
-        // The account repositories publish optimistic hearts and roll back a failed mutation.
+    internal fun songFavorites(owner: String?): Flow<CatalogSongFavorites> = flow {
+        if (owner == null) {
+            emit(CatalogSongFavorites(source))
+            return@flow
+        }
+        if (source != MusicSource.NETEASE) {
+            emitAll(platformSongFavorites(source, platformAccountRepository.session(source),
+                platformAccountRepository.favoriteSnapshots, displayedOwner = owner) {
+                platformAccountRepository.restoreLiked(source)
+            })
+            return@flow
+        }
+        coroutineScope {
+            launch {
+                try {
+                    checkBatchOwner(owner)
+                    neteaseAccountRepository.refreshLikedSongs()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Confirmed rows stay visible after a failed background read.
+                }
+            }
+            val confirmed = CatalogSongFavorites(source, owner, neteaseLookup = neteaseAccountRepository::cachedLiked)
+            emitAll(neteaseAccountRepository.favoriteRevision.map { confirmed.copy(neteaseRevision = it) })
+        }
+    }
+
+    internal suspend fun prepareDailyHearts(rows: List<Song>, owner: String, generation: String) {
+        if (owner != accountId.value || source != MusicSource.QISHUI || favoritePendingKeys.value.isNotEmpty()) return
+        try {
+            platformAccountRepository.prepareQishuiDailyHearts(rows, owner, generation)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A tap can retry a failed read. Never turn an unknown row into an unliked one.
+        }
+    }
+
+    internal fun toggleFavorite(song: Song, displayed: CatalogSongFavorites) {
+        val owner = displayed.owner
+        if (displayed.source != source || (source == MusicSource.QISHUI && displayed.credentialGeneration.isNullOrBlank())) return
+        val songKey = song.platformRowKey()
+        if (owner == null || owner != accountId.value || song.source != source || !loggedIn.value ||
+            batchBusy.value || songKey in favoritePendingKeys.value) return
         favoritePendingKeys.value += songKey
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
                 checkBatchOwner(owner)
                 if (song.source == MusicSource.NETEASE) {
-                    val liked = song.id in neteaseLikedSongIds.value
-                    check(neteaseAccountRepository.setSongLikedConfirmed(song.id, !liked, song, expectedOwner = owner))
+                    val id = song.neteaseServiceId() ?: error("这首歌缺少网易云歌曲 ID")
+                    neteaseAccountRepository.restoreLikedSongs()
+                    val liked = neteaseAccountRepository.cachedLiked(id, owner) ?: run {
+                        neteaseAccountRepository.refreshLikedSongs(forceRefresh = true)
+                        neteaseAccountRepository.cachedLiked(id, owner)
+                    } ?: error("未能确认这首歌的红心状态，请重试")
+                    checkBatchOwner(owner)
+                    check(neteaseAccountRepository.setSongLikedConfirmed(id, !liked, song, expectedOwner = owner)) {
+                        "网易云未确认红心操作"
+                    }
                     checkBatchOwner(owner)
                     notice.value = if (liked) "已从网易云我喜欢移除" else "已添加到网易云我喜欢"
                 } else {
-                    val key = song.stableKey
-                    val nowLiked = platformAccountRepository.toggleLiked(song, key in platformLikedKeys.value, expectedOwner = owner)
+                    val nowLiked = platformAccountRepository.toggleFavoriteFromUi(
+                        song, expectedOwner = owner, expectedCredentialGeneration = displayed.credentialGeneration,
+                        displayedLiked = displayed.lookup(song),
+                    )
                     checkBatchOwner(owner)
                     notice.value = if (nowLiked) "已添加到${song.source.displayName}我喜欢" else "已从${song.source.displayName}我喜欢移除"
                 }
@@ -364,7 +496,7 @@ class DailyRecommendationViewModel @Inject constructor(
                 AppNoticeCenter.post("账号已变化，收藏操作已停止", failure = true)
             } catch (error: Exception) {
                 notice.value = error.message ?: "收藏未完成，请重试"
-                AppNoticeCenter.post("收藏未完成，请重试", failure = true)
+                AppNoticeCenter.postFailure("收藏未完成，请重试", error)
             } finally {
                 if (favoriteJobs[songKey] === currentCoroutineContext()[Job]) {
                     favoriteJobs.remove(songKey)
@@ -392,56 +524,46 @@ class DailyRecommendationViewModel @Inject constructor(
         return resolution
     }
 
-    fun loadWritablePlaylists(song: Song) = loadWritablePlaylistsForSource(song.source, accountId.value)
+    private fun pickerOwners(expectedOwner: String) = accountId.map { it?.takeIf { owner -> owner == expectedOwner } }
 
-    internal fun loadWritableBatchPlaylists(batch: DailyRecommendationBatch) {
-        if (batch.source != source || batch.accountId != accountId.value || batch.collection != collection) return
-        loadWritablePlaylistsForSource(batch.source, batch.accountId)
+    internal fun writableNeteasePlaylists(expectedOwner: String, refreshes: Flow<Unit>) = playerPlaylistDirectory(
+        pickerOwners(expectedOwner), refreshes, "账号已变化，请重新打开歌单列表",
+    ) { owner, force ->
+        checkBatchOwner(owner)
+        val rows = neteaseAccountRepository.loadPlaylists(forceRefresh = force, allowStaleOnFailure = false)
+        checkBatchOwner(owner)
+        rows.filter(RemotePlaylist::owned)
     }
 
-    private fun loadWritablePlaylistsForSource(targetSource: MusicSource, owner: String?) {
-        if (targetSource != source || !loggedIn.value || owner == null || playlistsJob?.isActive == true) return
-        playlistsLoading.value = true
-        playlistsJob = viewModelScope.launch {
-            try {
-                checkBatchOwner(owner)
-                if (targetSource == MusicSource.NETEASE) {
-                    val playlists = neteaseAccountRepository.loadPlaylists().filter(RemotePlaylist::owned)
-                    checkBatchOwner(owner)
-                    writableNeteasePlaylists.value = playlists
-                } else {
-                    val playlists = platformAccountRepository.loadPlaylists(targetSource)
-                        .filter { it.source == source && it.writable }
-                    checkBatchOwner(owner)
-                    writablePlatformPlaylists.value = playlists
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: BatchAccountChanged) {
-                notice.value = "账号已变化，请重新打开歌单列表"
-            } catch (error: Exception) {
-                notice.value = error.message ?: "${targetSource.displayName}歌单加载失败"
-            } finally {
-                playlistsLoading.value = false
-            }
-        }
+    internal fun writablePlatformPlaylists(song: Song, expectedOwner: String, refreshes: Flow<Unit>) = playerPlaylistDirectory(
+        pickerOwners(expectedOwner), refreshes, "账号已变化，请重新打开歌单列表",
+    ) { owner, force ->
+        checkBatchOwner(owner)
+        val rows = platformAccountRepository.loadPlaylists(source, forceRefresh = force, allowStaleOnFailure = false)
+        checkBatchOwner(owner)
+        rows.filter { it.writableForPlayerSong(song) }
     }
 
-    fun addToNeteasePlaylist(target: RemotePlaylist, song: Song) {
-        if (!target.owned || writableNeteasePlaylists.value.none { it.id == target.id && it.owned }) return
-        launchSingle(song) { owner ->
-            checkBatchOwner(owner)
-            check(if (target.favorite) neteaseAccountRepository.setSongLikedConfirmed(song.id, true, song, expectedOwner = owner)
-            else neteaseAccountRepository.addSongToPlaylistConfirmed(target.id, song.id, song, expectedOwner = owner))
+    private suspend fun addNeteaseSong(target: RemotePlaylist, song: Song, owner: String) {
+        val id = song.neteaseServiceId() ?: error("这首歌缺少网易云歌曲 ID")
+        val confirmed = if (target.favorite) neteaseAccountRepository.setSongLikedConfirmed(id, true, song, expectedOwner = owner)
+            else neteaseAccountRepository.addSongToPlaylistConfirmed(target.id, id, song, expectedOwner = owner)
+        check(confirmed) { "网易云未确认收藏到歌单" }
+    }
+
+    internal fun addToNeteasePlaylist(target: RemotePlaylist, song: Song, displayedOwner: String) {
+        if (song.source != MusicSource.NETEASE || !target.owned) return
+        launchSingle(song, expectedOwner = displayedOwner) { owner ->
+            addNeteaseSong(target, song, owner)
             checkBatchOwner(owner)
             notice.value = "已收藏到《${target.name}》"
             AppNoticeCenter.post("已加入《${target.name}》")
         }
     }
 
-    fun addToPlatformPlaylist(target: PlatformPlaylist, song: Song) {
-        if (!validPlatformTarget(target)) return
-        launchSingle(song) { owner ->
+    internal fun addToPlatformPlaylist(target: PlatformPlaylist, song: Song, displayedOwner: String) {
+        if (!target.writableForPlayerSong(song)) return
+        launchSingle(song, expectedOwner = displayedOwner) { owner ->
             platformAccountRepository.addToPlaylist(target, song, expectedOwner = owner)
             checkBatchOwner(owner)
             notice.value = "已收藏到《${target.name}》"
@@ -449,11 +571,12 @@ class DailyRecommendationViewModel @Inject constructor(
         }
     }
 
-    private fun launchSingle(song: Song, playback: Boolean = false, operation: suspend (String) -> Unit) {
+    private fun launchSingle(song: Song, playback: Boolean = false, expectedOwner: String? = accountId.value,
+        operation: suspend (String) -> Unit) {
         if (song.source != source || !loggedIn.value || batchBusy.value || resolvingKey.value != null) return
-        val owner = accountId.value ?: return
+        val owner = expectedOwner?.takeIf { it == accountId.value } ?: return
         // Reserve synchronously so a second click cannot race the coroutine's first frame.
-        resolvingKey.value = song.stableKey
+        resolvingKey.value = song.platformRowKey()
         if (playback) playbackRequestKey.value = song.stableKey
         singleActionJob = viewModelScope.launch {
             try {
@@ -466,7 +589,7 @@ class DailyRecommendationViewModel @Inject constructor(
                 AppNoticeCenter.post("账号已变化，歌曲操作已停止", failure = true)
             } catch (error: Exception) {
                 notice.value = error.message ?: "歌曲操作未完成，请刷新后检查"
-                AppNoticeCenter.post("歌曲操作未完成，请重试", failure = true)
+                AppNoticeCenter.postFailure("歌曲操作未完成，请重试", error)
             } finally {
                 resolvingKey.value = null
                 if (playback) playbackRequestKey.value = null
@@ -474,13 +597,12 @@ class DailyRecommendationViewModel @Inject constructor(
         }
     }
 
-    internal fun captureBatch(selected: List<Song>): DailyRecommendationBatch? {
-        if (!supportsBatchActions || batchBusy.value || resolvingKey.value != null ||
+    internal fun captureBatch(selected: List<Song>, owner: String?): DailyRecommendationBatch? {
+        if (owner == null || owner != accountId.value || !supportsBatchActions || batchBusy.value || resolvingKey.value != null ||
             favoritePendingKeys.value.isNotEmpty() || !loggedIn.value) return null
-        val owner = accountId.value ?: return null
-        val keys = songs.value.mapTo(HashSet(), Song::stableKey)
-        val targets = selected.filter { it.source == source && it.stableKey in keys }
-            .distinctBy(Song::stableKey)
+        val currentRows = songs.value.associateBy(Song::platformRowKey)
+        val targets = selected.filter { it.source == source }.mapNotNull { currentRows[it.platformRowKey()] }
+            .distinctBy(Song::platformRowKey)
         return targets.takeIf { it.isNotEmpty() }?.let { DailyRecommendationBatch(it.toList(), source, owner, collection) }
     }
 
@@ -491,7 +613,7 @@ class DailyRecommendationViewModel @Inject constructor(
         if (accountId.value != expected || !loggedIn.value) throw BatchAccountChanged()
         val actualOwner = when (source) {
             MusicSource.NETEASE -> neteaseAccountRepository.session.first()?.profile?.userId?.toString()
-            MusicSource.QQ, MusicSource.KUGOU -> platformAccountRepository.session(source).first()
+            MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> platformAccountRepository.session(source).first()
                 ?.takeIf { it.loggedIn }?.userId
             else -> null
         }
@@ -549,25 +671,18 @@ class DailyRecommendationViewModel @Inject constructor(
 
     internal fun addBatchToPlaylist(target: RemotePlaylist, batch: DailyRecommendationBatch, onCompleted: () -> Unit) {
         if (source != MusicSource.NETEASE || !canStartBatch(batch)) return
-        if (!target.owned || writableNeteasePlaylists.value.none { it.id == target.id && it.owned && it.favorite == target.favorite }) {
+        if (!target.owned) {
             notice.value = "请选择当前账号可编辑的网易云歌单"
             return
         }
         collectBatch(batch, target.name, onCompleted) { song ->
-            if (target.favorite) neteaseAccountRepository.setSongLiked(song.id, true, song, expectedOwner = batch.accountId)
-            else neteaseAccountRepository.addSongToPlaylist(target.id, song.id, song, expectedOwner = batch.accountId)
+            addNeteaseSong(target, song, batch.accountId)
         }
     }
 
-    private fun validPlatformTarget(target: PlatformPlaylist): Boolean =
-        source != MusicSource.NETEASE && target.source == source && target.writable &&
-            writablePlatformPlaylists.value.any {
-                it.source == source && it.id == target.id && it.writable && it.favorite == target.favorite
-            }
-
     internal fun addBatchToPlaylist(target: PlatformPlaylist, batch: DailyRecommendationBatch, onCompleted: () -> Unit) {
         if (!canStartBatch(batch)) return
-        if (!validPlatformTarget(target)) {
+        if (!batch.songs.all { target.writableForPlayerSong(it) }) {
             notice.value = "请选择当前账号可编辑的${source.displayName}歌单"
             return
         }
@@ -644,19 +759,26 @@ fun DailyRecommendationScreen(
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
     val loggedIn by viewModel.loggedIn.collectAsStateWithLifecycle()
-    val songs by viewModel.songs.collectAsStateWithLifecycle()
+    val songs = viewModel.songs.collectAsStateWithLifecycle().value
     val loading by viewModel.loading.collectAsStateWithLifecycle()
     val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
+    val qqDailyLoadError by viewModel.qqDailyLoadError.collectAsStateWithLifecycle()
     val resolvingKey by viewModel.resolvingKey.collectAsStateWithLifecycle()
     val playbackRequestKey by viewModel.playbackRequestKey.collectAsStateWithLifecycle()
     val favoritePendingKeys by viewModel.favoritePendingKeys.collectAsStateWithLifecycle()
-    val neteaseLikedSongIds by viewModel.neteaseLikedSongIds.collectAsStateWithLifecycle()
-    val platformLikedKeys by viewModel.platformLikedKeys.collectAsStateWithLifecycle()
-    val writableNeteasePlaylists by viewModel.writableNeteasePlaylists.collectAsStateWithLifecycle()
-    val writablePlatformPlaylists by viewModel.writablePlatformPlaylists.collectAsStateWithLifecycle()
-    val playlistsLoading by viewModel.playlistsLoading.collectAsStateWithLifecycle()
     val batchBusy by viewModel.batchBusy.collectAsStateWithLifecycle()
-    val accountId by viewModel.accountId.collectAsStateWithLifecycle()
+    val accountId = viewModel.accountId.collectAsStateWithLifecycle().value
+    val badgeSongs = if (viewModel.source == MusicSource.QQ && accountId != null && songs.isNotEmpty()) {
+        key(viewModel, accountId, songs) {
+            val updates = remember { viewModel.qqDailyBadgeRows(songs) }
+            updates.collectAsStateWithLifecycle(initialValue = songs).value
+        }
+    } else songs
+    val favorites = key(viewModel, accountId) {
+        val states = remember { viewModel.songFavorites(accountId) }
+        states.collectAsStateWithLifecycle(initialValue = CatalogSongFavorites(viewModel.source)).value
+    }
+    val toggleFavorite: (Song) -> Unit = { song -> viewModel.toggleFavorite(song, favorites) }
     val batchAvailable = viewModel.supportsBatchActions
     val coverShelfEnabled = viewModel.source == MusicSource.NETEASE &&
         viewModel.collection == NeteaseRecommendationCollection.DAILY
@@ -669,19 +791,36 @@ fun DailyRecommendationScreen(
     val palette = animateListeningCardPalette(
         remember(playbackGlassColor) { deriveAmbientCollectionPalette(playbackGlassColor) },
     )
-    var addTarget by remember { mutableStateOf<Song?>(null) }
-    var addOwner by remember { mutableStateOf<String?>(null) }
+    var addTarget by remember(viewModel, accountId) { mutableStateOf<Song?>(null) }
     val addToPlaylist: (Song) -> Unit = { song ->
-        addTarget = song
-        addOwner = accountId
-        viewModel.loadWritablePlaylists(song)
+        if (accountId != null && accountId == viewModel.accountId.value && song.source == viewModel.source) addTarget = song
     }
-    var batchAddTarget by remember { mutableStateOf<DailyRecommendationBatch?>(null) }
+    var batchAddTarget by remember(viewModel, accountId) { mutableStateOf<DailyRecommendationBatch?>(null) }
     val selection = rememberPlaylistBatchSelection(songs,
         resetKey = "${viewModel.source}:${viewModel.collection}:$accountId")
     val refreshAvailable = loggedIn && !batchBusy && !selection.active && !cdMoreExpanded &&
         addTarget == null && batchAddTarget == null
     val activeAccount = accountId
+    val generation = favorites.credentialGeneration
+    if (viewModel.source == MusicSource.QISHUI && activeAccount != null && generation != null && songs.isNotEmpty()) {
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        LaunchedEffect(viewModel, lifecycle, activeAccount, generation, songs) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                viewModel.prepareDailyHearts(songs, activeAccount, generation)
+            }
+        }
+    }
+    if (viewModel.source == MusicSource.QQ && activeAccount != null && refreshAvailable) {
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        LaunchedEffect(viewModel, lifecycle, activeAccount) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (isActive) {
+                    viewModel.checkQqDailyWindow(activeAccount)
+                    delay(DailyRecommendationRefresh.millisUntilNextWindow())
+                }
+            }
+        }
+    }
     if (viewModel.source == MusicSource.NETEASE && activeAccount != null && refreshAvailable) {
         val lifecycle = LocalLifecycleOwner.current.lifecycle
         // NavHost resumes only the owning route. Retained surfaces remain idle.
@@ -699,7 +838,7 @@ fun DailyRecommendationScreen(
     }
     val visibleSongs = remember(songs) { songs.mapIndexed { index, song -> index to song } }
     val playAll = com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin {
-        viewModel.playAll(onOpenPlayer)
+        viewModel.playAll(songs, accountId, onOpenPlayer)
     }
     val leaveSelection = {
         // Read no last-composed busy flag: a just-started job must also accept this Back.
@@ -719,11 +858,6 @@ fun DailyRecommendationScreen(
             delay(460L)
             viewModel.warmPlaybackTransport()
         }
-    }
-    LaunchedEffect(accountId) {
-        addTarget = null
-        addOwner = null
-        batchAddTarget = null
     }
 
     val pageContent: @Composable (Boolean, Boolean, () -> Float) -> Unit = { displayShelf, ownsInput, swipeProgress ->
@@ -746,7 +880,7 @@ fun DailyRecommendationScreen(
     
                 if (!displayShelf) Box(Modifier.fillMaxWidth().playlistWallHeaderCollapseSpace(LocalPlaylistHeaderCollapse.current))
                 val dailyDownloadRequest = LocalSongDownloadRequest.current
-                if (batchAvailable && loggedIn && !displayShelf) PlaylistBatchBar(
+                if (batchAvailable && loggedIn && !displayShelf && (viewModel.source != MusicSource.QQ || songs.isNotEmpty())) PlaylistBatchBar(
                     selection = selection,
                     visibleSongs = visibleSongs,
                     countLabel = "${songs.size} 首",
@@ -755,15 +889,12 @@ fun DailyRecommendationScreen(
                     busy = batchBusy || resolvingKey != null || favoritePendingKeys.isNotEmpty(),
                     canRemove = false,
                     onPlayNext = {
-                        viewModel.captureBatch(selection.selectedSongs(songs))?.let {
+                        viewModel.captureBatch(selection.selectedSongs(songs), accountId)?.let {
                             viewModel.playNextBatch(it, selection::finish)
                         }
                     },
                     onCollect = {
-                        viewModel.captureBatch(selection.selectedSongs(songs))?.let {
-                            batchAddTarget = it
-                            viewModel.loadWritableBatchPlaylists(it)
-                        }
+                        batchAddTarget = viewModel.captureBatch(selection.selectedSongs(songs), accountId)
                     },
                     onDownload = if (viewModel.source == MusicSource.NETEASE && dailyDownloadRequest != null) {
                         {
@@ -800,7 +931,7 @@ fun DailyRecommendationScreen(
                         playBusy = playbackRequestKey != null,
                         favoritePendingKeys = favoritePendingKeys,
                         canStartPlayback = { viewModel.resolvingKey.value == null && !viewModel.batchBusy.value },
-                        likedSongIds = neteaseLikedSongIds,
+                        favoriteFor = favorites::lookup,
                         onPlay = { index ->
                             val requestedSong = songs.getOrNull(index)
                             if (requestedSong != null) {
@@ -810,7 +941,7 @@ fun DailyRecommendationScreen(
                                 }
                             }
                         },
-                        onToggleFavorite = viewModel::toggleFavorite,
+                        onToggleFavorite = toggleFavorite,
                         onShowList = { showSongList = true },
                         onPlayNext = viewModel::playNext,
                         onAddToPlaylist = addToPlaylist,
@@ -822,21 +953,23 @@ fun DailyRecommendationScreen(
                     else -> Box(Modifier.weight(1f).fillMaxWidth().padding(top = 8.dp)) {
                         RecommendationSongList(
                             songs = songs,
+                            badgeSongs = badgeSongs,
                             playerListScope = if (viewModel.source == MusicSource.NETEASE)
                                 "recommendation:${viewModel.source.name}:${viewModel.collection.name}"
                                 else "recommendation:${viewModel.source.name}",
                             title = if (batchAvailable) null else "今日歌曲",
+                            emptyMessage = if (viewModel.source == MusicSource.QQ) qqDailyLoadError ?: "QQ 音乐今天的每日推荐暂无曲目"
+                                else "这份推荐暂时不可用",
                             palette = palette,
                             resolvingKey = resolvingKey,
                             canStartPlayback = { viewModel.resolvingKey.value == null && !viewModel.batchBusy.value },
-                            neteaseLikedSongIds = neteaseLikedSongIds,
-                            platformLikedKeys = platformLikedKeys,
+                            favoriteFor = favorites::lookup,
                             refreshing = refreshing,
                             refreshEnabled = ownsInput && (refreshing || refreshAvailable && !loading),
                             onReload = viewModel::refresh,
-                            onPlay = { index -> viewModel.play(index, onOpenPlayer) },
+                            onPlay = { index -> viewModel.play(index, songs, accountId, onOpenPlayer) },
                             onPlayNext = viewModel::playNext,
-                            onToggleFavorite = viewModel::toggleFavorite,
+                            onToggleFavorite = toggleFavorite,
                             onAddToPlaylist = addToPlaylist,
                             selection = selection.takeIf { batchAvailable },
                             batchBusy = batchBusy,
@@ -846,76 +979,26 @@ fun DailyRecommendationScreen(
             }
         }
     
-        if (ownsInput) {
-            batchAddTarget?.let { batch ->
-                if (batch.source == MusicSource.NETEASE) {
-                    NeteaseAddToPlaylistDialog(
-                        playlists = writableNeteasePlaylists,
-                        loading = playlistsLoading,
-                        onRefresh = { viewModel.loadWritableBatchPlaylists(batch) },
-                        onAddTo = { id ->
-                            writableNeteasePlaylists.firstOrNull { it.id == id }?.let {
-                                viewModel.addBatchToPlaylist(it, batch, selection::finish)
-                            }
-                            batchAddTarget = null
-                        },
-                        onDismiss = { batchAddTarget = null },
-                        song = null,
-                        glassColor = playbackGlassColor,
-                    )
-                } else {
-                    PlatformAddToPlaylistDialog(
-                        source = batch.source,
-                        playlists = writablePlatformPlaylists,
-                        loading = playlistsLoading,
-                        onRefresh = { viewModel.loadWritableBatchPlaylists(batch) },
-                        onAddTo = {
-                            viewModel.addBatchToPlaylist(it, batch, selection::finish)
-                            batchAddTarget = null
-                        },
-                        onDismiss = { batchAddTarget = null },
-                        song = null,
-                        glassColor = playbackGlassColor,
-                    )
-                }
-            }
-    
-            addTarget?.let { target ->
-                if (target.source == MusicSource.NETEASE) {
-                    NeteaseAddToPlaylistDialog(
-                        playlists = writableNeteasePlaylists,
-                        loading = playlistsLoading,
-                        onRefresh = { viewModel.loadWritablePlaylists(target) },
-                        onAddTo = { id ->
-                            writableNeteasePlaylists.firstOrNull { it.id == id }
-                                ?.let { if (addOwner == viewModel.accountId.value) viewModel.addToNeteasePlaylist(it, target) }
-                            addTarget = null
-                        },
-                        onDismiss = { addTarget = null },
-                        song = target,
-                        glassColor = playbackGlassColor,
-                    )
-                } else {
-                    PlatformAddToPlaylistDialog(
-                        source = target.source,
-                        playlists = writablePlatformPlaylists,
-                        loading = playlistsLoading,
-                        onAddTo = {
-                            if (addOwner == viewModel.accountId.value) viewModel.addToPlatformPlaylist(it, target)
-                            addTarget = null
-                        },
-                        onRefresh = { viewModel.loadWritablePlaylists(target) },
-                        onDismiss = { addTarget = null },
-                        song = target,
-                        glassColor = playbackGlassColor,
-                    )
+        val batch = batchAddTarget
+        val pickerSong = addTarget ?: batch?.songs?.firstOrNull()
+        if (ownsInput && accountId != null && pickerSong != null && (batch == null || batch.accountId == accountId)) {
+            key(viewModel, accountId, pickerSong.platformRowKey(), batch) {
+                DailyPlaylistDialog(viewModel, pickerSong, accountId, batch, playbackGlassColor, selection::finish) {
+                    addTarget = null
+                    batchAddTarget = null
                 }
             }
         }
     }
+    val focusedShelfIndex by remember(songs) {
+        derivedStateOf {
+            if (songs.isEmpty()) 0
+            else clampDailyCoverShelfPosition(shelfPosition.floatValue, songs.size).roundToInt().coerceIn(songs.indices)
+        }
+    }
     val pageScene: @Composable (Boolean, Boolean, () -> Float) -> Unit = { displayShelf, ownsInput, swipeProgress ->
         if (displayShelf && shelfAvailable) DailyCoverShelfScene(
-            song = songs[clampDailyCoverShelfPosition(shelfPosition.floatValue, songs.size).roundToInt().coerceIn(songs.indices)],
+            song = songs[focusedShelfIndex.coerceIn(songs.indices)],
             fallbackColor = playbackGlassColor,
         ) {
             SongCollectionPagePullRefresh(
@@ -972,15 +1055,75 @@ fun DailyRecommendationScreen(
 }
 
 @Composable
+private fun DailyPlaylistDialog(
+    viewModel: DailyRecommendationViewModel,
+    song: Song,
+    owner: String,
+    batch: DailyRecommendationBatch?,
+    glassColor: Color,
+    onBatchCompleted: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val editorSong = song.takeIf { batch == null }
+    if (song.source == MusicSource.NETEASE) {
+        PlayerPlaylistPicker({ viewModel.writableNeteasePlaylists(owner, it) }) { directory, refresh, current ->
+            NeteaseAddToPlaylistDialog(
+                playlists = directory.rows,
+                loading = directory.loading,
+                onAddTo = { id ->
+                    val target = directory.currentRow(current(), id) { it.id }
+                    if (target != null && directory.owner == owner) {
+                        if (batch == null) viewModel.addToNeteasePlaylist(target, song, owner)
+                        else viewModel.addBatchToPlaylist(target, batch, onBatchCompleted)
+                    }
+                    onDismiss()
+                },
+                onRefresh = refresh,
+                allowCreate = directory.owner == owner,
+                expectedOwner = owner,
+                onDismiss = onDismiss,
+                song = editorSong,
+                glassColor = glassColor,
+                errorMessage = directory.errorMessage,
+            )
+        }
+    } else {
+        PlayerPlaylistPicker({ viewModel.writablePlatformPlaylists(song, owner, it) }) { directory, refresh, current ->
+            PlatformAddToPlaylistDialog(
+                source = song.source,
+                playlists = directory.rows,
+                loading = directory.loading,
+                onAddTo = { playlist ->
+                    val target = directory.currentRow(current(), playlist.id) { it.id }
+                    if (target != null && directory.owner == owner) {
+                        if (batch == null) viewModel.addToPlatformPlaylist(target, song, owner)
+                        else viewModel.addBatchToPlaylist(target, batch, onBatchCompleted)
+                    }
+                    onDismiss()
+                },
+                onRefresh = refresh,
+                allowCreate = directory.owner == owner,
+                expectedOwner = owner,
+                onDismiss = onDismiss,
+                song = editorSong,
+                glassColor = glassColor,
+                errorMessage = directory.errorMessage,
+            )
+        }
+    }
+}
+
+@Composable
 private fun RecommendationSongList(
     songs: List<Song>,
+    badgeSongs: List<Song>,
     playerListScope: String,
     title: String?,
+    emptyMessage: String,
     palette: ListeningCardPalette,
     resolvingKey: String?,
     canStartPlayback: () -> Boolean,
-    neteaseLikedSongIds: Set<Long>,
-    platformLikedKeys: Set<String>,
+    favoriteFor: (Song) -> Boolean?,
     refreshing: Boolean,
     refreshEnabled: Boolean,
     onReload: () -> Unit,
@@ -1006,7 +1149,7 @@ private fun RecommendationSongList(
                     ) {
                         Icon(Icons.Filled.CloudOff, contentDescription = null)
                         Spacer(Modifier.height(8.dp))
-                        Text("这份推荐暂时不可用")
+                        Text(emptyMessage)
                         Button(onClick = onReload, enabled = refreshEnabled && !refreshing,
                             modifier = Modifier.padding(top = 12.dp)) {
                             Text("重新加载")
@@ -1028,15 +1171,13 @@ private fun RecommendationSongList(
                     Spacer(Modifier.height(8.dp))
                 }
                 itemsIndexed(songs, key = { index, _ -> rowKeys[index] }, contentType = { _, _ -> "daily_song" }) { index, song ->
-                    val isFavorite = if (song.source == MusicSource.NETEASE) {
-                        song.id in neteaseLikedSongIds
-                    } else {
-                        song.stableKey in platformLikedKeys
-                    }
+                    val isFavorite = favoriteFor(song)
                     val row: @Composable () -> Unit = { AccountPlaylistSongRow(
                         song = song,
-                        isFavorite = isFavorite,
-                        busy = resolvingKey == song.stableKey || batchBusy,
+                        vipBadgeSong = badgeSongs[index],
+                        isFavorite = isFavorite == true,
+                        favoriteStatusKnown = isFavorite != null,
+                        busy = resolvingKey == song.platformRowKey() || batchBusy,
                         selectionMode = selection?.active == true,
                         onLongPress = if (selection != null) {
                             {

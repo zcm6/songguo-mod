@@ -14,6 +14,13 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -197,6 +204,7 @@ enum class PlatformQrLoginType(val source: MusicSource, val kugouEdition: KugouC
     KUGOU(MusicSource.KUGOU, KugouClientEdition.STANDARD),
     KUGOU_CONCEPT(MusicSource.KUGOU, KugouClientEdition.CONCEPT),
     QISHUI(MusicSource.QISHUI),
+    BODIAN(MusicSource.BODIAN),
 }
 
 data class PlatformQrLoginTicket(
@@ -212,16 +220,17 @@ sealed interface PlatformQrLoginResult {
     data object Scanned : PlatformQrLoginResult
     data class Success(val session: PlatformSession) : PlatformQrLoginResult
     data object Expired : PlatformQrLoginResult
-    data class Failed(val message: String) : PlatformQrLoginResult
+    data class Failed(val message: String, val retryable: Boolean = true) : PlatformQrLoginResult
 }
 
 /** Direct QR protocols used by the official QQ/WeChat and Kugou login clients. */
 @Singleton
-class PlatformQrLoginRepository @Inject constructor(
+class PlatformQrLoginRepository @Inject internal constructor(
     private val client: OkHttpClient,
     private val json: Json,
     private val accounts: PlatformAccountRepository,
     private val qishuiPassport: QishuiPassportWebRuntime,
+    private val bodianApi: BodianApiClient,
 ) {
     private sealed interface Pending {
         data class Qq(
@@ -230,12 +239,24 @@ class PlatformQrLoginRepository @Inject constructor(
         ) : Pending
         data class Wechat(val uuid: String, val state: String) : Pending
         data class Kugou(val key: String, val edition: KugouClientEdition, val cookies: MutableMap<String, String>) : Pending
-        data class Qishui(
+        class Qishui(
             val token: String,
+            val isFrontier: Boolean,
             val cookies: MutableMap<String, String>,
+            val verification: QishuiVerificationStep,
+            var confirmedSession: Boolean = false,
+            @Volatile var everScanned: Boolean = false,
+            @Volatile var cooldownUntilMs: Long = 0L,
+        ) : Pending
+        data class Bodian(
+            val qrCode: String,
+            val devId: String,
         ) : Pending
     }
 
+    private val passportMutex = Mutex()
+    private val verificationPrompt = MutableStateFlow<QishuiVerificationPrompt?>(null)
+    internal val qishuiVerification = verificationPrompt.asStateFlow()
     private val pending = ConcurrentHashMap<String, Pending>()
 
     suspend fun create(type: PlatformQrLoginType): PlatformQrLoginTicket = withContext(Dispatchers.IO) {
@@ -243,7 +264,11 @@ class PlatformQrLoginRepository @Inject constructor(
             PlatformQrLoginType.QQ -> createQq()
             PlatformQrLoginType.QQ_WECHAT -> createWechat()
             PlatformQrLoginType.KUGOU, PlatformQrLoginType.KUGOU_CONCEPT -> createKugou(type)
-            PlatformQrLoginType.QISHUI -> createQishui()
+            PlatformQrLoginType.QISHUI -> passportMutex.withLock {
+                pending.entries.removeIf { it.value is Pending.Qishui }
+                createQishui()
+            }
+            PlatformQrLoginType.BODIAN -> createBodian()
         }
     }
 
@@ -256,7 +281,10 @@ class PlatformQrLoginRepository @Inject constructor(
             is Pending.Qq -> checkQq(ticket, state)
             is Pending.Wechat -> checkWechat(ticket, state)
             is Pending.Kugou -> checkKugou(ticket, state)
-            is Pending.Qishui -> checkQishui(ticket, state)
+            is Pending.Qishui -> passportMutex.withLock {
+                if (pending[ticket.id] !== state) PlatformQrLoginResult.Expired else checkQishui(ticket, state)
+            }
+            is Pending.Bodian -> checkBodian(ticket, state)
         }
     }
 
@@ -315,11 +343,14 @@ class PlatformQrLoginRepository @Inject constructor(
                 "66" -> PlatformQrLoginResult.Waiting
                 "67" -> PlatformQrLoginResult.Scanned
                 "0" -> {
-                    runCatching { completeQqConnectLogin(ticket, values[2], state.cookies.toMutableMap()) }
-                        .getOrElse { error ->
-                            pending.remove(ticket.id)
-                            PlatformQrLoginResult.Failed(error.message ?: "QQ 音乐授权票据交换失败，请刷新二维码重试")
-                        }
+                    try {
+                        completeQqConnectLogin(ticket, values[2], state.cookies.toMutableMap())
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        pending.remove(ticket.id)
+                        PlatformQrLoginResult.Failed(error.message ?: "QQ 音乐授权票据交换失败，请刷新二维码重试")
+                    }
                 }
                 else -> PlatformQrLoginResult.Failed(values[4].ifBlank { "QQ 登录失败（${values[0]}）" })
             }
@@ -429,6 +460,8 @@ class PlatformQrLoginRepository @Inject constructor(
                     }
                     return saveQq(ticket, cookies)
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 lastError = error.message ?: lastError
             }
@@ -499,7 +532,7 @@ class PlatformQrLoginRepository @Inject constructor(
                 .header("User-Agent", DESKTOP_UA).header("Referer", QQ_WX_REDIRECT)
                 .header("Origin", "https://y.qq.com").header("Accept", "*/*")
                 .header("Cookie", "login_type=2").build()
-            runCatching {
+            try {
                 client.newCall(request).execute().use { response ->
                     check(response.isSuccessful) { "HTTP ${response.code}" }
                     val cookies = responseCookies(response.request.url, response.headers.values("Set-Cookie")).toMutableMap()
@@ -512,7 +545,11 @@ class PlatformQrLoginRepository @Inject constructor(
                     qqLoginDataCookies(data, loginType = "2").forEach { (key, value) -> cookies[key] = value }
                     return saveQq(ticket, cookies)
                 }
-            }.onFailure { lastError = it.message ?: lastError }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                lastError = error.message ?: lastError
+            }
         }
         return PlatformQrLoginResult.Failed(lastError)
     }
@@ -583,10 +620,43 @@ class PlatformQrLoginRepository @Inject constructor(
         }
     }
 
-    /** Official Qishui Passport QR flow, signed by the isolated Chromium security runtime. */
+    // passportMutex keeps the original Passport session and this UI request together.
+    private suspend fun qishuiRequest(
+        method: String,
+        pathname: String,
+        params: Map<String, String> = emptyMap(),
+        form: Map<String, String>? = null,
+        ticket: PlatformQrLoginTicket? = null,
+        state: Pending.Qishui? = null,
+        step: QishuiVerificationStep,
+    ): QishuiPassportWebResponse {
+        return step.run(
+            query = params,
+            form = form,
+            current = { ticket == null || (pending[ticket.id] === state && System.currentTimeMillis() < ticket.expiresAt) },
+            send = { query, fields -> qishuiPassport.request(method, pathname, query, fields) },
+            parse = { responseJson(it, "汽水登录") },
+            verify = { challenge ->
+                val prompt = qishuiPassport.verificationPrompt(challenge)
+                val remaining = ticket?.let { it.expiresAt - System.currentTimeMillis() } ?: QISHUI_VERIFY_TIMEOUT_MS
+                verificationPrompt.value = prompt
+                try {
+                    withTimeoutOrNull(remaining) { prompt.await() }
+                        ?: throw QishuiVerificationException("汽水安全验证已超时，请重新获取二维码")
+                } finally {
+                    verificationPrompt.compareAndSet(prompt, null)
+                    prompt.cancel()
+                }
+            },
+        )
+    }
+
+    // Use one official Passport browser session from creation through confirmation.
     private suspend fun createQishui(): PlatformQrLoginTicket {
-        qishuiPassport.clearSessionCookies()
-        val response = qishuiPassport.request(
+        val step = QishuiVerificationStep()
+        qishuiPassport.beginQrLogin(step.trace)
+        val response = qishuiRequest(
+            step = step,
             method = "GET",
             pathname = "/passport/web/get_qrcode/",
             params = linkedMapOf(
@@ -597,20 +667,20 @@ class PlatformQrLoginRepository @Inject constructor(
         )
         val root = responseJson(response.body, "汽水登录")
         val data = root["data"] as? JsonObject ?: root
-        val errorCode = data.int("error_code") ?: 0
-        check(errorCode == 0) {
-            data.text("description") ?: root.text("message") ?: "汽水二维码创建失败（$errorCode）"
-        }
-        val token = data.text("token").orEmpty()
-        check(token.isNotBlank()) { "汽水二维码缺少登录令牌" }
-        val scanUrl = qishuiScanUrl(data.text("qrcode_index_url").orEmpty(), token)
-        val cookies = mutableMapOf<String, String>().apply { mergeCookieHeader(this, response.cookieHeader) }
+        val errorCode = data.int("error_code") ?: root.int("error_code") ?: 0
+        check(errorCode == 0) { "汽水二维码创建失败（$errorCode）" }
+        val pollToken = data.text("token").orEmpty()
+        check(pollToken.isNotBlank()) { "汽水二维码缺少确认凭据" }
+        val scanUrl = qishuiScanUrl(data.text("qrcode_index_url").orEmpty(), pollToken)
+        val frontier = parseQishuiFrontierFlag(data)
+        Log.i(LOGIN_LOG_TAG, "Qishui QR created browser=true dedicated=true frontier=$frontier")
+        currentCoroutineContext().ensureActive()
         return ticket(
             PlatformQrLoginType.QISHUI,
-            Pending.Qishui(token, cookies),
+            Pending.Qishui(token = pollToken, isFrontier = frontier, cookies = linkedMapOf(), verification = step),
             image = null,
             content = scanUrl,
-            life = 5 * 60_000L,
+            life = 4 * 60_000L,
         )
     }
 
@@ -618,46 +688,202 @@ class PlatformQrLoginRepository @Inject constructor(
         ticket: PlatformQrLoginTicket,
         state: Pending.Qishui,
     ): PlatformQrLoginResult {
-        val response = qishuiPassport.request(
+        // A confirmed QR may be single-use. If profile verification was interrupted,
+        // retry verification on this ticket without consuming the QR again.
+        if (state.confirmedSession) return finishQishui(ticket, state)
+        val now = System.currentTimeMillis()
+        if (now < state.cooldownUntilMs) {
+            return if (state.everScanned) PlatformQrLoginResult.Scanned else PlatformQrLoginResult.Waiting
+        }
+        val form = linkedMapOf(
+            "need_logo" to "false",
+            "need_short_url" to "false",
+            "is_frontier" to state.isFrontier.toString(),
+            "token" to state.token,
+            "is_new_login" to "1",
+            "next" to QISHUI_API_BASE,
+        )
+        val response = qishuiRequest(
+            step = state.verification,
             method = "POST",
             pathname = "/passport/web/check_qrconnect/",
-            form = linkedMapOf(
-                "need_logo" to "false",
-                "need_short_url" to "false",
-                "is_frontier" to "true",
-                "token" to state.token,
-                "is_new_login" to "1",
-                "next" to QISHUI_API_BASE,
-            ),
+            form = form,
+            ticket = ticket,
+            state = state,
         )
+        currentCoroutineContext().ensureActive()
+        if (pending[ticket.id] !== state) return PlatformQrLoginResult.Expired
         val root = responseJson(response.body, "汽水登录")
         val data = root["data"] as? JsonObject ?: root
         mergeCookieHeader(state.cookies, response.cookieHeader)
         mergeCookieHeader(state.cookies, data.text("session_cookie").orEmpty())
 
-        val errorCode = data.int("error_code") ?: 0
+        val errorCode = data.int("error_code") ?: root.int("error_code") ?: 0
         val status = data.text("status").orEmpty().lowercase()
-        val hasSession = QISHUI_SESSION_COOKIE_NAMES.any { !state.cookies[it].isNullOrBlank() }
+        val confirmed = qishuiPassportConfirmed(data)
+        val stage = when {
+            confirmed -> "confirmed"
+            status in setOf("2", "scanned") -> "scanned"
+            else -> "waiting"
+        }
+        Log.i(LOGIN_LOG_TAG, "Qishui QR stage=$stage code=$errorCode")
+        var hasSession = QISHUI_SESSION_COOKIE_NAMES.any { !state.cookies[it].isNullOrBlank() }
         return when {
-            errorCode == 2 || status in setOf("expired", "timeout") -> expired(ticket)
-            errorCode == 7 -> PlatformQrLoginResult.Failed("汽水登录安全校验暂时限流，正在等待后自动重试")
-            errorCode == 2046 -> PlatformQrLoginResult.Failed("账号需要额外安全验证，请先在汽水音乐中完成确认，再刷新二维码")
-            errorCode != 0 -> PlatformQrLoginResult.Failed(
-                data.text("description") ?: root.text("message") ?: "汽水登录失败（$errorCode）",
-            )
-            hasSession || status in setOf("3", "confirmed", "success") -> {
+            errorCode == 2 || status in setOf("expired", "timeout", "5") -> expired(ticket)
+            errorCode == 7 && !confirmed -> {
+                // Temporary rate-limit: cool down 5 seconds without failing or skipping the confirmation window.
+                state.cooldownUntilMs = System.currentTimeMillis() + QISHUI_RATE_LIMIT_COOLDOWN_MS
+                if (state.everScanned) PlatformQrLoginResult.Scanned else PlatformQrLoginResult.Waiting
+            }
+            errorCode != 0 && !(errorCode == 7 && confirmed && hasSession) ->
+                PlatformQrLoginResult.Failed("汽水扫码确认失败（$errorCode），请刷新二维码", retryable = false)
+            confirmed -> {
+                if (!hasSession) {
+                    val redirectUrl = data.text("redirect_url").orEmpty()
+                    if (isSafeQishuiRedirectUrl(redirectUrl)) {
+                        followQishuiRedirectForCookies(redirectUrl, state.cookies)
+                        hasSession = QISHUI_SESSION_COOKIE_NAMES.any { !state.cookies[it].isNullOrBlank() }
+                    }
+                }
                 if (!hasSession) {
                     PlatformQrLoginResult.Failed("汽水授权完成，但未返回账号会话，请刷新二维码重试")
                 } else {
-                    val session = accounts.saveWebCookies(
-                        MusicSource.QISHUI,
-                        listOf(joinCookies(state.cookies)),
-                    )
-                    pending.remove(ticket.id)
-                    PlatformQrLoginResult.Success(session)
+                    state.confirmedSession = true
+                    finishQishui(ticket, state)
                 }
             }
-            status in setOf("2", "scanned") -> PlatformQrLoginResult.Scanned
+            status in setOf("2", "scanned") -> {
+                state.everScanned = true
+                PlatformQrLoginResult.Scanned
+            }
+            else -> PlatformQrLoginResult.Waiting
+        }
+    }
+
+    private suspend fun finishQishui(ticket: PlatformQrLoginTicket, state: Pending.Qishui): PlatformQrLoginResult {
+        val session = accounts.saveVerifiedQishuiQrCookies(joinCookies(state.cookies)) {
+            pending[ticket.id] === state && System.currentTimeMillis() < ticket.expiresAt
+        }
+        pending.remove(ticket.id)
+        return PlatformQrLoginResult.Success(session)
+    }
+
+    private fun followQishuiRedirectForCookies(
+        initialUrl: String,
+        cookies: MutableMap<String, String>,
+    ) {
+        val noRedirectClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
+        var currentUrl = initialUrl
+        repeat(3) {
+            if (!isSafeQishuiRedirectUrl(currentUrl) || currentUrl.toHttpUrl().host != "api.qishui.com") return
+            val request = Request.Builder()
+                .url(currentUrl)
+                .header("User-Agent", QISHUI_PASSPORT_UA)
+                .header("Accept", "text/html,application/json,*/*")
+                .apply {
+                    val cookieHeader = joinCookies(cookies)
+                    if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader)
+                }
+                .get()
+                .build()
+            runCatching {
+                noRedirectClient.newCall(request).execute().use { response ->
+                    cookies.putAll(responseCookies(response.request.url, response.headers("Set-Cookie")))
+                    val location = response.header("Location")?.trim().orEmpty()
+                    if (response.code in 300..399 && location.isNotBlank()) {
+                        currentUrl = response.request.url.resolve(location)?.toString().orEmpty()
+                    } else {
+                        currentUrl = ""
+                    }
+                }
+            }.onFailure {
+                return
+            }
+            if (currentUrl.isBlank() || QISHUI_SESSION_COOKIE_NAMES.any { !cookies[it].isNullOrBlank() }) return
+        }
+    }
+
+    private suspend fun createBodian(): PlatformQrLoginTicket {
+        val devId = generateBodianDeviceId()
+        val data = bodianApi.get("ucenter/login/qrCode", deviceIdOverride = devId)
+        val qrCode = data.bodianText("qrCode")
+        check(qrCode.isNotBlank()) { "波点音乐二维码获取失败" }
+        return ticket(
+            type = PlatformQrLoginType.BODIAN,
+            state = Pending.Bodian(qrCode = qrCode, devId = devId),
+            image = null,
+            content = "$BODIAN_QR_URL_PREFIX$qrCode",
+            life = 3 * 60_000L,
+        )
+    }
+
+    private suspend fun checkBodian(ticket: PlatformQrLoginTicket, state: Pending.Bodian): PlatformQrLoginResult {
+        val statusData = bodianApi.get(
+            path = "ucenter/login/qrCodeStatus",
+            params = mapOf("qrCode" to state.qrCode),
+            deviceIdOverride = state.devId,
+        )
+        val status = statusData.bodianInt("status") ?: 0
+        return when (status) {
+            2 -> expired(ticket)
+            3 -> {
+                var loginData: JsonObject? = null
+                var lastError: Exception? = null
+                for (attempt in 0 until 3) {
+                    try {
+                        val candidate = bodianApi.post(
+                            path = "ucenter/users/login",
+                            body = buildJsonObject {
+                                put("authType", 10)
+                                put("qrCode", state.qrCode)
+                            },
+                            deviceIdOverride = state.devId,
+                        )
+                        val candidateUser = candidate.bodianObj("userInfo")
+                        val candidateUid = candidate.bodianLong("id")?.takeIf { it > 0L }?.toString()
+                            ?: candidateUser?.bodianLong("id")?.takeIf { it > 0L }?.toString()
+                            ?: ""
+                        if (candidateUid.isPositiveDigits() && candidate.bodianText("token").isNotBlank()) {
+                            loginData = candidate
+                            break
+                        }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        lastError = error
+                        if (error is BodianApiException && error.unavailable) break
+                    }
+                    if (attempt < 2) kotlinx.coroutines.delay(1_000L)
+                }
+                val confirmed = loginData ?: run {
+                    pending.remove(ticket.id)
+                    return PlatformQrLoginResult.Failed(lastError?.message ?: "波点音乐登录票据不完整，请刷新二维码重试")
+                }
+                val userInfo = confirmed.bodianObj("userInfo")
+                val uid = confirmed.bodianLong("id")?.takeIf { it > 0L }?.toString()
+                    ?: userInfo?.bodianLong("id")?.takeIf { it > 0L }?.toString()
+                    ?: ""
+                val token = confirmed.bodianText("token")
+                if (!uid.isPositiveDigits() || token.isBlank()) {
+                    pending.remove(ticket.id)
+                    return PlatformQrLoginResult.Failed("波点音乐登录票据不完整，请刷新二维码重试")
+                }
+                val nickname = userInfo?.bodianText("nickname")?.ifBlank { confirmed.bodianText("nickname") }.orEmpty()
+                val avatar = bodianArtworkUrl(
+                    userInfo?.bodianText("headImg")?.ifBlank { confirmed.bodianText("headImg") }.orEmpty(),
+                )
+                val auth = BodianAuth(
+                    uid = uid,
+                    token = token,
+                    devId = state.devId,
+                    nickname = nickname,
+                    avatarUrl = avatar,
+                )
+                val session = accounts.saveBodianQrSession(auth)
+                pending.remove(ticket.id)
+                PlatformQrLoginResult.Success(session)
+            }
+            // Bodian qrCodeStatus reports 1 while waiting for scan, 2 when expired, 3 when confirmed.
             else -> PlatformQrLoginResult.Waiting
         }
     }
@@ -819,6 +1045,10 @@ class PlatformQrLoginRepository @Inject constructor(
         const val KUGOU_WEB_SIGN = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
         const val KUGOU_UA = "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
         const val QISHUI_API_BASE = "https://api.qishui.com"
+        const val QISHUI_PASSPORT_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+                "SodaMusic/3.2.1 Chrome/136.0.7103.59 Electron/36.4.0 Safari/537.36"
+        const val QISHUI_RATE_LIMIT_COOLDOWN_MS = 5_000L
         val QISHUI_SESSION_COOKIE_NAMES = setOf("sessionid", "sessionid_ss", "sid_guard", "sid_tt")
         val COOKIE_ATTRIBUTES = setOf("path", "domain", "expires", "max-age", "samesite", "secure", "httponly")
         const val KUGOU_CHARS = "1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -826,15 +1056,37 @@ class PlatformQrLoginRepository @Inject constructor(
     }
 }
 
+internal fun isSafeQishuiRedirectUrl(raw: String): Boolean {
+    val parsed = raw.trim().toHttpUrlOrNull() ?: return false
+    if (!parsed.isHttps || parsed.port != 443 || parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return false
+    val host = parsed.host.lowercase()
+    return host == "qishui.com" || host.endsWith(".qishui.com") ||
+        host == "douyin.com" || host.endsWith(".douyin.com")
+}
+
+internal fun parseQishuiFrontierFlag(data: JsonObject): Boolean {
+    val raw = (data["is_frontier"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
+    return raw == "true" || raw == "1"
+}
+
+internal fun qishuiPassportConfirmed(data: JsonObject): Boolean {
+    fun field(name: String) = (data[name] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()
+    return field("logged_in") in setOf("true", "1") || field("status") in setOf("3", "confirmed", "success")
+}
+
+// The SDK landing page and the native app use different routes. Never put the generic
+// browser URL into a QR intended for the Qishui scanner, or use a foreign URL's ticket.
 internal fun qishuiScanUrl(indexUrl: String, fallbackToken: String): String {
-    val token = indexUrl.toHttpUrlOrNull()?.queryParameter("token")
-        ?.takeIf(String::isNotBlank)
-        ?: fallbackToken.trim()
-    require(token.isNotBlank()) { "汽水二维码缺少 token" }
-    return "https://bff-pc.qishui.com/light/invoke/scan_login".toHttpUrl().newBuilder()
+    val index = indexUrl.trim().takeIf(::isSafeQishuiRedirectUrl)?.toHttpUrlOrNull()
+    val native = "https://bff-pc.qishui.com/light/invoke/scan_login".toHttpUrl()
+    val scanToken = index?.queryParameterValues("token")?.singleOrNull()?.takeIf { it.isNotBlank() }
+    if (index != null && index.host == native.host && index.encodedPath == native.encodedPath &&
+        scanToken != null && index.fragment == null) return index.toString()
+    val token = scanToken ?: fallbackToken.trim()
+    require(token.isNotBlank()) { "汽水二维码缺少扫码凭据" }
+    return native.newBuilder()
         .addQueryParameter("token", token)
         .addQueryParameter("os", "Windows")
         .addQueryParameter("computer_name", "SONG")
-        .build()
-        .toString()
+        .build().toString()
 }

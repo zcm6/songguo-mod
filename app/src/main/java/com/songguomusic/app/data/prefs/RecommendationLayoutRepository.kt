@@ -24,7 +24,7 @@ internal val Context.recommendationLayoutStore: DataStore<Preferences> by
         produceMigrations = { listOf(ListeningCurveLayoutMigration) },
     )
 
-enum class RecommendationProvider { NETEASE, NETEASE_RADAR, QQ, KUGOU }
+enum class RecommendationProvider { NETEASE, NETEASE_RADAR, QQ, KUGOU, QISHUI, BODIAN }
 
 private val providerOrderKey = stringPreferencesKey("provider_order")
 private val homeModuleOrderKey = stringPreferencesKey("home_module_order_v1")

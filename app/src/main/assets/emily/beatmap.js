@@ -392,11 +392,14 @@ async function analyzeAudioBeats(audioUrl, durationSec, token, options) {
     var DecodeCtx = window.AudioContext || window.webkitAudioContext;
     var dc = preparedDecodeContext || new DecodeCtx();
     var buffer = await new Promise(function (resolve, reject) {
-      dc.decodeAudioData(ab, resolve, reject);
+      // Modern WebView also rejects the returned Promise when invoking the error
+      // callback. Observe both paths from one decode, including on retired tracks.
+      var decoding = dc.decodeAudioData(ab, resolve, reject);
+      if (decoding && typeof decoding.then === 'function') decoding.then(resolve, reject);
     }).catch(function (e) { console.warn('decode failed:', e); return null; });
     emilyClosePreparedBeatDecode(dc);preparedDecodeContext = null;
+    if (token !== beatMapToken) return null;
     if (!buffer) { hideBeatChip(); return null; }
-    if (token !== beatMapToken) { hideBeatChip(); return null; }
 
     var musicTempoBeats = [];
     var musicTempoGridStep = 0;

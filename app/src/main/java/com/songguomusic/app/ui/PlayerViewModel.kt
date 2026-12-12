@@ -6,6 +6,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.util.UnstableApi
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.data.model.neteaseServiceId
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.AccountWriteTarget
@@ -15,8 +17,10 @@ import com.songguomusic.app.data.repository.LyricsRepository
 import com.songguomusic.app.data.repository.PlaylistRepository
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.PlatformAccountRepository
+import com.songguomusic.app.data.remote.PlatformSession
 import com.songguomusic.app.data.plugins.MusicPluginRepository
 import com.songguomusic.app.player.PlayerController
+import com.songguomusic.app.player.systemSongIsFavorite
 import com.songguomusic.app.ui.components.AppNoticeCenter
 import com.songguomusic.app.util.loadArtworkStageTint
 import com.songguomusic.app.util.LastArtworkTint
@@ -26,6 +30,8 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.SharingStarted
@@ -37,14 +43,102 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
+
+internal data class QueueSongFavorite(val owner: String?, val credentialGeneration: String?, val liked: Boolean?)
+
+internal data class QueueFavoriteFrame(private val rows: Map<String, QueueSongFavorite>) {
+    val known: Map<String, Boolean> = buildMap {
+        for ((key, row) in rows) row.liked?.let { put(key, it) }
+    }
+    operator fun get(song: Song): QueueSongFavorite? = rows[song.platformRowKey()]
+
+    companion object { val Empty = QueueFavoriteFrame(emptyMap()) }
+}
+
+private val favoriteSessionSources = listOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN)
+
+internal fun queueFavoriteStates(
+    songs: Flow<List<Song>>, localIds: Flow<Set<Long>>, netease: NeteaseAccountRepository, platform: PlatformAccountRepository,
+    includePending: Boolean = true,
+): Flow<QueueFavoriteFrame> {
+    val sessions = combine(favoriteSessionSources.map { source ->
+        platform.session(source).map { source to it?.takeIf(PlatformSession::loggedIn) }
+    }) { it.toMap() }
+    val neteaseOwner = combine(netease.session.map { it?.profile?.userId?.toString() }.distinctUntilChanged(),
+        netease.favoriteRevision) { owner, _ -> owner }
+    val platformStates = combine(platform.favoriteSnapshots, platform.likedKeys, platform.pluginFavoriteRevision) {
+        snapshots, legacyKeys, _ -> snapshots to legacyKeys
+    }
+    return combine(songs, localIds, sessions, neteaseOwner, platformStates) { queue, local, accounts, owner, (snapshots, legacyKeys) ->
+        QueueFavoriteFrame(queue.associate { song ->
+            val state = when (song.source) {
+                MusicSource.LOCAL -> QueueSongFavorite(null, null, song.id in local)
+                MusicSource.NETEASE -> {
+                    val id = song.neteaseServiceId()
+                    QueueSongFavorite(owner, null, if (owner != null && id != null) netease.cachedLiked(id, owner) else null)
+                }
+                MusicSource.PLUGIN -> {
+                    val pluginOwner = platform.pluginSongAccountOwner(song)
+                    val liked = pluginOwner?.let { platform.cachedLiked(song) }
+                    QueueSongFavorite(pluginOwner, null, liked.takeIf { platform.pluginSongAccountOwner(song) == pluginOwner })
+                }
+                MusicSource.SPOTIFY -> QueueSongFavorite(null, null, systemSongIsFavorite(song, local, emptySet(), legacyKeys))
+                MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN -> {
+                    val account = accounts[song.source]
+                    val user = account?.userId?.takeIf(String::isNotBlank)
+                    QueueSongFavorite(user, account?.credentialGeneration?.takeIf(String::isNotBlank), snapshots[song.source]?.lookup(song, user, includePending))
+                }
+            }
+            song.platformRowKey() to state
+        })
+    }.distinctUntilChanged().flowOn(Dispatchers.Default)
+}
+
+internal suspend fun toggleDisplayedFavorite(
+    song: Song, displayed: QueueSongFavorite, playlist: PlaylistRepository, netease: NeteaseAccountRepository,
+    platform: PlatformAccountRepository,
+): String {
+    val sourceName = song.favoriteSourceName()
+    return when (song.source.accountWriteTarget) {
+        AccountWriteTarget.LOCAL_DATABASE -> {
+            playlist.toggleFavorite(song.id)
+            "本地红心已更新"
+        }
+        AccountWriteTarget.NETEASE_ACCOUNT -> {
+            val id = checkNotNull(song.neteaseServiceId()) { "缺少有效的网易云歌曲 ID" }
+            val owner = checkNotNull(displayed.owner) { "请先登录$sourceName" }
+            check(netease.session.first()?.profile?.userId?.toString() == owner) { "网易云账号已切换，请重试" }
+            netease.restoreLikedSongs()
+            val liked = netease.cachedLiked(id, owner) ?: run {
+                netease.refreshLikedSongs()
+                checkNotNull(netease.cachedLiked(id, owner)) { "未能读取网易云红心状态" }
+            }
+            check(netease.setSongLikedConfirmed(id, !liked, song, expectedOwner = owner))
+            favoriteResult(sourceName, !liked)
+        }
+        AccountWriteTarget.SOURCE_ACCOUNT -> {
+            when (song.source) {
+                MusicSource.PLUGIN -> check(displayed.owner != null && displayed.owner == platform.pluginSongAccountOwner(song)) {
+                    "插件或账号已变化，请重新读取"
+                }
+                MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN -> check(!displayed.owner.isNullOrBlank()) { "请先登录$sourceName" }
+                MusicSource.QISHUI -> check(displayed.owner != null || displayed.credentialGeneration != null) { "请先登录$sourceName" }
+                else -> Unit
+            }
+            val updated = platform.toggleFavoriteFromUi(song, displayed.owner, displayed.credentialGeneration, displayed.liked)
+            favoriteResult(sourceName, updated)
+        }
+    }
+}
 
 /** AppRoot 层使用的播放状态载体（MiniPlayer 等） */
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
@@ -67,6 +161,7 @@ class PlayerViewModel @Inject constructor(
     val positionMs = controller.positionMs
     val durationMs = controller.durationMs
     val queue = controller.queue
+    internal val currentQueuePosition = controller.currentQueuePosition
     internal val playbackPrefetchNeighbors = controller.playbackPrefetchNeighbors
     internal val neighborPrefetchCount = settingsRepository.neighborPrefetchCount
     internal suspend fun prefetchNeighborAudio(song: Song): Boolean = controller.prefetchNeighborAudio(song)
@@ -87,33 +182,26 @@ class PlayerViewModel @Inject constructor(
     val playbackQualityPreferences = controller.playbackQualityPreferences
     val qualitySwitching = controller.qualitySwitching
 
-    // The ordinary player and its queue use one local-favorites observer; online sources keep
-    // their separate account-owned identities. This does not change the immersive ViewModel.
-    private val localFavoriteIds = playlistRepository.favoriteIdsForUi
-        .shareIn(viewModelScope, SharingStarted.Eagerly, replay = 1)
-
-    val isFavorite: StateFlow<Boolean> =
-        combine(controller.currentSong, localFavoriteIds, neteaseAccountRepository.likedSongIds, platformAccountRepository.likedKeys) { song, local, remote, platform ->
-            song != null && when (song.source) {
-                MusicSource.LOCAL -> song.id in local
-                MusicSource.NETEASE -> song.id in remote
-                else -> song.stableKey in platform
-            }
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
-
-    val favoriteKeys: StateFlow<Set<String>> = combine(localFavoriteIds, neteaseAccountRepository.likedSongIds, platformAccountRepository.likedKeys, controller.queue) { local, remote, platform, queue ->
-        queue.asSequence()
-            .filter { song ->
-                when (song.source) {
-                    MusicSource.LOCAL -> song.id in local
-                    MusicSource.NETEASE -> song.id in remote
-                    else -> song.stableKey in platform
-                }
-            }
-            .map { it.stableKey }
-            .toSet()
+    private val favoriteAccounts = favoriteSessionSources.associateWith { source ->
+        platformAccountRepository.session(source).map { it?.takeIf(PlatformSession::loggedIn) }
+            .distinctUntilChanged { old, new -> old?.userId == new?.userId && old?.credentialGeneration == new?.credentialGeneration }
+            .stateIn(viewModelScope, SharingStarted.Eagerly, null)
     }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptySet())
+
+    private val visibleFavoriteSongs = combine(controller.queue, controller.currentSong) { queue, current ->
+        if (current == null || current in queue) queue else queue + current
+    }.distinctUntilChanged()
+    internal val favoriteFrame = queueFavoriteStates(
+        visibleFavoriteSongs, playlistRepository.favoriteIdsForUi, neteaseAccountRepository, platformAccountRepository,
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), QueueFavoriteFrame.Empty)
+
+    private suspend fun restorePlatformFavorite(source: MusicSource) {
+        try {
+            platformAccountRepository.restoreLiked(source)
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+        }
+    }
 
     init {
         viewModelScope.launch {
@@ -122,22 +210,23 @@ class PlayerViewModel @Inject constructor(
                 if (account != null) runCatching { neteaseAccountRepository.refreshLikedSongs() }
             }
         }
-        listOf(MusicSource.QQ, MusicSource.KUGOU).forEach { source ->
+        favoriteSessionSources.forEach { source ->
             viewModelScope.launch {
-                platformAccountRepository.session(source).map { it?.takeIf { it.loggedIn }?.userId }
-                    .distinctUntilChanged().collectLatest { platformAccountRepository.restoreLiked(source) }
+                favoriteAccounts.getValue(source).collectLatest { restorePlatformFavorite(source) }
             }
         }
         viewModelScope.launch {
-            controller.currentSong.distinctUntilChanged { previous, next -> previous?.stableKey == next?.stableKey }
+            controller.currentSong.distinctUntilChanged { previous, next -> previous?.platformRowKey() == next?.platformRowKey() }
                 .flatMapLatest { current ->
-                    if (current?.source == MusicSource.PLUGIN) musicPlugins.accountChanges
+                    val accounts = favoriteAccounts[current?.source]
+                    if (accounts != null) accounts.map { if (it != null) current else null }
+                    else if (current?.source == MusicSource.PLUGIN) musicPlugins.accountChanges
                         .filter { it == current.pluginId }.map { current }.onStart { emit(current) }
                     else flowOf(current)
                 }
                 .collectLatest { current ->
                 if (current != null && current.source.accountWriteTarget == AccountWriteTarget.SOURCE_ACCOUNT) {
-                    platformAccountRepository.restoreLiked(current.source)
+                    restorePlatformFavorite(current.source)
                     // Fast skipping should not launch a cloud-favourite lookup for every transient
                     // queue item. Cached hearts are already visible while verification waits.
                     delay(700)
@@ -156,7 +245,7 @@ class PlayerViewModel @Inject constructor(
         // Missing metadata / a failed request must not flash the fallback hue between tracks.
         .filter { it.isNotEmpty() }
         .onEach { colors -> withContext(Dispatchers.IO) { lastArtworkTint.save(colors.first().toArgb()) } }
-        .stateIn(viewModelScope, SharingStarted.Eagerly,
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L),
             lastArtworkTint.read()?.let { listOf(Color(it)) } ?: emptyList())
 
     fun togglePlay() = controller.togglePlay()
@@ -173,59 +262,18 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    /** 队列行上的播放/暂停：当前曲且在播 → 暂停；否则跳到该曲播放 */
-    fun togglePlayAt(index: Int) {
-        val songAt = controller.queue.value.getOrNull(index) ?: return
-        val isCurrent = controller.currentSong.value?.stableKey == songAt.stableKey
-        if (isCurrent && controller.isPlaying.value) {
-            controller.togglePlay()
-        } else {
-            controller.playAt(index)
-        }
-    }
+    fun togglePlayAt(index: Int) = controller.togglePlayAt(index)
 
-    fun toggleFavorite() {
-        val current = controller.currentSong.value ?: return
-        toggleFavorite(current)
-    }
-
-    fun toggleFavorite(songId: Long) {
-        val song = controller.queue.value.firstOrNull { it.id == songId } ?: return
-        toggleFavorite(song)
-    }
-
-    fun toggleFavorite(song: Song) {
-        toggleFavorite(song, platformAccountRepository.pluginSongAccountOwner(song))
-    }
-
-    private fun toggleFavorite(song: Song, pluginOwner: String?) {
-        if (song.source == MusicSource.PLUGIN && pluginOwner == null) {
-            AppNoticeCenter.post("请先启用这首歌曲对应的音源", failure = true)
-            return
-        }
-        val songId = song.id
-        val sourceName = song.favoriteSourceName()
+    internal fun toggleFavorite(song: Song, displayed: QueueSongFavorite, requireCurrent: Boolean = false) {
         viewModelScope.launch {
             if (!controller.sessionMetadataReady.value) controller.sessionMetadataReady.first { it }
-            runCatching {
-                when (song.source.accountWriteTarget) {
-                    AccountWriteTarget.LOCAL_DATABASE -> {
-                        playlistRepository.toggleFavorite(songId)
-                        "本地红心已更新"
-                    }
-                    AccountWriteTarget.NETEASE_ACCOUNT -> {
-                        val liked = songId in neteaseAccountRepository.likedSongIds.value
-                        check(neteaseAccountRepository.setSongLikedConfirmed(songId, !liked, song))
-                        favoriteResult(sourceName, !liked)
-                    }
-                    AccountWriteTarget.SOURCE_ACCOUNT -> {
-                        val liked = song.stableKey in platformAccountRepository.likedKeys.value
-                        val updated = platformAccountRepository.toggleLiked(song, liked, expectedOwner = pluginOwner)
-                        favoriteResult(sourceName, updated)
-                    }
+            if (requireCurrent && controller.currentSong.value != song) return@launch
+            runCatching { toggleDisplayedFavorite(song, displayed, playlistRepository, neteaseAccountRepository, platformAccountRepository) }
+                .onSuccess { AppNoticeCenter.post(it) }
+                .onFailure { error ->
+                    if (error is CancellationException) throw error
+                    AppNoticeCenter.postFailure("${song.favoriteSourceName()}收藏操作未完成", error)
                 }
-            }.onSuccess { AppNoticeCenter.post(it) }
-                .onFailure { AppNoticeCenter.postFailure("${sourceName}收藏操作未完成", it) }
         }
     }
 

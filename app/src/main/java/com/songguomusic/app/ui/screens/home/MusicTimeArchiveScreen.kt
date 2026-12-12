@@ -64,6 +64,7 @@ fun MusicTimeArchiveScreen(
     historyViewModel: ListeningHistoryDetailViewModel = hiltViewModel(),
     isPageActive: Boolean = true,
     contentBottomPadding: Dp = 140.dp,
+    browseBottomPadding: (() -> Dp)? = null,
     onScrollAtTopChanged: (Boolean) -> Unit = {},
     ownsBack: Boolean = isPageActive,
 ) {
@@ -143,6 +144,7 @@ fun MusicTimeArchiveScreen(
         isPageActive = isPageActive,
         ownsBack = ownsBack,
         contentBottomPadding = contentBottomPadding,
+        browseBottomPadding = browseBottomPadding,
         onScrollAtTopChanged = onScrollAtTopChanged,
         listeningWallViewModel = listeningWall,
     )

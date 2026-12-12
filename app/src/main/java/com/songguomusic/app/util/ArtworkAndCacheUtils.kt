@@ -89,6 +89,10 @@ internal class SuspendingLruCache<K : Any, V : Any>(
 
     fun peek(key: K): V? = cached(key)
 
+    fun removeAll(predicate: (K) -> Boolean) {
+        synchronized(guard) { values.keys.removeAll(predicate) }
+    }
+
     fun put(key: K, value: V) {
         synchronized(guard) {
             values[key] = Value(value, nowMs())

@@ -44,6 +44,8 @@ import com.songguomusic.app.ui.glass.GlassRenderRole
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.theme.SongText as Text
 
+internal const val DAILY_RECOMMENDATION_TITLE = "每日推荐"
+
 private val RecommendationActionShape = RoundedCornerShape(percent = 50)
 internal val RecommendationHeaderHeight = 80.dp
 internal val RecommendationHorizontalPadding = PageCardMetrics.HorizontalPadding
@@ -73,6 +75,7 @@ internal fun DailyRecommendationHeader(
         val material = rememberSongChromeNavigationMaterial()
         val title = when (source) {
             MusicSource.NETEASE -> collection.title
+            MusicSource.QQ -> DAILY_RECOMMENDATION_TITLE
             MusicSource.KUGOU -> "酷狗音乐推荐"
             else -> "${source.displayName}推荐"
         }

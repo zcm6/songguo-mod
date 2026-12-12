@@ -72,6 +72,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import com.songguomusic.app.R
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -157,7 +159,7 @@ internal fun commentSortFeedForPage(
 fun NeteaseCommentsSheet(
     song: Song,
     comments: List<NeteaseSongComment>,
-    totalCount: Long,
+    totalCount: Long?,
     sort: NeteaseCommentSort,
     initialLoading: Boolean,
     loadingMore: Boolean,
@@ -167,15 +169,15 @@ fun NeteaseCommentsSheet(
     paginationErrorMessage: String?,
     replyThreads: Map<Long, NeteaseCommentRepliesUiState>,
     isLoggedIn: Boolean,
-    isFavorite: Boolean,
+    isFavorite: Boolean?,
     glassColor: Color,
     onDismiss: () -> Unit,
     onSortSelected: (NeteaseCommentSort) -> Unit,
     onLoadMore: () -> Unit,
-    onSendComment: (String, Long?, Long?) -> Unit,
+    onSendComment: ((String, Long?, Long?) -> Unit)?,
     onToggleLike: ((NeteaseSongComment) -> Unit)?,
-    onLoadReplies: (Long) -> Unit,
-    onLoadMoreReplies: (Long) -> Unit,
+    onLoadReplies: ((Long) -> Unit)?,
+    onLoadMoreReplies: ((Long) -> Unit)?,
     onToggleFavorite: () -> Unit,
     rasterizeRepliesBackdrop: Boolean = false,
     lazyVoicePlayer: Boolean = false,
@@ -375,7 +377,7 @@ fun NeteaseCommentsSheet(
 
     val submitDraft = {
         val content = draft.trim()
-        if (content.isNotEmpty() && isLoggedIn && !posting) {
+        if (content.isNotEmpty() && isLoggedIn && !posting && onSendComment != null) {
             submittedDraft = content
             submittedRevision = postedRevision
             onSendComment(
@@ -432,19 +434,21 @@ fun NeteaseCommentsSheet(
             glassColor = glassColor,
             onBackdrop = { repliesBackdrop = it },
             footer = { backdrop ->
-                CommentComposer(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    loggedIn = isLoggedIn,
-                    providerName = providerName,
-                    posting = posting,
-                    replyToNickname = replyTarget?.nickname,
-                    focusRequest = replyFocusRequest,
-                    glassColor = glassColor,
-                    backdrop = backdrop,
-                    onCancelReply = { replyTarget = null },
-                    onSend = submitDraft,
-                )
+                if (onSendComment != null) {
+                    CommentComposer(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        loggedIn = isLoggedIn,
+                        providerName = providerName,
+                        posting = posting,
+                        replyToNickname = replyTarget?.nickname,
+                        focusRequest = replyFocusRequest,
+                        glassColor = glassColor,
+                        backdrop = backdrop,
+                        onCancelReply = { replyTarget = null },
+                        onSend = submitDraft,
+                    )
+                }
             },
         ) {
             CommentSongHeader(
@@ -516,12 +520,12 @@ fun NeteaseCommentsSheet(
                             // owning a full-width footer. Keep only enough trailing space for
                             // the last row to scroll completely above the glass pill.
                             contentPadding = PaddingValues(
-                                bottom = commentComposerClearance(replyTarget != null),
+                                bottom = if (onSendComment == null) 12.dp else commentComposerClearance(replyTarget != null),
                             ),
                         ) {
                             itemsIndexed(
                                 items = feed.comments,
-                                key = { index, comment -> "${comment.id}:$index" },
+                                key = { index, comment -> comment.opaqueId?.let { "qq-row:$it" } ?: "${comment.id}:$index" },
                                 contentType = { _, _ -> "comment_row" },
                             ) { index, comment ->
                                 CommentRow(
@@ -537,10 +541,12 @@ fun NeteaseCommentsSheet(
                                             threadRootCommentId = comment.id,
                                         )
                                         replyFocusRequest += 1L
-                                    },
-                                    onOpenReplies = {
-                                        repliesTarget = comment
-                                        onLoadReplies(comment.id)
+                                    }.takeIf { onSendComment != null },
+                                    onOpenReplies = onLoadReplies?.let { loadReplies ->
+                                        {
+                                            repliesTarget = comment
+                                            loadReplies(comment.id)
+                                        }
                                     },
                                 )
                                 if (index < feed.comments.lastIndex) {
@@ -588,7 +594,7 @@ fun NeteaseCommentsSheet(
         }
     }
 
-    repliesTarget?.let { openedOwner ->
+    if (onLoadReplies != null) repliesTarget?.let { openedOwner ->
         // Voice URLs can resolve after the reply card has been opened. Always render the latest
         // root-comment snapshot instead of freezing the pre-resolution object in repliesTarget.
         val owner = latestReplySheetOwner(openedOwner, comments)
@@ -606,10 +612,10 @@ fun NeteaseCommentsSheet(
             isLoggedIn = isLoggedIn,
             providerName = providerName,
             onDismiss = { repliesTarget = null },
-            onLoadMore = { onLoadMoreReplies(owner.id) },
+            onLoadMore = { onLoadMoreReplies?.invoke(owner.id) },
             onRetry = { onLoadReplies(owner.id) },
             onSendReply = { content, targetCommentId ->
-                onSendComment(content, targetCommentId, owner.id)
+                onSendComment?.invoke(content, targetCommentId, owner.id)
             },
             ownerVoicePlaying = playingVoiceCommentId == owner.id && voiceIsPlaying,
             onToggleOwnerVoice = { voice -> toggleVoiceComment(owner.id, voice) },
@@ -746,7 +752,7 @@ internal fun latestReplySheetOwner(
 @Composable
 private fun CommentSongHeader(
     song: Song,
-    isFavorite: Boolean,
+    isFavorite: Boolean?,
     onToggleFavorite: () -> Unit,
 ) {
     val favoriteFeedback = rememberFavoriteCelebration(song.stableKey, isFavorite)
@@ -785,13 +791,21 @@ private fun CommentSongHeader(
         IconButton(onClick = { favoriteFeedback.toggle(isFavorite, onToggleFavorite) },
             modifier = Modifier.size(40.dp).testTag("comment_song_favorite")) {
             SoftLiquidIcon(
-                glyph = if (isFavorite) {
+                glyph = if (isFavorite == true) {
                     SoftLiquidGlyph.FAVORITE_FILLED
                 } else {
                     SoftLiquidGlyph.FAVORITE_OUTLINE
                 },
-                contentDescription = if (isFavorite) "取消收藏" else "收藏",
-                tint = if (isFavorite) SoftLiquidActiveTint else CommentsText.copy(alpha = 0.78f),
+                contentDescription = when (isFavorite) {
+                    true -> "取消收藏"
+                    false -> "收藏"
+                    null -> stringResource(R.string.favorite_unknown)
+                },
+                tint = when (isFavorite) {
+                    true -> SoftLiquidActiveTint
+                    false -> CommentsText.copy(alpha = .78f)
+                    null -> CommentsText.copy(alpha = .56f)
+                },
                 modifier = Modifier.size(22.dp).favoriteCelebration(favoriteFeedback),
             )
         }
@@ -800,7 +814,7 @@ private fun CommentSongHeader(
 
 @Composable
 private fun CommentsToolbar(
-    totalCount: Long,
+    totalCount: Long?,
     availableSorts: List<NeteaseCommentSort>,
     pageProgress: () -> Float,
     selectedPage: () -> Int,
@@ -815,7 +829,7 @@ private fun CommentsToolbar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = "评论（${formatCompactCount(totalCount)}）",
+            text = totalCount?.let { "评论（${formatCompactCount(it)}）" } ?: "评论",
             color = CommentsText.copy(alpha = 0.92f),
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
@@ -872,20 +886,20 @@ private fun CommentRow(
     voicePlaying: Boolean,
     onToggleVoice: (NeteaseVoiceComment) -> Unit,
     onToggleLike: (() -> Unit)?,
-    onReply: () -> Unit,
-    onOpenReplies: () -> Unit,
+    onReply: (() -> Unit)?,
+    onOpenReplies: (() -> Unit)?,
 ) {
     val replyInteractionSource = remember { MutableInteractionSource() }
     val likeFeedback = rememberFavoriteCelebration(comment.id.toString().takeIf { onToggleLike != null }, comment.liked)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(
+            .then(if (onReply == null) Modifier else Modifier.clickable(
                 enabled = interactive,
                 interactionSource = replyInteractionSource,
                 indication = null,
                 onClick = onReply,
-            )
+            ))
             .padding(horizontal = 18.dp, vertical = 13.dp),
         verticalAlignment = Alignment.Top,
     ) {
@@ -1267,19 +1281,20 @@ private fun CommentReplies(
     replies: List<NeteaseCommentReply>,
     replyCount: Long,
     interactive: Boolean,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)?,
 ) {
-    if (replies.isEmpty() && replyCount <= 0L) return
+    val canOpenThread = onClick != null && replyCount > 0L
+    if (replies.isEmpty() && !canOpenThread) return
     Spacer(Modifier.height(9.dp))
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .then(if (interactive) Modifier.surfaceReturnTarget(sourceKey, cornerRadius = 13.dp)
+            .then(if (interactive && onClick != null) Modifier.surfaceReturnTarget(sourceKey, cornerRadius = 13.dp)
                 .trackSurfaceSource(captureBounds = true, cornerRadius = 13.dp) else Modifier)
             .clip(RoundedCornerShape(13.dp))
             .then(if (LocalLiquidGlassMaterialMode.current != null) Modifier.nestedGlassFill(RoundedCornerShape(13.dp), strength = .045f)
                 else Modifier.background(Color.White.copy(alpha = 0.055f)))
-            .clickable(enabled = interactive, onClick = onClick)
+            .then(if (onClick != null) Modifier.clickable(enabled = interactive, onClick = onClick) else Modifier)
             .padding(horizontal = 11.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -1301,7 +1316,7 @@ private fun CommentReplies(
                 CommentReplyImagePreview(reply = reply)
             }
         }
-        if (replyCount > 0L) {
+        if (canOpenThread) {
             Text(
                 text = "查看 ${formatCompactCount(replyCount)} 条回复  ›",
                 color = SoftLiquidActiveTint.copy(alpha = 0.86f),

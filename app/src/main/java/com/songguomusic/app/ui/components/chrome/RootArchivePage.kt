@@ -23,7 +23,11 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.dp
 import java.util.WeakHashMap
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -55,6 +59,7 @@ internal fun RootArchivePage(
     onOpenPlayer: () -> Unit,
     onScrollAtTopChanged: (Boolean) -> Unit = {},
     contentBottomPadding: Dp,
+    browseBottomPadding: (() -> Dp)? = null,
     ownsBack: Boolean = isPageActive,
     selectedRim: RootArchiveSelectedRim? = null,
 ) {
@@ -77,6 +82,7 @@ internal fun RootArchivePage(
                         isPageActive = isPageActive,
                         ownsBack = ownsBack,
                         contentBottomPadding = contentBottomPadding,
+                        browseBottomPadding = browseBottomPadding,
                         onScrollAtTopChanged = onScrollAtTopChanged,
                     )
                 }
@@ -95,7 +101,7 @@ internal data class ArchiveRimFootprint(val role: ArchiveRimConsumer?, val coord
 
 /** Every known live consumer must provide a distinct complete source footprint. */
 internal fun archiveRimOutsideSamples(rim: Rect, samples: List<ArchiveRimFootprint>): Boolean {
-    if (samples.size != ArchiveRimConsumer.entries.size || rim.isEmpty) return false
+    if (samples.isEmpty() || rim.isEmpty) return false
     val coordinates = HashSet<Any>()
     val roles = HashSet<ArchiveRimConsumer>()
     for (sample in samples) {
@@ -105,12 +111,13 @@ internal fun archiveRimOutsideSamples(rim: Rect, samples: List<ArchiveRimFootpri
         if (!bounds.left.isFinite() || !bounds.top.isFinite() || !bounds.right.isFinite() ||
             !bounds.bottom.isFinite() || bounds.isEmpty || bounds.inflate(1f).overlaps(rim)) return false
     }
-    return true
+    return ArchiveRimConsumer.Dock in roles && ArchiveRimConsumer.Account in roles
 }
 
 internal class RootArchiveSelectedRim {
     private val main = Handler(Looper.getMainLooper())
     private var touchInProgress by mutableStateOf(false)
+    private var bounceInProgress by mutableStateOf(false)
     private var touchEpoch = 0L
     var selectedRim by mutableStateOf<ArchiveRimDrawing?>(null)
     private var overlayGeometry by mutableStateOf<ArchiveRimGeometry?>(null)
@@ -129,7 +136,11 @@ internal class RootArchiveSelectedRim {
     fun endTouch() {
         val epoch = ++touchEpoch
         // Let an accepted click or the initial fling update its native pose before checking again.
-        main.postDelayed({ if (touchEpoch == epoch) touchInProgress = false }, 120)
+        main.postDelayed({ if (touchEpoch == epoch) touchInProgress = false }, 220)
+    }
+
+    fun setBounceActive(active: Boolean) {
+        if (bounceInProgress != active) bounceInProgress = active
     }
 
     fun placeOverlay(coordinates: LayoutCoordinates?) {
@@ -152,7 +163,7 @@ internal class RootArchiveSelectedRim {
 
     // Read pose and geometry only. Phase lives in the draw function and never invalidates the source.
     private fun calculatePlacement(): ArchiveRimPlacement? {
-        if (touchInProgress) return null
+        if (touchInProgress || bounceInProgress) return null
         if (peerGeometryReady?.invoke() != true) return null
         val rim = selectedRim ?: return null
         val pose = rim.pose() ?: return null
@@ -210,6 +221,7 @@ internal class ArchiveRimDrawing(
 
 internal data class ArchiveRimPose(
     val origin: Offset, val side: Float, val clipLeft: Float, val clipRight: Float, val tileSide: Int,
+    val progress: Float = 0f,
 )
 
 internal data class ArchiveRimPlacement(
@@ -229,12 +241,15 @@ private fun Rect.encloses(other: Rect): Boolean =
 private fun archiveRimUnitOrigin(coordinates: LayoutCoordinates): Offset? {
     if (!coordinates.isAttached || coordinates.size.width <= 0 || coordinates.size.height <= 0) return null
     val origin = coordinates.localToWindow(Offset.Zero)
-    if (!origin.x.isFinite() || !origin.y.isFinite() || origin.x % 1f != 0f || origin.y % 1f != 0f) return null
+    if (!origin.x.isFinite() || !origin.y.isFinite()) return null
     val width = coordinates.size.width.toFloat()
     val height = coordinates.size.height.toFloat()
-    if (coordinates.localToWindow(Offset(width, 0f)) != origin + Offset(width, 0f) ||
-        coordinates.localToWindow(Offset(0f, height)) != origin + Offset(0f, height) ||
-        coordinates.localToWindow(Offset(width, height)) != origin + Offset(width, height)) return null
+    val rx = coordinates.localToWindow(Offset(width, 0f)) - origin
+    val by = coordinates.localToWindow(Offset(0f, height)) - origin
+    val rb = coordinates.localToWindow(Offset(width, height)) - origin
+    if (kotlin.math.abs(rx.x - width) > 0.5f || kotlin.math.abs(rx.y) > 0.5f ||
+        kotlin.math.abs(by.x) > 0.5f || kotlin.math.abs(by.y - height) > 0.5f ||
+        kotlin.math.abs(rb.x - width) > 0.5f || kotlin.math.abs(rb.y - height) > 0.5f) return null
     return origin
 }
 
@@ -242,18 +257,42 @@ private fun archiveRimUnitOrigin(coordinates: LayoutCoordinates): Offset? {
 @Composable
 internal fun RootArchiveRimOverlay(rim: RootArchiveSelectedRim, modifier: Modifier) {
     DisposableEffect(rim) { onDispose { rim.placeOverlay(null) } }
-    Box(modifier.onGloballyPositioned(rim::placeOverlay).graphicsLayer().drawBehind {
-        val projection = rim.projection ?: return@drawBehind
-        val pose = projection.pose
-        val offset = projection.gridOffset + pose.origin
-        val scale = pose.side / pose.tileSide
-        clipRect(left = projection.gridOffset.x + pose.clipLeft) {
-            withTransform({ translate(offset.x, offset.y); scale(scale, scale, pivot = Offset.Zero) }) {
-                val previous = drawContext.size
-                drawContext.size = Size(pose.tileSide.toFloat(), pose.tileSide.toFloat())
-                try { projection.rim.paint(this, 0f, scale) }
-                finally { drawContext.size = previous }
-            }
+    val density = LocalDensity.current
+    Box(modifier.onGloballyPositioned(rim::placeOverlay)) {
+        val projection = rim.projection
+        if (projection != null) {
+            val pose = projection.pose
+            val marginPx = with(density) { 4.dp.toPx() }
+            val offset = projection.gridOffset + pose.origin
+            val boxLeft = kotlin.math.floor(offset.x - marginPx).toInt()
+            val boxTop = kotlin.math.floor(offset.y - marginPx).toInt()
+            val boxW = kotlin.math.ceil(pose.side + marginPx * 2f).toInt().coerceAtLeast(1)
+            val boxH = kotlin.math.ceil(pose.side + marginPx * 2f).toInt().coerceAtLeast(1)
+            Box(
+                Modifier
+                    .layout { measurable, _ ->
+                        val placeable = measurable.measure(Constraints.fixed(boxW, boxH))
+                        layout(boxW, boxH) { placeable.place(boxLeft, boxTop) }
+                    }
+                    .graphicsLayer()
+                    .drawBehind {
+                        val live = rim.projection ?: return@drawBehind
+                        val livePose = live.pose
+                        val liveOffset = live.gridOffset + livePose.origin
+                        val dx = liveOffset.x - boxLeft
+                        val dy = liveOffset.y - boxTop
+                        val scale = livePose.side / livePose.tileSide
+                        val clipL = (live.gridOffset.x + livePose.clipLeft - boxLeft).coerceAtLeast(0f)
+                        clipRect(left = clipL, top = 0f, right = size.width, bottom = size.height) {
+                            withTransform({ translate(dx, dy); scale(scale, scale, pivot = Offset.Zero) }) {
+                                val previous = drawContext.size
+                                drawContext.size = Size(livePose.tileSide.toFloat(), livePose.tileSide.toFloat())
+                                try { live.rim.paint(this, livePose.progress, scale) }
+                                finally { drawContext.size = previous }
+                            }
+                        }
+                    },
+            )
         }
-    })
+    }
 }

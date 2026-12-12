@@ -25,4 +25,4 @@ interface CatalogProvider {
 }
 
 /** Safe UI message, not raw server payloads or account/session information. */
-class CatalogLoadException(message: String, cause: Throwable? = null) : IOException(message, cause)
+open class CatalogLoadException(message: String, cause: Throwable? = null) : IOException(message, cause)

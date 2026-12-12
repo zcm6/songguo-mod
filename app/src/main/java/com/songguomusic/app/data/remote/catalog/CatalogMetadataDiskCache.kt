@@ -255,8 +255,14 @@ internal class CatalogMetadataCache(
     }
 
     private fun requirePublicRequest(key: CatalogMetadataChange) {
-        require(key.source in setOf(MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU))
-        require(validCatalogId(key.source, key.referenceId) && key.offset >= 0 && key.limit in 0..50)
+        val publicSource = when (key.source) {
+            MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.BODIAN -> true
+            // Anonymous Qishui artist and album endpoints use a single native ID.
+            MusicSource.QISHUI -> key.secondaryId == null
+            else -> false
+        }
+        require(publicSource && validCatalogId(key.source, key.referenceId))
+        require(key.offset >= 0 && key.limit in 0..50)
     }
 
     private fun resourceId(key: CatalogMetadataChange): String = json.encodeToString(key)

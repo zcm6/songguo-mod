@@ -496,6 +496,7 @@ internal fun SettingsCategoryExpansion(
     inputEnabled: Boolean = true,
     returnDragEnabled: Boolean = true,
     wrapDetailHeight: Boolean = false,
+    menuMaxBottomReservePx: Int = 0,
     menu: @Composable () -> Unit,
     detail: @Composable (SettingsCategory) -> Unit,
 ) {
@@ -540,11 +541,20 @@ internal fun SettingsCategoryExpansion(
     ) { measurables, constraints ->
         val width = constraints.maxWidth
         val children = constraints.copy(minWidth = width)
-        val menuConstraints = if (wrapDetailHeight && constraints.hasBoundedHeight)
-            children.copy(minHeight = children.maxHeight) else children
+        val menuMaxHeight = if (wrapDetailHeight && constraints.hasBoundedHeight && menuMaxBottomReservePx > 0) {
+            (children.maxHeight - menuMaxBottomReservePx).coerceAtLeast(1)
+        } else {
+            children.maxHeight
+        }
+        val menuConstraints = if (wrapDetailHeight) {
+            children.copy(minHeight = 0, maxHeight = menuMaxHeight)
+        } else {
+            children
+        }
         val menuPlaceable = measurables.first().measure(menuConstraints)
-        // Keep the same scroll budget for long details. Short details can use
-        // their measured content height, independent of the animated card clip.
+        // Each subpage card adapts statically to its own content ONLY when switching categories
+        // (never resizing during scroll): short subpages wrap to their content; tall scrollable
+        // subpages fill the full static card height down above the collapsed MiniPlayer.
         val detailConstraints = if (wrapDetailHeight) children.copy(minHeight = 0)
             else children.copy(minHeight = menuPlaceable.height, maxHeight = menuPlaceable.height)
         val detailPlaceable = measurables.getOrNull(1)?.measure(detailConstraints)

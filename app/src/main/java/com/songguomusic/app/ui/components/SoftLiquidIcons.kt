@@ -89,6 +89,10 @@ enum class SoftLiquidGlyph {
     LISTENING_ARCHIVE,
     BACKUP_RESTORE,
     UPDATE_DOWNLOAD,
+    UPDATE_REFRESH,
+    UPDATE_UPGRADE,
+    UPDATE_READY,
+    UPDATE_NOTES,
     STATEMENT,
     ALBUM,
 }
@@ -291,6 +295,10 @@ internal fun softLiquidDrawableFor(glyph: SoftLiquidGlyph): Int = when (glyph) {
     SoftLiquidGlyph.LISTENING_ARCHIVE -> R.drawable.soft_liquid_listening_archive
     SoftLiquidGlyph.BACKUP_RESTORE -> R.drawable.soft_liquid_backup_restore
     SoftLiquidGlyph.UPDATE_DOWNLOAD -> R.drawable.soft_liquid_update_download
+    SoftLiquidGlyph.UPDATE_REFRESH -> R.drawable.soft_liquid_update_refresh
+    SoftLiquidGlyph.UPDATE_UPGRADE -> R.drawable.soft_liquid_update_upgrade
+    SoftLiquidGlyph.UPDATE_READY -> R.drawable.soft_liquid_update_ready
+    SoftLiquidGlyph.UPDATE_NOTES -> R.drawable.soft_liquid_update_notes
     SoftLiquidGlyph.STATEMENT -> R.drawable.soft_liquid_statement
     SoftLiquidGlyph.ALBUM -> R.drawable.soft_liquid_album
 }

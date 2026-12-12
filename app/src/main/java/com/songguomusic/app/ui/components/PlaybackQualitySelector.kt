@@ -102,6 +102,7 @@ fun PlaybackQualityChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     returnTargetKey: String? = null,
+    lightweightSurface: Boolean = false,
 ) {
     val label = remember(source, quality) { qualityChipLabel(source, quality) }
     val sourceVisual = if (returnTargetKey != null) rememberSurfaceVisual() else null
@@ -135,8 +136,16 @@ fun PlaybackQualityChip(
             modifier = if (sourceVisual != null && returnTargetKey != null)
                 Modifier.surfaceControlSource(sourceVisual, listOf(returnTargetKey), 5.dp) else Modifier,
         ) {
-            ReferenceButtonCardBackground(QualityChipShape, Modifier.matchParentSize(),
-                standaloneMenuProgress = { 0f })
+            if (lightweightSurface) {
+                Box(
+                    Modifier.matchParentSize()
+                        .background(Color.White.copy(alpha = 0.14f), QualityChipShape)
+                        .border(0.75.dp, Color.White.copy(alpha = 0.26f), QualityChipShape),
+                )
+            } else {
+                ReferenceButtonCardBackground(QualityChipShape, Modifier.matchParentSize(),
+                    standaloneMenuProgress = { 0f })
+            }
             Box(
                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
                 contentAlignment = Alignment.Center,

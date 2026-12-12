@@ -36,6 +36,14 @@ class SongguoMusicApp : Application(), SingletonImageLoader.Factory {
         }
     }
 
-    private fun isPluginLoginProcess(): Boolean = android.os.Build.VERSION.SDK_INT >= 28 &&
-        getProcessName().endsWith(":plugin_login")
+    private fun isPluginLoginProcess(): Boolean {
+        val name = if (android.os.Build.VERSION.SDK_INT >= 28) {
+            getProcessName()
+        } else {
+            runCatching {
+                java.io.File("/proc/self/cmdline").readText().substringBefore('\u0000').trim()
+            }.getOrDefault("")
+        }
+        return name.endsWith(":plugin_login")
+    }
 }

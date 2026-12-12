@@ -582,11 +582,13 @@ internal fun Modifier.demoLiquidGlass(shape: Shape, parameters: GlassParameters?
     val reveal = LocalGlassReveal.current
     val requestedRasterScale = LocalDemoGlassRasterScale.current
     val backgroundCoverageOnly = LocalDemoGlassBackgroundCoverage.current
-    // Half raster is confined to the explicitly empty background carrier. All other
-    // callers keep their prior .75/full request semantics and the original fallbacks.
+    val currentDensity = androidx.compose.ui.platform.LocalDensity.current.density
+    // On high-DPI screens (>= 2.75x, e.g. 1440p), half-res optical rasterization cuts blur+AGSL
+    // fragment count 2.25x vs 0.75x (4x vs 1.0x) while keeping foreground glyphs at 100% native res.
     val reducedRasterScale = when {
+        requestedRasterScale == .5f && (backgroundCoverageOnly || currentDensity >= 2.75f) -> .5f
+        requestedRasterScale == .5f -> .75f
         requestedRasterScale == .75f -> .75f
-        requestedRasterScale == .5f && backgroundCoverageOnly -> .5f
         else -> 1f
     }
     // Normal pager/navigation bodies have no modal reveal. Do not extend a page opt-in
@@ -607,6 +609,11 @@ internal fun Modifier.demoLiquidGlass(shape: Shape, parameters: GlassParameters?
     val lensShape = if (shape is DemoContinuousShape) shape else
         remember(p.cornerRadiusDp, p.cornerSmoothing) { DemoContinuousShape(p.cornerRadiusDp, p.cornerSmoothing) }
     val layer = rememberGraphicsLayer()
+    // Two-layer post-effect cache: HWUI caches layer's post-RenderEffect output inside outputLayer's
+    // persistent Offscreen SkSurface (renderEffect = null), avoiding per-frame blur + AGSL re-execution.
+    val outputLayer = rememberGraphicsLayer()
+    val lastOutputEffect = remember { arrayOfNulls<RenderEffect>(1) }
+    val lastOutputContentSignal = remember { longArrayOf(Long.MIN_VALUE) }
     val defaultRecording = remember { DemoGlassCommands() }
     val recording = commands ?: defaultRecording
     val sourceFootprint = remember { Path() }
@@ -678,12 +685,14 @@ internal fun Modifier.demoLiquidGlass(shape: Shape, parameters: GlassParameters?
             inset = if (rasterScale != 1f) reducedInset else originalInset
             buffer = if (rasterScale != 1f) reducedBuffer else originalBuffer
             layer.renderEffect = effect
-            layer.alpha = if (cache.hasOpticalLens) 1f else p.opacity
-            // Explicit local raster bounds; the later inverse Canvas transform composites
-            // this completed texture and does not change its RenderNode width/height.
-            layer.compositingStrategy = if (rasterScale != 1f)
+            layer.alpha = 1f
+            layer.compositingStrategy = androidx.compose.ui.graphics.layer.CompositingStrategy.Auto
+            val usePostCache = rasterScale != 1f || effect != null
+            outputLayer.renderEffect = null
+            outputLayer.compositingStrategy = if (usePostCache)
                 androidx.compose.ui.graphics.layer.CompositingStrategy.Offscreen
                 else androidx.compose.ui.graphics.layer.CompositingStrategy.Auto
+            outputLayer.alpha = if (cache.hasOpticalLens) 1f else p.opacity
         }
         prepareRaster(if (liveReducedAllowed()) reducedRasterScale else 1f)
         // Missing/outside source pixels remain transparent; never invent a grey carrier.
@@ -713,8 +722,15 @@ internal fun Modifier.demoLiquidGlass(shape: Shape, parameters: GlassParameters?
             if (preparedPreferredScale != preferredScale) prepareRaster(preferredScale)
             // Only the empty background follows the original surface owner. Foreground alpha,
             // gestures, shader parameters and the resting material remain unchanged.
-            layer.alpha = (if (cache.hasOpticalLens) 1f else p.opacity) *
+            val usePostCache = rasterScale != 1f || layer.renderEffect != null
+            val targetAlpha = (if (cache.hasOpticalLens) 1f else p.opacity) *
                 GlassOptics.materialPresence(opticalProgress)
+            if (usePostCache) {
+                layer.alpha = 1f
+                outputLayer.alpha = targetAlpha
+            } else {
+                layer.alpha = targetAlpha
+            }
             // Successful normal-page optics already include their signed-field coverage.
             // Failed/invalid/cross-Window draws keep the same full-size native Path AA clip.
             // The opt-in carrier has no children; this is not a foreground clipping API.
@@ -741,7 +757,10 @@ internal fun Modifier.demoLiquidGlass(shape: Shape, parameters: GlassParameters?
                         producerView.rootView !== consumerView.rootView
                     if (!crossWindow) lastRecordedExternalSignal[0] = Long.MIN_VALUE
                     val changedExternalDraw = crossWindow && lastRecordedExternalSignal[0] != externalSignal
-                    if (layer.size != buffer || recording.needsRecording(sourceLayer, buffer, inset, mapping, stable, rasterScale) || changedExternalDraw) {
+                    val liveContentSignal = sourceSignal ?: Long.MIN_VALUE
+                    val contentChanged = usePostCache && lastOutputContentSignal[0] != liveContentSignal
+                    val needsRecord = layer.size != buffer || recording.needsRecording(sourceLayer, buffer, inset, mapping, stable, rasterScale) || changedExternalDraw || contentChanged
+                    if (needsRecord) {
                         // GraphicsLayer retains and replays this block if Android discards its display
                         // list. Capture only the live child and this mapping, never the current draw scope.
                         val recordedRasterScale = rasterScale
@@ -838,13 +857,19 @@ internal fun Modifier.demoLiquidGlass(shape: Shape, parameters: GlassParameters?
                         recording.recorded(sourceLayer, buffer, inset, mapping, stable, recordedRasterScale)
                         lastRecordedExternalSignal[0] = if (crossWindow) externalSignal else Long.MIN_VALUE
                     }
+                    if (usePostCache && (needsRecord || outputLayer.size != buffer || lastOutputEffect[0] !== layer.renderEffect)) {
+                        outputLayer.record(size = buffer) { drawLayer(layer) }
+                        lastOutputEffect[0] = layer.renderEffect
+                        lastOutputContentSignal[0] = liveContentSignal
+                    }
+                    val drawTarget = if (usePostCache) outputLayer else layer
                     if (rasterScale == 1f) {
-                        withTransform({ translate(-inset.toFloat(), -inset.toFloat()) }) { drawLayer(layer) }
+                        withTransform({ translate(-inset.toFloat(), -inset.toFloat()) }) { drawLayer(drawTarget) }
                     } else {
                         withTransform({
                             translate(-inset / rasterScale, -inset / rasterScale)
                             scale(1f / rasterScale, 1f / rasterScale, pivot = Offset.Zero)
-                        }) { drawLayer(layer) }
+                        }) { drawLayer(drawTarget) }
                     }
                     if (!cache.hasOpticalLens) {
                         // API 31–32 keep GPU blur; API 26–30 use the live unfiltered source.
@@ -853,11 +878,21 @@ internal fun Modifier.demoLiquidGlass(shape: Shape, parameters: GlassParameters?
                     }
                 } else if (p.opacity > 0f) {
                     lastRecordedExternalSignal[0] = Long.MIN_VALUE
-                    if (recording.forget()) layer.record(size = buffer) { }
+                    lastOutputEffect[0] = null
+                    lastOutputContentSignal[0] = Long.MIN_VALUE
+                    if (recording.forget()) {
+                        layer.record(size = buffer) { }
+                        outputLayer.record(size = IntSize(1, 1)) { }
+                    }
                     // No captured source: no body or manufactured rim is painted.
                 } else {
                     lastRecordedExternalSignal[0] = Long.MIN_VALUE
-                    if (recording.forget()) layer.record(size = buffer) { }
+                    lastOutputEffect[0] = null
+                    lastOutputContentSignal[0] = Long.MIN_VALUE
+                    if (recording.forget()) {
+                        layer.record(size = buffer) { }
+                        outputLayer.record(size = IntSize(1, 1)) { }
+                    }
                 }
                 drawContent()
             } finally {

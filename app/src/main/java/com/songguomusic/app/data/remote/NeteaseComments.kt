@@ -79,6 +79,8 @@ data class NeteaseSongComment(
     val replies: List<NeteaseCommentReply> = emptyList(),
     val voice: NeteaseVoiceComment? = null,
     val images: List<NeteaseCommentImage> = emptyList(),
+    /** Read-only providers can supply an opaque key instead of a numeric action target. */
+    val opaqueId: String? = null,
 )
 
 data class NeteaseCommentPage(

@@ -145,7 +145,7 @@ private fun Modifier.drawFavoriteCelebration(feedback: FavoriteCelebration, ring
 @Composable
 internal fun SoftLiquidFavoriteButton(
     songKey: String?,
-    isFavorite: Boolean,
+    isFavorite: Boolean?,
     enabled: Boolean,
     idleTint: Color,
     onToggleFavorite: () -> Unit,
@@ -161,9 +161,17 @@ internal fun SoftLiquidFavoriteButton(
         modifier = modifier,
     ) {
         SoftLiquidIcon(
-            glyph = if (isFavorite) SoftLiquidGlyph.FAVORITE_FILLED else SoftLiquidGlyph.FAVORITE_OUTLINE,
-            contentDescription = stringResource(if (isFavorite) R.string.remove_favorite else R.string.favorite),
-            tint = if (isFavorite) SoftLiquidActiveTint else idleTint,
+            glyph = if (isFavorite == true) SoftLiquidGlyph.FAVORITE_FILLED else SoftLiquidGlyph.FAVORITE_OUTLINE,
+            contentDescription = stringResource(when (isFavorite) {
+                true -> R.string.remove_favorite
+                false -> R.string.favorite
+                null -> R.string.favorite_unknown
+            }),
+            tint = when (isFavorite) {
+                true -> SoftLiquidActiveTint
+                false -> idleTint
+                null -> idleTint.copy(alpha = idleTint.alpha * .72f)
+            },
             modifier = iconModifier.favoriteCelebration(feedback),
         )
     }

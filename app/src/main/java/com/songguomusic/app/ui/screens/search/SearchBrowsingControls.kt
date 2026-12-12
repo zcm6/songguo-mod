@@ -31,6 +31,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.ui.components.MusicListRowMetrics
 import com.songguomusic.app.ui.theme.SongText as Text
 
@@ -55,10 +56,11 @@ internal object SearchResultRowMetrics {
 internal fun SearchResultKindSelector(
     selected: SearchResultKind,
     onSelect: (SearchResultKind) -> Unit,
-    inputAllowed: () -> Boolean = { true },
-    kinds: List<SearchResultKind> = SearchResultKind.entries,
+    source: MusicSource,
+    inputAllowed: () -> Boolean,
+    kinds: List<SearchResultKind>,
 ) {
-    SearchFloatingTypeNavigation(selected, onSelect,
+    SearchFloatingTypeNavigation(selected, onSelect, source,
         modifier = Modifier.padding(top = 8.dp, bottom = 12.dp), inputAllowed = inputAllowed, kinds = kinds)
 }
 

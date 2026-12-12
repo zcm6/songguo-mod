@@ -186,8 +186,6 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
                         if (frameRequested || revision != lastSentRevision) scheduleFrame()
                     }
                 }
-                // Observe the next display batch once. An unchanged scene stops before serialization.
-                scheduleFrame()
             }
         }
     }
@@ -228,7 +226,7 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
                 val itemWidth = item.optDouble("width", 1.0).takeIf { it.isFinite() } ?: 1.0
                 widest = maxOf(widest, itemWidth)
             }
-            val side = (ceil(widest.coerceIn(1.0, 4096.0) / 128.0) * 128.0).toInt()
+            val side = (ceil(widest.coerceIn(1.0, 512.0) / 128.0) * 128.0).toInt()
             val visibleKeys = HashSet<String>()
             if (items != null) for (index in 0 until items.length()) {
                 items.optJSONObject(index)?.optString("key")?.let(visibleKeys::add)
@@ -497,22 +495,22 @@ internal class DailyCdSceneView(context: Context, private val ownerKey: String) 
     }
 
     private fun renderSpine(title: String): ByteArray? {
-        val bitmap = Bitmap.createBitmap(128, 2048, Bitmap.Config.ARGB_8888)
+        val bitmap = Bitmap.createBitmap(64, 1024, Bitmap.Config.ARGB_8888)
         return try {
             bitmap.eraseColor(0xFFE8E5DE.toInt())
             val canvas = Canvas(bitmap)
             val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = 0xFF26241F.toInt()
-                textSize = 96f
+                textSize = 48f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             }
             // These are navigational song labels printed along the actual narrow inlay.
             val text = TextUtils.ellipsize(title.replace('\n', ' ').replace('\r', ' '),
-                paint, 1848f, TextUtils.TruncateAt.END).toString()
-            val baseline = 64f - (paint.fontMetrics.ascent + paint.fontMetrics.descent) * 0.5f
-            canvas.translate(128f, 0f)
+                paint, 924f, TextUtils.TruncateAt.END).toString()
+            val baseline = 32f - (paint.fontMetrics.ascent + paint.fontMetrics.descent) * 0.5f
+            canvas.translate(64f, 0f)
             canvas.rotate(90f)
-            canvas.drawText(text, 100f, baseline, paint)
+            canvas.drawText(text, 50f, baseline, paint)
             ByteArrayOutputStream().use { output ->
                 if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) output.toByteArray() else null
             }

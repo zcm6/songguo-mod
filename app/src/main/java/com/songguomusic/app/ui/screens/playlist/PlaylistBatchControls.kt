@@ -44,6 +44,7 @@ import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.navigation.NavBackStackEntry
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.ui.Routes
 import com.songguomusic.app.ui.components.GlassPressKind
 import com.songguomusic.app.ui.components.GlassIconButton
@@ -61,7 +62,7 @@ import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.referenceCardSmoothPhase
 import com.songguomusic.app.ui.screens.home.NeteaseRecommendationCollection
 
-internal fun playlistSelectionKey(index: Int, song: Song): String = "$index:${song.stableKey}"
+internal fun playlistSelectionKey(index: Int, song: Song): String = "$index:${song.platformRowKey()}"
 
 @Stable
 internal class PlaylistBatchSelection {
@@ -104,6 +105,19 @@ internal fun rememberPlaylistBatchSelection(songs: List<Song>, resetKey: Any?): 
 }
 
 @Composable
+internal fun PlaylistActionBar(
+    barTag: String = "playlist_action_bar",
+    content: @Composable BoxWithConstraintsScope.() -> Unit,
+) {
+    val inset = PageCardMetrics.HorizontalPadding - PageHeaderMetrics.ButtonSurfaceInset
+    BoxWithConstraints(
+        Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 10.dp)
+            .height(52.dp).testTag(barTag),
+        content = content,
+    )
+}
+
+@Composable
 internal fun PlaylistBatchBar(
     selection: PlaylistBatchSelection, visibleSongs: List<Pair<Int, Song>>, countLabel: String,
     canPlay: Boolean, onPlayAll: () -> Unit, busy: Boolean = false,
@@ -114,6 +128,7 @@ internal fun PlaylistBatchBar(
     playAllButtonTag: String = "playlist_play_all",
     barTag: String = "playlist_action_bar",
     inactiveTrailing: (@Composable RowScope.(interactive: Boolean) -> Unit)? = null,
+    canCollect: Boolean = true,
 ) {
     val entry = LocalViewModelStoreOwner.current as? NavBackStackEntry
     val shareActionRoleProgram = when (entry?.destination?.route) {
@@ -132,9 +147,9 @@ internal fun PlaylistBatchBar(
     val nearClosed by remember { derivedStateOf { progress.value <= .1f } }
     val showBatchGlass by remember { derivedStateOf { active || progress.value > .01f } }
     val showBatchControls by remember { derivedStateOf { progress.value > .12f } }
-    val actionInset = PageCardMetrics.HorizontalPadding - PageHeaderMetrics.ButtonSurfaceInset
     val touchSize = PageHeaderMetrics.TouchSize
-    val actionCount = (1 + (if (onCollect != null) 1 else 0) + (if (onDownload != null) 1 else 0) + (if (canRemove) 1 else 0))
+    val showCollect = canCollect && onCollect != null
+    val actionCount = (1 + (if (showCollect) 1 else 0) + (if (onDownload != null) 1 else 0) + (if (canRemove) 1 else 0))
         .coerceAtLeast(1)
     val density = LocalDensity.current
     val source = LocalGlassBackgroundBackdrop.current
@@ -147,8 +162,7 @@ internal fun PlaylistBatchBar(
         LocalDemoGlassBatchSharedRoleProgram provides shareActionRoleProgram,
         LocalLayoutDirection provides LayoutDirection.Ltr,
     ) {
-        BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = actionInset, vertical = 10.dp)
-            .height(52.dp).testTag(barTag)) {
+        PlaylistActionBar(barTag = barTag) {
             val capsuleWidth = (touchSize * actionCount)
                 .coerceAtMost((maxWidth - touchSize).coerceAtLeast(touchSize))
             val slotWidth = capsuleWidth / actionCount
@@ -223,8 +237,8 @@ internal fun PlaylistBatchBar(
                     val iconSize = Modifier.width(slotWidth).height(touchSize)
                     PlaylistBatchIcon(Icons.Filled.QueueMusic, "下一首播放", "playlist_batch_next",
                         enableActions, onPlayNext, iconSize)
-                    if (onCollect != null) PlaylistBatchIcon(Icons.Filled.PlaylistAdd, "收藏到歌单", "playlist_batch_collect",
-                        enableActions, onCollect, iconSize, trackSource = true)
+                    if (showCollect) PlaylistBatchIcon(Icons.Filled.PlaylistAdd, "收藏到歌单", "playlist_batch_collect",
+                        enableActions, onCollect!!, iconSize, trackSource = true)
                     if (onDownload != null) PlaylistBatchIcon(Icons.Rounded.Download, "下载所选",
                         "playlist_batch_download", enableActions, onDownload, iconSize)
                     if (canRemove) PlaylistBatchIcon(Icons.Filled.DeleteOutline,

@@ -145,6 +145,14 @@ internal fun LibraryEdgeBounceViewport(
             bounce.reset()
         }
     }
+    val rootBodyActivity = com.songguomusic.app.ui.components.LocalRootBodyActivityTracker.current
+    val bounceActive by remember(bounce) {
+        androidx.compose.runtime.derivedStateOf { bounce.displacementPx != 0f || bounce.isReturning }
+    }
+    DisposableEffect(rootBodyActivity, bounce) {
+        val unregister = rootBodyActivity?.registerBusySource { bounceActive }
+        onDispose { unregister?.invoke() }
+    }
     DisposableEffect(bounce) {
         onDispose {
             jobs.job?.cancel()

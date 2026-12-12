@@ -82,8 +82,10 @@ internal class AlbumCoverEntry(
     var targetReady by mutableStateOf(preview != null || !waitForTarget)
     var preparationExpired by mutableStateOf(false)
     var playlistBackdropReady by mutableStateOf(waitForTarget)
+    var playlistSourceRetired by mutableStateOf(false)
     var landedDrawn by mutableStateOf(false)
     var suppressPlaylistWall: () -> Boolean = { false }
+    var abortedByPager: () -> Boolean = { false }
     var onPlaylistWallDrawn: () -> Unit = {}
     fun backgroundAlpha(): Float = coverEntryMix(progress(), 0f, .40f)
     fun foregroundAlpha(): Float = coverEntryMix(progress(), .16f, .70f)
@@ -138,6 +140,7 @@ internal fun rememberPlaylistCoverEntry(anchor: SurfaceAnchor?): AlbumCoverEntry
     val recorded = remember(anchor) { anchor?.visual?.hasDrawableCover() == true }
     if (!recorded || !LocalSongMotion.current.spatialMotionEnabled) return null
     return rememberAlbumCoverEntry(anchor, anchor?.artworkUri, waitForTarget = false)
+        ?.takeUnless { it.playlistSourceRetired }
 }
 
 @Composable
@@ -185,17 +188,20 @@ internal fun AlbumCoverEntryOverlay(entry: AlbumCoverEntry) {
     val token = remember { Any() }
     val playlist = !entry.waitForTarget
     val preview = remember(entry) { entry.preview?.takeUnless { it.isRecycled }?.asImageBitmap() }
-    fun showsPlaylistCover(progress: Float): Boolean = entry.targetBounds != null && progress > 0f &&
+    fun showsPlaylistCover(progress: Float): Boolean = !entry.abortedByPager() &&
+        entry.targetBounds != null && progress > 0f &&
         (progress < 1f || !entry.landedDrawn || !entry.playlistBackdropReady || entry.suppressPlaylistWall()) &&
         (source.hasDrawableCover() || preview != null)
     DisposableEffect(entry, source) {
         source.consumers[token] = {
-            val progress = entry.progress()
-            when {
-                entry.targetBounds == null -> Float.NaN
-                !playlist -> if (progress < 1f || !entry.landedDrawn) progress else Float.NaN
-                showsPlaylistCover(progress) -> progress
-                else -> Float.NaN
+            if (entry.abortedByPager()) Float.NaN else {
+                val progress = entry.progress()
+                when {
+                    entry.targetBounds == null -> Float.NaN
+                    !playlist -> if (progress < 1f || !entry.landedDrawn) progress else Float.NaN
+                    showsPlaylistCover(progress) -> progress
+                    else -> Float.NaN
+                }
             }
         }
         onDispose { source.consumers.remove(token) }
@@ -206,6 +212,7 @@ internal fun AlbumCoverEntryOverlay(entry: AlbumCoverEntry) {
     val coverOutline = remember { Path() }
     Box(Modifier.fillMaxSize().onGloballyPositioned { origin = it.localToScreen(Offset.Zero) }
         .drawWithContent {
+            if (entry.abortedByPager()) return@drawWithContent
             val p = entry.progress().coerceIn(0f, 1f)
             val target = entry.targetBounds ?: return@drawWithContent
             if (playlist) {
@@ -222,7 +229,7 @@ internal fun AlbumCoverEntryOverlay(entry: AlbumCoverEntry) {
             }
             val visible = frame.visibleBounds.translate(-origin)
             val group = visible.intersect(Rect(Offset.Zero, size))
-            val targetLayer = entry.targetLayer?.takeIf { !it.isReleased && it.size.width > 0 }
+            val targetLayer = entry.targetLayer?.takeIf { !it.isReleased && it.size.width > 0 && it.size.height > 0 }
             val mix = if (targetLayer != null && entry.targetReady) coverEntryMix(p, .60f, .96f) else 0f
             drawContext.canvas.saveLayer(group, groupPaint)
             clipRect(visible.left, visible.top, visible.right, visible.bottom) {
@@ -247,7 +254,7 @@ internal fun AlbumCoverEntryOverlay(entry: AlbumCoverEntry) {
                     clipPath(coverOutline) {
                         translate(image.left, image.top) {
                             scale(image.width / preview.width, image.height / preview.height, Offset.Zero) {
-                                drawImage(preview)
+                                drawImage(preview, alpha = 1f - mix)
                             }
                         }
                     }

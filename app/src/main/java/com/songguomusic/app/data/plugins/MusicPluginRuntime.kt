@@ -98,32 +98,69 @@ class MusicPluginRuntime @Inject constructor(
     }
 
     suspend fun call(id: String, method: String, args: JsonObject, beforeInvocation: () -> Unit): JsonElement = withContext(Dispatchers.Main.immediate) {
-        val session = session(id)
-        session.mutex.withLock {
-            if (!session.active) throw MusicPluginException("音源请求已结束，请重新选择后重试", "changed")
-            try {
-                withTimeout(if (method == "signIn") 300_000 else 30_000) {
-                    session.ready.await()
-                    beforeInvocation()
-                    val token = (++sequence).toString()
-                    val reply = CompletableDeferred<JsonElement>()
-                    session.calls[token] = reply
+        var session = session(id)
+        var retried = false
+        val requiresExclusive = method == "signIn"
+        while (true) {
+            var retryWithFreshSession = false
+            val executeCall: suspend () -> JsonElement? = {
+                if (!session.active) {
+                    if (!retried && store.plugins.value.any { it.enabled && it.manifest.id == id }) {
+                        retryWithFreshSession = true
+                        null
+                    } else {
+                        throw MusicPluginException("音源请求已结束，请重新选择后重试", "changed")
+                    }
+                } else {
                     try {
-                        session.view.evaluateJavascript("window.__songCall(${JsonPrimitive(token)},${JsonPrimitive(method)},$args)", null)
-                        reply.await()
-                    } finally { session.calls.remove(token) }
+                        withTimeout(if (requiresExclusive) 300_000 else 30_000) {
+                            session.ready.await()
+                            beforeInvocation()
+                            val token = (++sequence).toString()
+                            val reply = CompletableDeferred<JsonElement>()
+                            session.calls[token] = reply
+                            try {
+                                val safeArgs = args.toString().escapeJsLineSeparators()
+                                session.view.evaluateJavascript(
+                                    "window.__songCall(${JsonPrimitive(token)},${JsonPrimitive(method)},$safeArgs)",
+                                    null,
+                                )
+                                reply.await()
+                            } finally {
+                                session.calls.remove(token)
+                            }
+                        }
+                    } catch (_: TimeoutCancellationException) {
+                        if (requiresExclusive || !session.ready.isCompleted || session.calls.isEmpty()) {
+                            closeSession(session)
+                        }
+                        throw MusicPluginException(if (requiresExclusive) "插件登录超时，请重新登录" else "插件请求超时，请重试", "timeout")
+                    } catch (error: CancellationException) {
+                        if (requiresExclusive) {
+                            closeSession(session)
+                        }
+                        throw error
+                    } finally {
+                        if (requiresExclusive) {
+                            val prompt = _loginRequest.value
+                            if (prompt != null && prompt.token in session.loginTokens) _loginRequest.value = null
+                        }
+                    }
                 }
-            } catch (_: TimeoutCancellationException) {
-                closeSession(session)
-                throw MusicPluginException(if (method == "signIn") "插件登录超时，请重新登录" else "插件请求超时，请重试", "timeout")
-            } catch (error: CancellationException) {
-                closeSession(session)
-                throw error
-            } finally {
-                val prompt = _loginRequest.value
-                if (prompt != null && prompt.token in session.loginTokens) _loginRequest.value = null
             }
+            val result = if (requiresExclusive) {
+                session.mutex.withLock { executeCall() }
+            } else {
+                executeCall()
+            }
+            if (retryWithFreshSession) {
+                retried = true
+                session = session(id)
+                continue
+            }
+            return@withContext requireNotNull(result)
         }
+        error("unreachable")
     }
 
     suspend fun close(id: String) = withContext(Dispatchers.Main.immediate) {
@@ -320,7 +357,12 @@ class MusicPluginRuntime @Inject constructor(
                                 put("message", if (error is java.io.IOException) "插件网络请求失败，请检查网络后重试" else error.message ?: "插件请求失败")
                             }) }
                         }
-                        if (session.active) session.view.evaluateJavascript("window.__songNativeResult($payload)", null)
+                        if (session.active) {
+                            session.view.evaluateJavascript(
+                                "window.__songNativeResult(${payload.toString().escapeJsLineSeparators()})",
+                                null,
+                            )
+                        }
                     } finally {
                         session.jobs.remove(token)
                     }
@@ -351,7 +393,7 @@ class MusicPluginRuntime @Inject constructor(
         }
     }
 
-    private suspend fun fetch(manifest: PluginManifest, args: JsonObject): JsonElement {
+    private suspend fun fetch(manifest: PluginManifest, args: JsonObject): JsonElement = withContext(Dispatchers.Default) {
         var url = args["url"]!!.jsonPrimitive.content
         var method = args["method"]?.jsonPrimitive?.content?.uppercase() ?: "GET"
         var headers = args["headers"]?.jsonObject?.mapValues { it.value.jsonPrimitive.content }.orEmpty()
@@ -378,7 +420,7 @@ class MusicPluginRuntime @Inject constructor(
                     headers = headers.filterKeys { !it.equals("Content-Type", true) && !it.equals("Content-Length", true) }
                 }
             } else {
-                return buildJsonObject {
+                return@withContext buildJsonObject {
                     put("status", response.code); put("statusText", response.message); put("url", response.url.toString())
                     put("headers", buildJsonObject { response.headers.names().forEach { name -> put(name, response.headers.values(name).joinToString(", ")) } })
                     put("cookies", JsonArray(response.headers.values("Set-Cookie").map(::JsonPrimitive)))
@@ -467,21 +509,67 @@ class MusicPluginRuntime @Inject constructor(
             """.trimIndent()
             id == "mygotify" && digest == "2ec67dc5a62d62e5dc854c1f40cc6cf4368a2cfdcc60737c1c5365ce693775db" -> """
                 spreadPlainLyrics = text => ({plain: text});
-                export async function __songAndroidStream({id, quality}) {
-                  const videoId = await getMatchedVideoId(id);
-                  let source;
-                  try { source = await direct(videoId); }
-                  catch (error) {
-                    if (error.code === 'unavailable' || error.code === 'signIn') throw error;
-                    const failure = new Error('YouTube Music 当前未提供可直接播放的音频，此路径需要另行适配 yt-dlp');
-                    failure.code = 'unsupported'; throw failure;
+                scoreCandidate = (c, target) => {
+                  let score = 0;
+                  const diffSec = c.durationMs > 0 && target.durationMs > 0 ? Math.abs(c.durationMs - target.durationMs) / 1000 : 999;
+                  if (diffSec > 10) score -= 100 + diffSec;
+                  else score += (10 - diffSec) * 10;
+                  const norm = s => (s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+                  const normTargetTitle = norm(target.name);
+                  const normCandTitle = norm(c.title);
+                  if (normTargetTitle && normCandTitle) {
+                    if (normCandTitle === normTargetTitle) score += 60;
+                    else if (normCandTitle.includes(normTargetTitle) || normTargetTitle.includes(normCandTitle)) score += 30;
                   }
-                  return {url: source.url, headers: source.http_headers, gain: source.gain, actualSource: 'YouTube Music', actualTrackId: videoId};
+                  const normTargetArtist = norm(target.artist);
+                  const authorText = norm(c.author);
+                  if (normTargetArtist && authorText.includes(normTargetArtist)) score += 40;
+                  if ((c.author || '').includes('Topic') || (c.author || '').includes('•')) score += 15;
+                  return {score, diffSec};
+                };
+                export async function __songAndroidStream({id, quality}) {
+                  let videoId = await getMatchedVideoId(id);
+                  const fetchDirect = async (vid) => {
+                    try {
+                      return await direct(vid);
+                    } catch (error) {
+                      if (error.code === 'unavailable' || error.code === 'signIn') throw error;
+                      visitor = '';
+                      return await direct(vid);
+                    }
+                  };
+                  let source;
+                  try {
+                    source = await fetchDirect(videoId);
+                  } catch (error) {
+                    if (error.code === 'unavailable') {
+                      host.storage.remove('yt:' + id);
+                      const rematched = await getMatchedVideoId(id);
+                      if (rematched && rematched !== videoId) {
+                        videoId = rematched;
+                        source = await fetchDirect(videoId);
+                      } else {
+                        throw error;
+                      }
+                    } else if (error.code === 'signIn') {
+                      throw error;
+                    } else {
+                      const failure = new Error('YouTube Music 当前未提供可直接播放的音频，此路径需要另行适配 yt-dlp');
+                      failure.code = 'unsupported'; throw failure;
+                    }
+                  }
+                  const streamType = /[?&]mime=audio%2Fmp4/i.test(source.url) ? 'm4a'
+                    : /[?&]mime=audio%2Fwebm/i.test(source.url) ? 'webm' : undefined;
+                  const headers = {...(source.http_headers || {}), 'User-Agent': visionUA};
+                  return {url: source.url, type: streamType, headers, gain: source.gain, actualSource: 'YouTube Music', actualTrackId: videoId};
                 }
             """.trimIndent()
             else -> ""
         }.let { if (it.isEmpty()) it else "\n$it\n" }
     }
+
+    private fun String.escapeJsLineSeparators(): String =
+        replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
     companion object {
         private const val ORIGIN_HOST = "song-plugin.invalid"

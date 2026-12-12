@@ -170,8 +170,10 @@ internal fun PlaylistWallArtwork(
     entranceDelayMs: Long = 0L,
     catalogUnderlay: (@Composable BoxScope.() -> Unit)? = null,
     backdropModifier: Modifier = Modifier,
+    localArtworkOnly: Boolean = false,
+    onLocalArtworkChange: (Uri?) -> Unit = {},
 ) {
-    val candidates = remember(songs, artworkFallbackUri, artworkFallbackSeed,
+    val candidates = if (localArtworkOnly) emptyList() else remember(songs, artworkFallbackUri, artworkFallbackSeed,
         featuredArtworkUri, featuredArtworkSeed, playlistCoverEntry, artworkDataReady) {
         val heroUri = featuredArtworkUri ?: playlistCoverEntry?.uri
         val heroIdentity = heroUri?.let { artworkDisplayIdentity(it.toString()) }
@@ -219,7 +221,14 @@ internal fun PlaylistWallArtwork(
             sourcePreview = sourcePreview,
             artworkDataReady = artworkDataReady,
             entranceDelayMs = entranceDelayMs,
+            localSongs = if (localArtworkOnly) songs else null,
         )
+        if (localArtworkOnly) {
+            val reportCover by rememberUpdatedState(onLocalArtworkChange)
+            LaunchedEffect(prepared.localFrontIdentity) {
+                reportCover(prepared.localFrontIdentity?.let(Uri::parse))
+            }
+        }
         val slotIdentities = prepared.stableSlots.orEmpty()
         val backingIdentity = remember(playlistCoverEntry, slotIdentities, prepared.covers) {
             playlistCoverEntry?.let { entry ->
@@ -333,7 +342,8 @@ internal fun PlaylistWallArtwork(
                         }
                         if (slotIdentities.size > 1) {
                             val upperCount = 1 + PlaylistRearCoverPoses.size // 9 upper slots (0..8)
-                            repeat(lowerRows * 2) { lowerSlot ->
+                            val lowerCount = if (localArtworkOnly) (slotIdentities.size - upperCount).coerceIn(0, lowerRows * 2) else lowerRows * 2
+                            repeat(lowerCount) { lowerSlot ->
                                 val row = lowerSlot / 2
                                 val column = lowerSlot % 2
                                 // Use dedicated lower slots 9..16 first so lower tiles do not repeat upper covers.
@@ -415,6 +425,12 @@ internal fun PlaylistWallArtwork(
             val frontIdentity = remember(playlistCoverEntry) {
                 artworkDisplayIdentity(playlistCoverEntry.uri.toString())
             }
+            val front = prepared.covers[frontIdentity]
+            val allowRecordedSource = !localArtworkOnly || (!artworkDataReady && songs.isEmpty()) || prepared.awaitingLocalSource
+            if (localArtworkOnly && front == null && !allowRecordedSource) {
+                // The first batch has checked the entry album. Return navigation to the row if its pixels are gone.
+                SideEffect { playlistCoverEntry.playlistSourceRetired = true }
+            }
             Box(Modifier.fillMaxWidth().height(wallHeight)
                 .graphicsLayer { translationY = -collapsedPx() }) {
                 PlaylistLandingCover(
@@ -422,7 +438,10 @@ internal fun PlaylistWallArtwork(
                     width = viewportWidth,
                     wallHeight = wallHeight,
                     collapsedPx = collapsedPx,
-                    front = prepared.covers[frontIdentity],
+                    front = front,
+                    localArtworkOnly = localArtworkOnly,
+                    otherLocalCover = prepared.localFrontIdentity?.let(prepared.covers::get),
+                    allowRecordedSource = allowRecordedSource,
                 )
             }
         }
@@ -437,6 +456,9 @@ private fun PlaylistLandingCover(
     wallHeight: Dp,
     collapsedPx: () -> Float,
     front: PreparedPlaylistWallCover?,
+    localArtworkOnly: Boolean,
+    otherLocalCover: PreparedPlaylistWallCover?,
+    allowRecordedSource: Boolean,
 ) {
     val currentCollapse by rememberUpdatedState(collapsedPx)
     var targetBounds by remember(entry) { mutableStateOf<Rect?>(null) }
@@ -459,7 +481,9 @@ private fun PlaylistLandingCover(
         }
         .graphicsLayer {
             rotationZ = pose.rotation
-            shadowElevation = 10.dp.toPx()
+            val hasPixels = front != null || otherLocalCover != null ||
+                (allowRecordedSource && (preview != null || entry.source.visual?.available == true))
+            shadowElevation = if (!localArtworkOnly || hasPixels) 10.dp.toPx() else 0f
             alpha = if (entry.progress() >= .995f) 1f else 0f
         }
         .clip(RoundedCornerShape(PlaylistCoverLandingCorner))
@@ -468,7 +492,7 @@ private fun PlaylistLandingCover(
             val source = entry.source.visual
             val layer = source?.layer
             drawContext.canvas.saveLayer(Rect(Offset.Zero, size), shade)
-            if (front == null && preview == null && source?.available == true && layer != null && !layer.isReleased &&
+            if (allowRecordedSource && front == null && preview == null && source?.available == true && layer != null && !layer.isReleased &&
                 layer.size.width > 0 && layer.size.height > 0) {
                 scale(size.width / layer.size.width, size.height / layer.size.height, Offset.Zero) {
                     drawLayer(layer)
@@ -480,7 +504,10 @@ private fun PlaylistLandingCover(
             if (!entry.landedDrawn) entry.landedDrawn = true
         }) {
         if (front != null) Image(front.painter, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        else if (preview != null) Image(preview, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else if (allowRecordedSource && preview != null) Image(preview, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else if (localArtworkOnly) otherLocalCover?.let {
+            Image(it.painter, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        }
         else ArtworkImage(entry.uri, Modifier.fillMaxSize(), cornerRadius = 0.dp, fallbackSeed = entry.uri.toString())
     }
 }
@@ -493,9 +520,11 @@ private fun PlaylistWallTile(
 ) {
     val cover = wall.covers[identity] ?: return
     if (cover.failed) {
-        ArtworkImage(null, modifier, cornerRadius = PlaylistCoverLandingCorner, fallbackSeed = identity)
+        if (wall.localCoverIdentities == null) {
+            ArtworkImage(null, modifier, cornerRadius = PlaylistCoverLandingCorner, fallbackSeed = identity)
+        }
     } else {
-        ArtistWallTile(ArtistWallImage(identity, cover.painter), modifier, wall.suppressTileCrossfade)
+        ArtistWallTile(ArtistWallImage(identity, cover.painter), modifier, wall.suppressTileCrossfade, wall.localCoverIdentities)
     }
 }
 
@@ -506,13 +535,16 @@ private fun ArtistWallTile(
     image: ArtistWallImage,
     modifier: Modifier,
     suppressCrossfade: () -> Boolean,
+    localCoverIdentities: Set<String>?,
 ) {
     val motion by rememberUpdatedState(LocalSongMotion.current)
     var visible by remember { mutableStateOf(image) }
     var incoming by remember { mutableStateOf<ArtistWallImage?>(null) }
     // Silently adopt a refreshed high-res painter for the SAME identity, or any tile upgrade
     // arriving while the unified wave entrance is still underway (no stacked partial crossfades).
-    if ((image.identity == visible.identity && incoming == null && image.painter !== visible.painter) ||
+    val removedLocalCover = localCoverIdentities != null &&
+        (visible.identity !in localCoverIdentities || incoming?.let { it.identity !in localCoverIdentities } == true)
+    if (removedLocalCover || (image.identity == visible.identity && incoming == null && image.painter !== visible.painter) ||
         (image.identity != visible.identity && suppressCrossfade())
     ) {
         visible = image

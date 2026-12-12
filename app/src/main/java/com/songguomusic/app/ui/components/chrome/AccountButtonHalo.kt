@@ -60,22 +60,39 @@ internal fun rememberAccountHaloPhase(visible: () -> Boolean): AccountHaloPhase 
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val animate = motion.animationsEnabled && LocalDecorativeMotionAllowed.current &&
         LocalWindowInfo.current.isWindowFocused && lifecycleState.isAtLeast(Lifecycle.State.RESUMED) && needsFrames
-    LaunchedEffect(animate, period) {
-        if (!animate) return@LaunchedEffect
-        var previous = withFrameNanos { it }
-        while (true) {
-            delay(ACCOUNT_HALO_FRAME_INTERVAL_MS)
-            withFrameNanos { now ->
-                val elapsed = now - previous
-                if (elapsed > 0L) phase.advance(elapsed, period)
+    val sharedClock = com.songguomusic.app.ui.motion.LocalSharedDecorativeClock.current
+    if (sharedClock != null) {
+        DisposableEffect(sharedClock, animate, period, phase) {
+            if (!animate) return@DisposableEffect onDispose { }
+            var previous = 0L
+            val listener: (Long) -> Unit = { now ->
+                if (previous != 0L) {
+                    val elapsed = (now - previous).coerceIn(0L, 100_000_000L)
+                    if (elapsed > 0L) phase.advance(elapsed, period)
+                }
                 previous = now
+            }
+            sharedClock.addDirectListener(listener)
+            onDispose { sharedClock.removeDirectListener(listener) }
+        }
+    } else {
+        LaunchedEffect(animate, period) {
+            if (!animate) return@LaunchedEffect
+            var previous = withFrameNanos { it }
+            while (true) {
+                delay(ACCOUNT_HALO_FRAME_INTERVAL_MS)
+                withFrameNanos { now ->
+                    val elapsed = now - previous
+                    if (elapsed > 0L) phase.advance(elapsed, period)
+                    previous = now
+                }
             }
         }
     }
     return phase
 }
 
-private const val ACCOUNT_HALO_FRAME_INTERVAL_MS = 28L
+private const val ACCOUNT_HALO_FRAME_INTERVAL_MS = 33L
 
 @Composable
 internal fun AccountButtonHalo(
@@ -106,23 +123,33 @@ private val AccountHaloOutset = 8.dp
 @Stable
 internal class AccountHaloPhase : FloatState {
     private val current = mutableFloatStateOf(.07f)
+    private var liveValue = .07f
     override val floatValue: Float get() = current.floatValue
     override val value: Float get() = floatValue
     private var drawFrame: ((Float) -> Unit)? = null
 
     fun advance(elapsedNanos: Long, period: Double) {
-        val phase = ((current.floatValue + elapsedNanos / period) % 1.0).toFloat()
-        current.floatValue = phase
-        drawFrame?.invoke(phase)
+        val phase = ((liveValue + elapsedNanos / period) % 1.0).toFloat()
+        liveValue = phase
+        val bounded = drawFrame
+        if (bounded != null) {
+            // Bounded native RenderNode draws directly without triggering Compose snapshot invalidations.
+            bounded(phase)
+        } else {
+            current.floatValue = phase
+        }
     }
 
     fun attach(draw: (Float) -> Unit) {
         drawFrame = draw
-        draw(current.floatValue)
+        draw(liveValue)
     }
 
     fun detach(draw: (Float) -> Unit) {
-        if (drawFrame === draw) drawFrame = null
+        if (drawFrame === draw) {
+            drawFrame = null
+            current.floatValue = liveValue
+        }
     }
 }
 

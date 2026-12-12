@@ -3,6 +3,7 @@ package com.songguomusic.app.data.remote
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.LyricWordTimingFormat
+import com.songguomusic.app.data.model.qqSongIdentifiers
 import com.songguomusic.app.lyrics.WordTimedLyricsParser
 import java.util.Base64
 import java.util.Locale
@@ -24,18 +25,21 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 /** QQ 音乐官方歌词：MusicU 为主，旧版 lyric CGI 仅作同平台回退。 */
 @Singleton
-class QqLyricsProvider @Inject constructor(
+class QqLyricsProvider internal constructor(
     private val client: OkHttpClient,
     private val json: Json,
-    private val accounts: PlatformAccountRepository,
+    private val readCookie: suspend () -> String?,
 ) : PlatformLyricsProvider {
+    @Inject constructor(client: OkHttpClient, json: Json, accounts: PlatformAccountRepository) :
+        this(client, json, { accounts.cookieOrNull(MusicSource.QQ) })
+
     override val source = MusicSource.QQ
 
     override suspend fun fetch(song: Song): PlatformLyricsPayload? = withContext(Dispatchers.IO) {
         if (song.source != source) return@withContext null
         val identifiers = qqLyricsIdentifiers(song)
         if (identifiers.songMid == null && identifiers.songId == null) return@withContext null
-        val cookie = readAttemptOrNull { accounts.cookieOrNull(source) }
+        val cookie = readAttemptOrNull { readCookie() }
 
         val primary = readAttemptOrNull { fetchFromMusicU(identifiers, cookie, requestWordTimings = true) }
         if (primary?.originalLrc?.let(::isUsableTimedLyrics) == true &&
@@ -146,30 +150,8 @@ internal data class QqLyricsIdentifiers(
  * Numeric-only legacy rows are retained without pretending their id is a MID.
  */
 internal fun qqLyricsIdentifiers(song: Song): QqLyricsIdentifiers {
-    fun nonBlank(value: String?): String? = value?.trim()?.takeIf(String::isNotBlank)
-    fun numericId(value: String?): Long? {
-        val digits = nonBlank(value)?.filter(Char::isDigit).orEmpty()
-        return digits.toLongOrNull()?.takeIf { it > 0L }
-    }
-
-    val remote = nonBlank(song.remoteId)
-    val explicitMid = sequenceOf(
-        song.platformData["mid"],
-        song.platformData["songmid"],
-        song.platformData["song_mid"],
-    ).mapNotNull(::nonBlank).firstOrNull()
-    val remoteIsNumeric = remote?.all(Char::isDigit) == true
-    val songMid = explicitMid ?: remote?.takeUnless { remoteIsNumeric }
-    val explicitSongId = sequenceOf(
-        song.platformData["songid"],
-        song.platformData["song_id"],
-        song.platformData["id"],
-        song.platformData["qqId"],
-    ).mapNotNull(::numericId).firstOrNull()
-    val songId = explicitSongId
-        ?: remote?.takeIf { remoteIsNumeric }?.let(::numericId)
-        ?: song.id.takeIf { songMid == null && it > 0L }
-    return QqLyricsIdentifiers(songMid, songId)
+    val identifiers = song.qqSongIdentifiers()
+    return QqLyricsIdentifiers(identifiers.mid, identifiers.id?.toLong())
 }
 
 /** QQ may HTML-escape either the Base64 envelope or its decoded LRC payload. */

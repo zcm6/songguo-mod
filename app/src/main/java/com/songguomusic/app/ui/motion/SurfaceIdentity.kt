@@ -199,8 +199,10 @@ internal fun Modifier.surfaceIdentity(progress: () -> Float, anchor: () -> Surfa
     val token = remember { Any() }
     DisposableEffect(visual, sourceOwnsStart) {
         visual?.consumers?.set(token) {
-            val value = currentProgress()
-            if (surfaceIdentitySourceOwnsOrigin(value, sourceOwnsStart)) Float.NaN else value
+            if (currentAnchor() == null) Float.NaN else {
+                val value = currentProgress()
+                if (surfaceIdentitySourceOwnsOrigin(value, sourceOwnsStart)) Float.NaN else value
+            }
         }
         onDispose { visual?.consumers?.remove(token) }
     }

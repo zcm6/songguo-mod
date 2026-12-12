@@ -4,6 +4,7 @@ import com.songguomusic.app.ui.theme.SongOutlinedTextField as OutlinedTextField
 
 import com.songguomusic.app.ui.theme.SongText as Text
 
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.animation.animateContentSize
 import com.songguomusic.app.ui.motion.LocalSongMotion
@@ -26,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.R
 import java.util.UUID
 
@@ -37,32 +39,35 @@ internal fun ColumnScope.CloudPlaylistCreationEditor(
     onBack: () -> Unit,
     onComplete: () -> Unit,
     onBusyChange: (Boolean) -> Unit,
+    expectedOwner: String,
     viewModel: CloudPlaylistCreationViewModel = hiltViewModel(),
 ) {
-    val id = rememberSaveable(song.stableKey) { UUID.randomUUID().toString() }
-    val operation = remember(id, song.stableKey) { viewModel.operation(id, song) }
+    val id = key(song.platformRowKey(), expectedOwner) { rememberSaveable { UUID.randomUUID().toString() } }
+    var submitted by key(id) { rememberSaveable { mutableStateOf(false) } }
+    val operation = remember(viewModel, id) { viewModel.operation(id, song, expectedOwner, restoredSubmission = submitted) }
     val state by operation.state.collectAsStateWithLifecycle()
-    val back = { if (!state.busy) { viewModel.forget(id); onBack() } }
-    val currentState by rememberUpdatedState(state)
-    DisposableEffect(id) { onDispose { if (!currentState.busy) viewModel.forget(id) } }
+    val activity = LocalActivity.current
+    DisposableEffect(viewModel, id) {
+        onDispose { if (activity?.isChangingConfigurations != true) viewModel.forget(id) }
+    }
     SideEffect { onBusyChange(state.busy) }
-        val complete = glassCommittedAction { viewModel.forget(id); onComplete() }
-        LaunchedEffect(state.complete) { if (state.complete) complete() }
-        PlaylistCreationForm(
-            name = if (state.created) state.name else name,
-            onNameChange = onNameChange,
-            onBack = back, backDismisses = false,
-            onSubmit = { viewModel.submit(id, song, name) },
-            busy = state.busy, nameEnabled = !state.created && !state.uncertainCreation,
-            error = state.error,
-            canSubmit = !state.uncertainCreation && !state.accountChanged,
-            submitLabel = when {
-                state.busy && state.created -> "正在收藏…"
-                state.busy -> "正在创建…"
-                state.created -> "重试收藏"
-                else -> "创建并收藏"
-            },
-        )
+    val complete = glassCommittedAction { onComplete() }
+    LaunchedEffect(state.complete) { if (state.complete) complete() }
+    PlaylistCreationForm(
+        name = if (state.created) state.name else name,
+        onNameChange = onNameChange,
+        onBack = { if (!state.busy) onBack() }, backDismisses = false,
+        onSubmit = { submitted = true; viewModel.submit(id, name) },
+        busy = state.busy, nameEnabled = !state.created && !state.uncertainCreation,
+        error = state.error,
+        canSubmit = operation.validationError == null && !state.uncertainCreation && !state.accountChanged,
+        submitLabel = when {
+            state.busy && state.created -> "正在收藏…"
+            state.busy -> "正在创建…"
+            state.created -> "重试收藏"
+            else -> "创建并收藏"
+        },
+    )
 }
 
 /** Shared form keeps local and cloud creation visually identical, including IME/validation. */

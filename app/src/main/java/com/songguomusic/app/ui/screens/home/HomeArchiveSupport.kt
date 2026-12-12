@@ -6,6 +6,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
@@ -69,21 +70,43 @@ internal fun rememberTimelineAmbientPhase(active: Boolean): State<Float> {
     val motion = LocalSongMotion.current
     val decorativeAllowed = LocalDecorativeMotionAllowed.current
     val windowFocused = LocalWindowInfo.current.isWindowFocused
-    LaunchedEffect(active, lifecycle, motion, decorativeAllowed, windowFocused) {
-        if (!active || !motion.spatialMotionEnabled || !decorativeAllowed || !windowFocused) return@LaunchedEffect
-        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            var lastFrame = withFrameNanos { it }
-            while (true) {
-                delay(TIMELINE_AMBIENT_FRAME_INTERVAL_MS)
-                withFrameNanos { frame ->
+    val sharedClock = com.songguomusic.app.ui.motion.LocalSharedDecorativeClock.current
+    val animate = active && motion.spatialMotionEnabled && decorativeAllowed && windowFocused
+    if (sharedClock != null) {
+        DisposableEffect(sharedClock, animate, motion.manualDurationScale, phase) {
+            if (!animate) return@DisposableEffect onDispose { }
+            var lastFrame = 0L
+            val listener: (Long) -> Unit = { frame ->
+                if (lastFrame != 0L) {
                     val elapsed = frame - lastFrame
                     if (elapsed > 0L) {
                         val elapsedSeconds = (elapsed / 1_000_000_000f).coerceAtMost(0.1f)
-                        // Raw clocks apply system and App rate once; a lifecycle restart keeps phase.
                         phase.floatValue = (phase.floatValue +
                             elapsedSeconds / (6.8f * motion.manualDurationScale.coerceAtLeast(.01f))) % 1f
                     }
-                    lastFrame = frame
+                }
+                lastFrame = frame
+            }
+            sharedClock.addDirectListener(listener)
+            onDispose { sharedClock.removeDirectListener(listener) }
+        }
+    } else {
+        LaunchedEffect(animate, lifecycle, motion) {
+            if (!animate) return@LaunchedEffect
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                var lastFrame = withFrameNanos { it }
+                while (true) {
+                    delay(TIMELINE_AMBIENT_FRAME_INTERVAL_MS)
+                    withFrameNanos { frame ->
+                        val elapsed = frame - lastFrame
+                        if (elapsed > 0L) {
+                            val elapsedSeconds = (elapsed / 1_000_000_000f).coerceAtMost(0.1f)
+                            // Raw clocks apply system and App rate once; a lifecycle restart keeps phase.
+                            phase.floatValue = (phase.floatValue +
+                                elapsedSeconds / (6.8f * motion.manualDurationScale.coerceAtLeast(.01f))) % 1f
+                        }
+                        lastFrame = frame
+                    }
                 }
             }
         }
@@ -91,7 +114,7 @@ internal fun rememberTimelineAmbientPhase(active: Boolean): State<Float> {
     return phase
 }
 
-private const val TIMELINE_AMBIENT_FRAME_INTERVAL_MS = 28L
+private const val TIMELINE_AMBIENT_FRAME_INTERVAL_MS = 40L
 
 /** Keep one completed window while the same observed history and filter generation is live. */
 internal class HomeListeningCoverReferences<T : Any> {

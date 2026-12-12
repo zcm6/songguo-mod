@@ -32,6 +32,12 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import java.io.IOException
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -58,7 +64,8 @@ internal class NeteaseXeapiClient(
 
     private val random = SecureRandom()
     private val keyMutex = Mutex()
-    private val deviceId = buildDeviceId(context)
+    private val appContext = context.applicationContext
+    private val deviceId by lazy { buildDeviceId(appContext) }
 
     @Volatile
     private var publicKeyState: PublicKeyState? = null
@@ -164,7 +171,7 @@ internal class NeteaseXeapiClient(
     }
 
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-    private fun postPlayback(
+    private suspend fun postPlayback(
         state: PublicKeyState,
         ids: String,
         level: String,
@@ -207,16 +214,7 @@ internal class NeteaseXeapiClient(
             .apply { session["MUSIC_U"]?.let { header("x-music-u", it) } }
             .post(form)
             .build()
-        val response = client.newCall(request).execute()
-        val encryptedResponse = try {
-            val responseBytes = response.body?.bytes() ?: ByteArray(0)
-            check(response.isSuccessful && responseBytes.isNotEmpty()) {
-                "NetEase XEAPI playback HTTP ${response.code}"
-            }
-            responseBytes
-        } finally {
-            response.close()
-        }
+        val encryptedResponse = executeCallBytesCancellable(client.newCall(request))
         val decrypted = aesEcb(EAPI_KEY, encryptedResponse, Cipher.DECRYPT_MODE)
         val plain = if (decrypted.size >= 2 && decrypted[0] == 0x1f.toByte() && decrypted[1] == 0x8b.toByte()) {
             GZIPInputStream(ByteArrayInputStream(decrypted)).use { it.readBytes() }
@@ -298,13 +296,45 @@ internal class NeteaseXeapiClient(
             doFinal(input)
         }
 
+    private suspend fun executeCallBytesCancellable(call: Call): ByteArray =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: okhttp3.Response) {
+                    try {
+                        response.use { res ->
+                            val bytes = res.body?.bytes() ?: ByteArray(0)
+                            if (!res.isSuccessful || bytes.isEmpty()) {
+                                if (cont.isActive) {
+                                    cont.resumeWithException(IllegalStateException("NetEase XEAPI playback HTTP ${res.code}"))
+                                }
+                            } else if (cont.isActive) {
+                                cont.resume(bytes)
+                            }
+                        }
+                    } catch (error: Throwable) {
+                        if (cont.isActive) cont.resumeWithException(error)
+                    }
+                }
+            })
+        }
+
     private fun parseCookie(cookie: String): Map<String, String> = buildMap {
         cookie.split(';').forEach { segment ->
             val index = segment.indexOf('=')
             if (index <= 0) return@forEach
             val key = segment.substring(0, index).trim()
             val rawValue = segment.substring(index + 1).trim()
-            put(key, runCatching { URLDecoder.decode(rawValue, "UTF-8") }.getOrDefault(rawValue))
+            val decoded = if ('%' in rawValue) {
+                runCatching { URLDecoder.decode(rawValue.replace("+", "%2B"), "UTF-8") }.getOrDefault(rawValue)
+            } else {
+                rawValue
+            }
+            put(key, decoded)
         }
     }
 

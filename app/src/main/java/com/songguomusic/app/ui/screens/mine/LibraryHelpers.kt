@@ -62,7 +62,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
 
-private val playlistCatalogSources = listOf(MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI)
+private val playlistCatalogSources = listOf(MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN)
 
 internal fun automaticLibraryCatalogs(
     libraryPageActive: Boolean,
@@ -125,16 +125,24 @@ internal fun CatalogAlbum.libraryItem() = UnifiedPlaylistUiModel(
 internal fun CatalogArtist.libraryItem() = UnifiedPlaylistUiModel(
     stableKey = stableKey, source = source, name = name, songCount = songCount ?: 0,
     artworkUrl = collectionArtwork(artworkUrl.orEmpty()).orEmpty(), destination = PlaylistDestination.Artist(this), countsAsPlaylist = false,
-    descriptionOverride = listOfNotNull("歌手", albumCount?.let { "$it 张专辑" }).joinToString(" · "),
+    descriptionOverride = listOfNotNull("歌手", songCount?.takeIf { source == MusicSource.LOCAL }?.let { "$it 首" },
+        albumCount?.let { "$it 张专辑" }).joinToString(" · "),
 )
 
 internal fun recentLibraryItems(
     visits: List<LibraryVisit>, playlists: List<UnifiedPlaylistUiModel>, accounts: Map<MusicSource, String>,
+    localDirectory: LocalMusicDirectory?,
 ): List<UnifiedPlaylistUiModel> {
     val byKey = playlists.associateBy { it.stableKey }
-    return visits.asSequence().filter { accounts[it.source] == it.accountId }
+    return visits.asSequence().filter { it.accountId.isNotBlank() && accounts[it.source] == it.accountId }
         .sortedByDescending { it.visitedAt }.mapNotNull { visit ->
-            visit.album?.libraryItem() ?: visit.artist?.libraryItem() ?: byKey[visit.key]
+            when (visit.source) {
+                MusicSource.LOCAL -> byKey[visit.key] ?: localDirectory?.itemsByKey?.get(visit.key)
+                MusicSource.QISHUI -> visit.album?.takeIf { com.songguomusic.app.data.model.isQishuiCatalogId(it.id) }?.libraryItem()
+                    ?: visit.artist?.takeIf { com.songguomusic.app.data.model.isQishuiCatalogId(it.id) }?.libraryItem()
+                    ?: byKey[visit.key]?.takeIf { it.source == MusicSource.QISHUI }
+                else -> visit.album?.libraryItem() ?: visit.artist?.libraryItem() ?: byKey[visit.key]
+            }
         }.distinctBy { it.stableKey }.toList()
 }
 

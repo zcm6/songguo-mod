@@ -50,6 +50,7 @@
     <!-- 歌曲操作 -->
     <string name="favorite">收藏</string>
     <string name="remove_favorite">取消收藏</string>
+    <string name="favorite_unknown">收藏状态未知，点按核对</string>
     <string name="add_to_playlist">添加到歌单</string>
     <string name="select_playlist">选择歌单</string>
     <string name="refresh_playlist">刷新歌单</string>

@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.platformRowKey
 import com.songguomusic.app.ui.components.AccountCardFusion
 import com.songguomusic.app.ui.components.chrome.rememberSongChromeNavigationMaterial
 import com.songguomusic.app.ui.components.chrome.songChromePlaybackMaterial
@@ -249,7 +250,7 @@ internal fun SongCollectionPagePullRefresh(
 internal fun songCollectionRowKeys(songs: List<Song>): List<String> {
     val occurrences = mutableMapOf<String, Int>()
     return songs.map { song ->
-        val stable = song.stableKey
+        val stable = song.platformRowKey()
         val identity = "${stable.length}:$stable${song.platformData["fileid"].orEmpty()}"
         val count = occurrences.getOrDefault(identity, 0)
         occurrences[identity] = count + 1

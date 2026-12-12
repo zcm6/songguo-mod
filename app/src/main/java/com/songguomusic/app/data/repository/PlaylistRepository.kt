@@ -41,6 +41,8 @@ class PlaylistRepository @Inject constructor(
         replay = 1,
     )
 
+    internal val playlistMemberships = playlistDao.observeAllSongs()
+
     val playlistSongCounts: Flow<Map<Long, Int>> = playlistDao.observeSongCounts()
         .map { rows -> rows.associate { it.playlistId to it.songCount } }
 

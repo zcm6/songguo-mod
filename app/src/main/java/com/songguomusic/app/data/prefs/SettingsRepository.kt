@@ -21,9 +21,11 @@ import com.songguomusic.app.ui.glass.GlassConfigJson
 import com.songguomusic.app.ui.glass.GlassTuningDocument
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -37,6 +39,9 @@ internal const val MIN_LYRICS_FONT_SIZE_SP = 18f
 internal const val MAX_LYRICS_FONT_SIZE_SP = 30f
 internal const val DEFAULT_NEIGHBOR_PREFETCH_COUNT = 3
 internal const val MAX_NEIGHBOR_PREFETCH_COUNT = 5
+internal const val DEFAULT_CROSSFADE_DURATION_SECONDS = 4
+internal const val MIN_CROSSFADE_DURATION_SECONDS = 1
+internal const val MAX_CROSSFADE_DURATION_SECONDS = 12
 internal const val ONBOARDING_SKIP_ALL_TOKEN = "*"
 
 internal fun decodeSeenOnboardingScenes(stored: String?): Set<String> =
@@ -44,6 +49,54 @@ internal fun decodeSeenOnboardingScenes(stored: String?): Set<String> =
 
 internal fun encodeSeenOnboardingScenes(scenes: Set<String>): String =
     scenes.filter(String::isNotBlank).sorted().joinToString(",")
+
+internal enum class AudioDecoderPreference(val storedValue: String, val label: String) {
+    SYSTEM("system", "智能优化"),
+    HARDWARE("hardware", "优先硬件"),
+    SOFTWARE("software", "优先软件");
+
+    companion object {
+        fun fromStored(value: String?): AudioDecoderPreference = entries.firstOrNull { it.storedValue == value } ?: SYSTEM
+    }
+}
+
+internal enum class AudioTransitionMode(val storedValue: String, val label: String) {
+    OFF("off", "关闭"),
+    CROSSFADE("crossfade", "交叉"),
+    AUTO_MIX("auto_mix", "智能");
+
+    companion object {
+        fun fromStored(value: String?, legacyFadeEnabled: Boolean? = null): AudioTransitionMode =
+            entries.firstOrNull { it.storedValue == value }
+                ?: if (legacyFadeEnabled == false) OFF else CROSSFADE
+    }
+}
+
+internal enum class AutoMixStyle(
+    val storedValue: String,
+    val label: String,
+    val description: String,
+) {
+    NATURAL("natural", "自然", "保留前尾奏意境，柔和衔接"),
+    BALANCED("balanced", "均衡", "兼顾对拍、低频互换与防人声重叠"),
+    DYNAMIC("dynamic", "动感", "收紧前尾奏，强化节奏与扫频");
+
+    companion object {
+        fun fromStored(value: String?): AutoMixStyle =
+            entries.firstOrNull { it.storedValue == value } ?: BALANCED
+    }
+}
+
+internal enum class DisplayRefreshRatePreference(val storedValue: String, val label: String) {
+    FOLLOW_DISPLAY("follow_display", "动态帧率"),
+    LOCKED_HIGH("locked_high", "全程高帧"),
+    POWER_SAVING_60("power_saving_60", "节能");
+
+    companion object {
+        fun fromStored(value: String?): DisplayRefreshRatePreference =
+            entries.firstOrNull { it.storedValue == value } ?: FOLLOW_DISPLAY
+    }
+}
 
 data class PlaybackInterruptionSettings(
     val resumeAfterInterruption: Boolean = true,
@@ -79,6 +132,12 @@ class SettingsRepository internal constructor(
         val RESUME_AFTER_INTERRUPTION = booleanPreferencesKey("resume_after_interruption")
         val ALLOW_CONCURRENT_PLAYBACK = booleanPreferencesKey("allow_concurrent_playback")
         val AUTO_ADAPT_QUALITY_BY_NETWORK = booleanPreferencesKey("auto_adapt_quality_by_network_v1")
+        val AUTO_SKIP_VIP_SONGS = booleanPreferencesKey("auto_skip_vip_songs_v1")
+        val AUDIO_DECODER = stringPreferencesKey("audio_decoder_preference_v1")
+        val AUDIO_FADE_ENABLED = booleanPreferencesKey("audio_fade_enabled_v1")
+        val AUDIO_TRANSITION_MODE = stringPreferencesKey("audio_transition_mode_v1")
+        val AUDIO_CROSSFADE_DURATION_SEC = intPreferencesKey("audio_crossfade_duration_sec_v1")
+        val AUDIO_AUTO_MIX_STYLE = stringPreferencesKey("audio_auto_mix_style_v1")
         val NEIGHBOR_PREFETCH_COUNT = intPreferencesKey("neighbor_prefetch_count_v1")
         val IMMERSIVE_SHELF_OPEN = booleanPreferencesKey("immersive_shelf_open")
         val SHOW_LYRICS_TRANSLATION = booleanPreferencesKey("show_lyrics_translation")
@@ -88,6 +147,8 @@ class SettingsRepository internal constructor(
         val NETEASE_PLAYBACK_QUALITY = stringPreferencesKey("netease_playback_quality")
         val QQ_PLAYBACK_QUALITY = stringPreferencesKey("qq_playback_quality")
         val KUGOU_PLAYBACK_QUALITY = stringPreferencesKey("kugou_playback_quality")
+        val QISHUI_PLAYBACK_QUALITY = stringPreferencesKey("qishui_playback_quality")
+        val BODIAN_PLAYBACK_QUALITY = stringPreferencesKey("bodian_playback_quality")
         val ONLY_LOGGED_IN_SEARCH_SOURCES = booleanPreferencesKey("only_logged_in_search_sources")
         val ARCHIVE_INCLUDE_SHORT_PREVIEWS = booleanPreferencesKey("archive_include_short_previews")
         val SKIP_LISTENING_DAY_REPLAY_PROMPT = booleanPreferencesKey("skip_listening_day_replay_prompt_v1")
@@ -96,6 +157,7 @@ class SettingsRepository internal constructor(
         val LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
         val GLASS_TUNING_DOCUMENT = stringPreferencesKey("liquid_glass_configuration_v1")
         val ANIMATION_SPEED = stringPreferencesKey("animation_speed_v1")
+        val DISPLAY_REFRESH_RATE = stringPreferencesKey("display_refresh_rate_v1")
         val EMILY_VISUAL_SETTINGS = stringPreferencesKey("emily_visual_settings_v1")
         val FONT_COLOR = longPreferencesKey("font_color_argb_v1")
         val HOME_BACKGROUND_IMAGE = stringPreferencesKey("home_background_image_v1")
@@ -154,6 +216,73 @@ class SettingsRepository internal constructor(
         store.edit { it[Keys.AUTO_ADAPT_QUALITY_BY_NETWORK] = enabled }
     }
 
+    internal val audioDecoderPreference: Flow<AudioDecoderPreference> = store.data.map { preferences ->
+        AudioDecoderPreference.fromStored(preferences.asMap()[Keys.AUDIO_DECODER] as? String)
+    }.catch { error ->
+        if (error is java.io.IOException) emit(AudioDecoderPreference.SYSTEM) else throw error
+    }.distinctUntilChanged()
+
+    internal suspend fun setAudioDecoderPreference(value: AudioDecoderPreference) {
+        store.edit { it[Keys.AUDIO_DECODER] = value.storedValue }
+    }
+
+    internal val audioTransitionMode: Flow<AudioTransitionMode> = store.data.map { preferences ->
+        val raw = preferences.asMap()
+        AudioTransitionMode.fromStored(
+            value = raw[Keys.AUDIO_TRANSITION_MODE] as? String,
+            legacyFadeEnabled = raw[Keys.AUDIO_FADE_ENABLED] as? Boolean,
+        )
+    }.catch { error ->
+        if (error is java.io.IOException) emit(AudioTransitionMode.CROSSFADE) else throw error
+    }.distinctUntilChanged()
+
+    internal suspend fun setAudioTransitionMode(mode: AudioTransitionMode) {
+        store.edit {
+            it[Keys.AUDIO_TRANSITION_MODE] = mode.storedValue
+            it[Keys.AUDIO_FADE_ENABLED] = mode != AudioTransitionMode.OFF
+        }
+    }
+
+    val crossfadeDurationSeconds: Flow<Int> = store.data.map { preferences ->
+        ((preferences.asMap()[Keys.AUDIO_CROSSFADE_DURATION_SEC] as? Int) ?: DEFAULT_CROSSFADE_DURATION_SECONDS)
+            .coerceIn(MIN_CROSSFADE_DURATION_SECONDS, MAX_CROSSFADE_DURATION_SECONDS)
+    }.catch { error ->
+        if (error is java.io.IOException) emit(DEFAULT_CROSSFADE_DURATION_SECONDS) else throw error
+    }.distinctUntilChanged()
+
+    suspend fun setCrossfadeDurationSeconds(seconds: Int) {
+        store.edit {
+            it[Keys.AUDIO_CROSSFADE_DURATION_SEC] =
+                seconds.coerceIn(MIN_CROSSFADE_DURATION_SECONDS, MAX_CROSSFADE_DURATION_SECONDS)
+        }
+    }
+
+    internal val autoMixStyle: Flow<AutoMixStyle> = store.data.map { preferences ->
+        AutoMixStyle.fromStored(preferences.asMap()[Keys.AUDIO_AUTO_MIX_STYLE] as? String)
+    }.catch { error ->
+        if (error is java.io.IOException) emit(AutoMixStyle.BALANCED) else throw error
+    }.distinctUntilChanged()
+
+    internal suspend fun setAutoMixStyle(style: AutoMixStyle) {
+        store.edit { it[Keys.AUDIO_AUTO_MIX_STYLE] = style.storedValue }
+    }
+
+    val audioFadeEnabled: Flow<Boolean> = audioTransitionMode
+        .map { it != AudioTransitionMode.OFF }
+        .distinctUntilChanged()
+
+    suspend fun setAudioFadeEnabled(enabled: Boolean) {
+        setAudioTransitionMode(if (enabled) AudioTransitionMode.CROSSFADE else AudioTransitionMode.OFF)
+    }
+
+    val autoSkipVipSongs: Flow<Boolean> = store.data.map { preferences ->
+        preferences.asMap()[Keys.AUTO_SKIP_VIP_SONGS] as? Boolean ?: true
+    }.distinctUntilChanged()
+
+    suspend fun setAutoSkipVipSongs(enabled: Boolean) {
+        store.edit { it[Keys.AUTO_SKIP_VIP_SONGS] = enabled }
+    }
+
     suspend fun setNeighborPrefetchCount(value: Int) {
         store.edit { it[Keys.NEIGHBOR_PREFETCH_COUNT] = value.coerceIn(0, MAX_NEIGHBOR_PREFETCH_COUNT) }
     }
@@ -193,21 +322,38 @@ class SettingsRepository internal constructor(
     /** Speed reads never rewrite missing, unknown or incorrectly typed values. */
     val animationSpeed: Flow<AnimationSpeed> = store.data.map { preferences ->
         AnimationSpeed.fromStored(preferences.asMap()[Keys.ANIMATION_SPEED] as? String)
-    }
+    }.distinctUntilChanged()
 
     suspend fun setAnimationSpeed(speed: AnimationSpeed) {
         store.edit { it[Keys.ANIMATION_SPEED] = speed.storedValue }
     }
 
+    internal val displayRefreshRatePreference: Flow<DisplayRefreshRatePreference> = store.data.map { preferences ->
+        DisplayRefreshRatePreference.fromStored(preferences.asMap()[Keys.DISPLAY_REFRESH_RATE] as? String)
+    }.catch { error ->
+        if (error is java.io.IOException) emit(DisplayRefreshRatePreference.FOLLOW_DISPLAY) else throw error
+    }.distinctUntilChanged()
+
+    internal suspend fun setDisplayRefreshRatePreference(value: DisplayRefreshRatePreference) {
+        store.edit { it[Keys.DISPLAY_REFRESH_RATE] = value.storedValue }
+    }
+
+    private val emilyMigrationChecked = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /** Upgrade legacy ruler units atomically before the first renderer snapshot is emitted. */
     val emilyVisualSettings: Flow<EmilyVisualSettings> = flow {
-        store.edit { preferences ->
-            // Collectors and setters share the same DataStore transaction boundary. Never
-            // rebase a schema-v2 choice (including an explicit zero), even on a fresh start.
-            val stored = preferences.asMap()[Keys.EMILY_VISUAL_SETTINGS] as? String
+        if (!emilyMigrationChecked.get()) {
+            val initial = store.data.first()
+            val stored = initial.asMap()[Keys.EMILY_VISUAL_SETTINGS] as? String
             if (EmilyVisualSettings.requiresStorageMigration(stored)) {
-                preferences[Keys.EMILY_VISUAL_SETTINGS] = EmilyVisualSettings.fromStored(stored).toStored()
+                store.edit { preferences ->
+                    val current = preferences.asMap()[Keys.EMILY_VISUAL_SETTINGS] as? String
+                    if (EmilyVisualSettings.requiresStorageMigration(current)) {
+                        preferences[Keys.EMILY_VISUAL_SETTINGS] = EmilyVisualSettings.fromStored(current).toStored()
+                    }
+                }
             }
+            emilyMigrationChecked.set(true)
         }
         emitAll(store.data.map { preferences ->
             EmilyVisualSettings.fromStored(preferences.asMap()[Keys.EMILY_VISUAL_SETTINGS] as? String)
@@ -221,7 +367,7 @@ class SettingsRepository internal constructor(
     /** Reads retain the original default and never migrate missing or invalid color choices. */
     val fontColor: Flow<FontColorPreference> = store.data.map { preferences ->
         FontColorPreference.fromStored(preferences.asMap()[Keys.FONT_COLOR])
-    }
+    }.distinctUntilChanged()
 
     suspend fun setFontColor(preference: FontColorPreference) {
         store.edit { preferences ->
@@ -396,7 +542,7 @@ class SettingsRepository internal constructor(
     val playModeName: Flow<String> = store.data
         .map { it[Keys.PLAY_MODE] ?: "LIST_LOOP" }
 
-    /** 三个平台各自记忆音质偏好，避免切换音源时互相覆盖。 */
+    /** 各在线平台各自记忆音质偏好，避免切换音源时互相覆盖。 */
     val playbackQualityPreferences: Flow<Map<MusicSource, PlaybackQuality>> = store.data
         .map { preferences ->
             mapOf(
@@ -411,6 +557,14 @@ class SettingsRepository internal constructor(
                 MusicSource.KUGOU to decodePlaybackQuality(
                     MusicSource.KUGOU,
                     preferences[Keys.KUGOU_PLAYBACK_QUALITY],
+                ),
+                MusicSource.QISHUI to decodePlaybackQuality(
+                    MusicSource.QISHUI,
+                    preferences[Keys.QISHUI_PLAYBACK_QUALITY],
+                ),
+                MusicSource.BODIAN to decodePlaybackQuality(
+                    MusicSource.BODIAN,
+                    preferences[Keys.BODIAN_PLAYBACK_QUALITY],
                 ),
             )
         }
@@ -449,6 +603,8 @@ class SettingsRepository internal constructor(
             MusicSource.NETEASE -> Keys.NETEASE_PLAYBACK_QUALITY
             MusicSource.QQ -> Keys.QQ_PLAYBACK_QUALITY
             MusicSource.KUGOU -> Keys.KUGOU_PLAYBACK_QUALITY
+            MusicSource.QISHUI -> Keys.QISHUI_PLAYBACK_QUALITY
+            MusicSource.BODIAN -> Keys.BODIAN_PLAYBACK_QUALITY
             else -> return
         }
         store.edit { preferences ->

@@ -134,8 +134,8 @@ internal fun AppStatementSettingsContent(
                 color = MaterialTheme.colorScheme.onSurface,
             )
             Text(
-                text = if (guideResetDone) "已重置，回到主页、音乐库、藏馆或播放页时将重新显示操作小技巧。"
-                else "如需重温主页编辑、3D CD 架、藏馆与沉浸舞台等隐性手势，可点击下方按钮重新开启。",
+                text = if (guideResetDone) "已重置，回到各页面后将重新显示引导。"
+                else "可重新显示各页面操作引导。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

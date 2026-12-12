@@ -152,6 +152,7 @@ internal class LyricsCacheFiles(
     private val nowMs: () -> Long = System::currentTimeMillis,
 ) {
     private val lock = Mutex()
+    private var tempCleanedOnStartup = false
 
     init { require(maxEntries > 0 && maxBytes > 0 && maxEntryBytes > 0) }
 
@@ -161,7 +162,10 @@ internal class LyricsCacheFiles(
             val digest = digest(key)
             val target = File(directory, "$digest.json")
             try {
-                cleanTemporaryFiles()
+                if (!tempCleanedOnStartup) {
+                    cleanTemporaryFiles()
+                    tempCleanedOnStartup = true
+                }
                 if (!target.isFile) return@withLock null
                 if (target.length() !in 1..maxEntryBytes) {
                     discard(target)
@@ -175,7 +179,10 @@ internal class LyricsCacheFiles(
                     return@withLock null
                 }
                 currentCoroutineContext().ensureActive()
-                target.setLastModified(nowMs())
+                val now = nowMs()
+                if (now - target.lastModified() >= 60 * 60_000L) {
+                    target.setLastModified(now)
+                }
                 entry
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -212,7 +219,6 @@ internal class LyricsCacheFiles(
                 if (!directory.isDirectory && !directory.mkdirs()) return@withLock false
                 temporary.outputStream().use { output ->
                     output.write(bytes)
-                    output.fd.sync()
                 }
                 currentCoroutineContext().ensureActive()
                 if (!isCurrent()) return@withLock false

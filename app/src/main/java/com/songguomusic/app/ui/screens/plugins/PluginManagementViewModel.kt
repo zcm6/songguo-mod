@@ -11,6 +11,8 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -244,8 +246,12 @@ internal class PluginManagementViewModel @Inject constructor(
         open(page.title, page.method, JsonObject(page.arguments + ("offset" to JsonPrimitive(previous + count))))
     }
 
-    fun play(rows: List<PluginCatalogRow>, index: Int) {
+    fun play(page: PluginPage, rows: List<PluginCatalogRow>, index: Int, pageActive: () -> Boolean) {
         val id = _state.value.pluginId ?: return
+        if (!pageActive() || _state.value.page !== page) return
+        val plugin = plugins.value.firstOrNull { it.manifest.id == id && it.enabled } ?: return
+        val requestedScope = repository.liveMetadataCacheScope(id) ?: return
+        val navigation = navigationRevision
         val tracks = rows.filter { it.kind == "track" }.map { it.value }
         val songs = repository.songs(id, JsonArray(tracks))
         val requestedId = tracks.getOrNull(index)?.pluginText("id").orEmpty()
@@ -257,15 +263,29 @@ internal class PluginManagementViewModel @Inject constructor(
         val matchingIndexes = songs.indices.filter { songs[it].remoteId == requestedId }
         val queueIndex = matchingIndexes.getOrNull(occurrence) ?: return
         val target = songs[queueIndex]
-        val playlistKey = "plugin:$id:${_state.value.page?.method}:${_state.value.page?.arguments}"
-        operate("正在连接") {
-            val playable = remoteMusicRepository.resolvePlayback(target).let { result ->
-                result.song ?: error(result.message ?: "此歌曲暂时无法播放")
+        val playlistKey = "plugin:$id:${page.method}:${page.arguments}"
+        val playerGuard = playerController.captureHistoryPlaybackGuard()
+        operate("正在连接") { revision ->
+            fun isCurrent() = pageActive() && revision == operationRevision && navigation == navigationRevision &&
+                _state.value.pluginId == id && _state.value.page === page &&
+                plugins.value.any { it.manifest.id == id && it.enabled && it.contentHash == plugin.contentHash } &&
+                repository.liveMetadataCacheScope(id) == requestedScope && playerController.isHistoryPlaybackGuardCurrent(playerGuard)
+            if (!isCurrent()) return@operate
+            val result = try {
+                remoteMusicRepository.resolvePlayback(target)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (isCurrent()) throw error
+                return@operate
             }
-            val name = plugins.value.firstOrNull { it.manifest.id == id }?.manifest?.name ?: id
-            playerController.playOnlineQueue(songs, queueIndex, playable, name,
-                playlistKey = playlistKey)
-            _state.update { it.copy(notice = "已加入播放队列") }
+            currentCoroutineContext().ensureActive()
+            if (!isCurrent() || result.externalStarted) return@operate
+            val playable = result.song ?: error(result.message ?: "此歌曲暂时无法播放")
+            if (playerController.playOnlineQueue(songs, queueIndex, playable, plugin.manifest.name, playlistKey = playlistKey)) {
+                _state.update { it.copy(notice = "已加入播放队列") }
+            }
         }
     }
 

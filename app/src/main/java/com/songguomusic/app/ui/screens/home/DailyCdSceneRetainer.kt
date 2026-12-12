@@ -28,10 +28,14 @@ internal class DailyCdSceneRetainer private constructor(private val activity: Co
     private var owner: Any? = null
     private var destroyed = false
     private var hiddenAtMs: Long? = null
+    private var parkedAtMs: Long? = null
     private var discardOnRelease = false
     private val main = Handler(Looper.getMainLooper())
     private val expireParked = Runnable {
-        if (backgroundDeadlineMs()?.let { SystemClock.elapsedRealtime() >= it } == true) clearParked()
+        val now = SystemClock.elapsedRealtime()
+        val bgExpired = backgroundDeadlineMs()?.let { now >= it } == true
+        val fgExpired = parkedDeadlineMs()?.let { now >= it } == true
+        if (bgExpired || fgExpired) clearParked()
     }
     private val evictExpiredWhileFrozen = Runnable {
         if (!destroyed) clearParked()
@@ -46,6 +50,7 @@ internal class DailyCdSceneRetainer private constructor(private val activity: Co
         check(!destroyed)
         main.removeCallbacks(expireParked)
         main.removeCallbacks(evictExpiredWhileFrozen)
+        parkedAtMs = null
         owner = null
         scene?.parkForReuse()
         if (!attachedHost) (scene?.parent as? ViewGroup)?.removeView(scene)
@@ -65,6 +70,7 @@ internal class DailyCdSceneRetainer private constructor(private val activity: Co
         return Lease(view, checkNotNull(catalog), { !destroyed && owner === token }, {
             if (!destroyed && owner === token) {
                 owner = null
+                parkedAtMs = SystemClock.elapsedRealtime()
                 view.parkForReuse()
                 if (!attachedHost) (view.parent as? ViewGroup)?.removeView(view)
                 if (discardOnRelease) clearParked() else scheduleParkedEviction()
@@ -88,15 +94,24 @@ internal class DailyCdSceneRetainer private constructor(private val activity: Co
         scene = null
         scopeKey = null
         catalog = null
+        parkedAtMs = null
         discardOnRelease = false
     }
 
     private fun backgroundDeadlineMs(): Long? = hiddenAtMs?.let { it + BACKGROUND_RETAIN_MS }
 
+    private fun parkedDeadlineMs(): Long? = parkedAtMs?.let { it + FOREGROUND_PARKED_RETAIN_MS }
+
     private fun scheduleParkedEviction() {
         main.removeCallbacks(expireParked)
-        val deadline = backgroundDeadlineMs() ?: return
         if (scene == null || owner != null) return
+        val bg = backgroundDeadlineMs()
+        val fg = parkedDeadlineMs()
+        val deadline = when {
+            bg != null && fg != null -> minOf(bg, fg)
+            bg != null -> bg
+            else -> fg
+        } ?: return
         val remaining = deadline - SystemClock.elapsedRealtime()
         if (remaining <= 0L) clearParked() else main.postDelayed(expireParked, remaining)
     }
@@ -171,6 +186,7 @@ internal class DailyCdSceneRetainer private constructor(private val activity: Co
 
     companion object {
         private const val BACKGROUND_RETAIN_MS = 60_000L
+        private const val FOREGROUND_PARKED_RETAIN_MS = 90_000L
 
         private fun activityFor(context: Context): ComponentActivity? {
             var current = context
