@@ -74,24 +74,24 @@ class QqVipQueuePlaybackTest {
         listOf(false, true).forEach { trial ->
             val returned = observed.copy(remoteStreamUrl = "https://example.invalid/current-$trial",
                 remoteHeaders = mapOf("X-Fixture" to "current"), isTrial = trial)
-            val playable = requireNotNull(authorizedQqQueueSong(legacy, returned, queue))
+            val playable = requireNotNull(authorizedQqQueueSong(legacy, returned, queue, 1L, 1L))
             assertEquals(legacy.stableKey, playable.stableKey)
             assertEquals(returned.remoteStreamUrl, playable.remoteStreamUrl)
             assertEquals(returned.remoteHeaders, playable.remoteHeaders)
             assertEquals(trial, playable.isTrial)
             assertFalse(denial.copy(song = returned).deniesQqVip(legacy, queue))
         }
-        assertNull(authorizedQqQueueSong(legacy, observed, queue))
-        assertNull(authorizedQqQueueSong(legacy, observed.copy(remoteStreamUrl = "content://media/external/audio/42"), queue))
+        assertNull(authorizedQqQueueSong(legacy, observed, queue, 1L, 1L))
+        assertNull(authorizedQqQueueSong(legacy, observed.copy(remoteStreamUrl = "content://media/external/audio/42"), queue, 1L, 1L))
         val wrongSource = observed.copy(source = MusicSource.KUGOU, remoteStreamUrl = "https://example.invalid/other")
-        assertNull(authorizedQqQueueSong(legacy, wrongSource, queue))
-        assertNull(authorizedQqQueueSong(wrongSource, wrongSource, listOf(wrongSource)))
+        assertNull(authorizedQqQueueSong(legacy, wrongSource, queue, 1L, 1L))
+        assertNull(authorizedQqQueueSong(wrongSource, wrongSource, listOf(wrongSource), 1L, 1L))
     }
 
     @Test fun onlyTheAuthorizedInstalledOccurrenceCanCreateATimedQqRecent() {
         val denied = requireNotNull(denial.qqVipDeniedMetadata(legacy, listOf(legacy)))
         val playable = requireNotNull(authorizedQqQueueSong(legacy,
-            observed.copy(remoteStreamUrl = "https://example.invalid/current"), listOf(legacy)))
+            observed.copy(remoteStreamUrl = "https://example.invalid/current"), listOf(legacy), 1L, 1L))
         assertFalse(canRecordRecentQueueSelection(denied, false, denied.stableKey, denied.platformRowKey()))
         assertFalse(canRecordRecentQueueSelection(playable, false, null, null))
         assertFalse(canRecordRecentQueueSelection(playable, false, playable.stableKey, "another-row"))
@@ -210,6 +210,40 @@ class QqVipQueuePlaybackTest {
             assertEquals(1, notices)
             assertEquals(0, advances)
         }
+    }
+
+    @Test(timeout = 5_000L) fun latePrefetchedQqResultCannotReplaceFailedNewAccountResolution() = runBlocking<Unit> {
+        val accounts = PlaybackAuthorities()
+        val oldOwner = accounts.owner(observed)
+        val stream = observed.copy(remoteStreamUrl = "https://example.invalid/old")
+        val cached = NeighborAudioResolution(observed.neighborAudioIdentity(), stream, oldOwner, "old", "old-key", 0L)
+        val oldStarted = CompletableDeferred<Unit>()
+        val oldReturns = CompletableDeferred<Unit>()
+        val replacementFailed = CompletableDeferred<Unit>()
+        val installed = mutableListOf<Song>()
+        val read = async {
+            accounts.qqReads.read(selected = { true }) { revision ->
+                val result = if (revision == oldOwner.revision) {
+                    oldStarted.complete(Unit)
+                    withContext(NonCancellable) { oldReturns.await() }
+                    PlaybackResolution(cached.song, null)
+                } else {
+                    assertFalse(cached.isUsableFor(observed, accounts.owner(observed), 100L))
+                    replacementFailed.complete(Unit)
+                    PlaybackResolution(null, "新账号未获授权")
+                }
+                result.song?.let {
+                    authorizedQqQueueSong(observed, it, listOf(observed), revision, accounts.qqReads.revision)
+                        ?.let(installed::add)
+                }
+            }
+        }
+        oldStarted.await()
+        assertTrue(accounts.invalidate(setOf(MusicSource.QQ)))
+        replacementFailed.await()
+        oldReturns.complete(Unit)
+        read.await()
+        assertTrue(installed.isEmpty())
     }
 
     @Test(timeout = 5_000L) fun ordinaryAccountRefreshRetriesAtTheLatestPositionForBothPlayAndPausedPreparation() = runBlocking<Unit> {

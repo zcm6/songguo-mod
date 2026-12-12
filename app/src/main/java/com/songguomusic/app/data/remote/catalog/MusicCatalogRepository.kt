@@ -105,11 +105,13 @@ class MusicCatalogRepository internal constructor(
         val start = offset.coerceAtLeast(0)
         val size = limit.coerceIn(1, 50)
         val key = CatalogMetadataChange(artist.source, CatalogMetadataKind.ARTIST_SONGS, artist.id, artist.secondaryId, start, size)
-        return checkNotNull(metadata.read(key, 180_000L, force) {
+        val page = checkNotNull(metadata.read(key, 180_000L, force) {
             CatalogMetadataPayload(songs = catalogWork {
-                provider(artist.source).getArtistSongs(artist, start, size).sameSource(artist.source).forwardOnly(start)
+                provider(artist.source).getArtistSongs(artist, start, size).sameSource(artist.source)
             })
         }.songs)
+        // Older cached Netease pages lost the raw "more" flag but may still carry the total.
+        return page.forwardOnly(start, checkEmptyTotal = artist.source == MusicSource.NETEASE)
     }
 
     suspend fun getArtistAlbums(
@@ -274,12 +276,13 @@ private fun CatalogPage<Song>.sameSource(source: MusicSource) = copy(
     items = items.filter { it.source == source }.distinctBy(Song::stableKey),
 )
 
-private fun <T> CatalogPage<T>.forwardOnly(offset: Int): CatalogPage<T> {
+private fun <T> CatalogPage<T>.forwardOnly(offset: Int, checkEmptyTotal: Boolean = false): CatalogPage<T> {
     val candidate = nextOffset
     val claimsMore = candidate != null && (total == null || candidate < total)
     val detectedStall = stalledReason ?: when {
         claimsMore && candidate <= offset -> "分页游标停滞，未能确认已加载全部歌曲"
-        claimsMore && items.isEmpty() -> "分页未返回新增歌曲，未能确认已加载全部歌曲"
+        items.isEmpty() && (claimsMore || (checkEmptyTotal && total != null && total > offset)) ->
+            "分页未返回新增歌曲，未能确认已加载全部歌曲"
         else -> null
     }
     return copy(

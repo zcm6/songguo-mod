@@ -218,8 +218,7 @@ class PlaybackService : MediaSessionService() {
         // Focus loss is an interruption of ongoing playback, not an explicit user pause.
         // Demoting here lets the OS stop this idle service while the other app remains open,
         // destroying both the player and its resume request before the interruption finishes.
-        val interruptionHold = playerController.interruptionResumePending.value ||
-            playerController.isExpectingInterruptionResume(session.player)
+        val interruptionHold = playerController.interruptionResumePending.value
         return super.onUpdateNotificationAsync(session, requiresPlaybackForeground(
             requested = startInForegroundRequired,
             playWhenReady = session.player.playWhenReady,

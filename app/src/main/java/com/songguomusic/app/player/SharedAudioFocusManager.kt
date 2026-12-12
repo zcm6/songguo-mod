@@ -6,7 +6,6 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 
 /**
  * Pure focus transition reducer so AudioFocus continuity rules are directly unit-testable.
@@ -47,10 +46,6 @@ internal class SharedAudioFocusState {
         transientlyPaused = false
         duckScale = 1f
         return duckChanged
-    }
-
-    fun clearTransientPause() {
-        transientlyPaused = false
     }
 
     fun onFocusChange(focusChange: Int, allowConcurrentPlayback: Boolean): EventResult {
@@ -96,19 +91,40 @@ internal class SharedAudioFocusState {
     }
 }
 
+internal class PlaybackFocusRequest(val request: () -> Boolean, val abandon: () -> Unit)
+
+internal fun platformFocusRequest(context: Context, onChange: (Int) -> Unit): PlaybackFocusRequest {
+    val manager = context.getSystemService(AudioManager::class.java)
+    val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+        .setAudioAttributes(
+            PlatformAudioAttributes.Builder()
+                .setUsage(PlatformAudioAttributes.USAGE_MEDIA)
+                .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MUSIC)
+                .build(),
+        )
+        .setWillPauseWhenDucked(false)
+        .setAcceptsDelayedFocusGain(false)
+        .setOnAudioFocusChangeListener({ onChange(it) }, Handler(Looper.getMainLooper()))
+        .build()
+    return PlaybackFocusRequest(
+        request = { manager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED },
+        abandon = { manager.abandonAudioFocusRequest(request) },
+    )
+}
+
 /**
  * Single controller-owned AudioFocus lease shared across primary and outgoing A/B decks.
  * All callbacks execute serialized on the Main Looper alongside [PlayerController].
  */
 internal class SharedAudioFocusManager(
-    context: Context,
+    private val createRequest: ((Int) -> Unit) -> PlaybackFocusRequest,
     initialAllowConcurrent: Boolean,
     private val onDuckScaleChanged: (Float) -> Unit,
-    private val onFocusLost: (transient: Boolean) -> Unit,
+    private val onFocusLost: (transient: Boolean) -> Boolean,
     private val onTransientFocusRegained: () -> Unit,
 ) {
-    private val audioManager = context.getSystemService(AudioManager::class.java)
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private var activeRequest: PlaybackFocusRequest? = null
+    private var awaitingResume = false
     private val state = SharedAudioFocusState()
     private var allowConcurrentPlayback: Boolean = initialAllowConcurrent
 
@@ -116,16 +132,17 @@ internal class SharedAudioFocusManager(
     val isTransientlyPaused: Boolean get() = state.transientlyPaused
     val duckScale: Float get() = state.duckScale
 
-    private val focusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        Log.i("SongAudioFocus", "change=$focusChange allowConcurrent=$allowConcurrentPlayback")
+    private fun onFocusChange(focusChange: Int) {
         when (state.onFocusChange(focusChange, allowConcurrentPlayback)) {
             SharedAudioFocusState.EventResult.LOST_PERMANENT -> {
                 onDuckScaleChanged(1f)
+                abandonFocus()
                 onFocusLost(false)
             }
             SharedAudioFocusState.EventResult.LOST_TRANSIENT -> {
                 onDuckScaleChanged(1f)
-                onFocusLost(true)
+                awaitingResume = true
+                if (!onFocusLost(true)) abandonFocus()
             }
             SharedAudioFocusState.EventResult.DUCK_CHANGED -> {
                 onDuckScaleChanged(state.duckScale)
@@ -138,17 +155,12 @@ internal class SharedAudioFocusManager(
         }
     }
 
-    private val focusRequest: AudioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-        .setAudioAttributes(
-            PlatformAudioAttributes.Builder()
-                .setUsage(PlatformAudioAttributes.USAGE_MEDIA)
-                .setContentType(PlatformAudioAttributes.CONTENT_TYPE_MUSIC)
-                .build(),
-        )
-        .setWillPauseWhenDucked(false)
-        .setAcceptsDelayedFocusGain(false)
-        .setOnAudioFocusChangeListener(focusListener, mainHandler)
-        .build()
+    private fun newRequest(): PlaybackFocusRequest {
+        // The main looper can still deliver events for an abandoned request after a new Play.
+        lateinit var request: PlaybackFocusRequest
+        request = createRequest { change -> if (activeRequest === request) onFocusChange(change) }
+        return request
+    }
 
     /**
      * Ensures OS AudioFocus is held before starting playback.
@@ -157,6 +169,7 @@ internal class SharedAudioFocusManager(
     fun acquireFocus(): Boolean {
         if (allowConcurrentPlayback) return true
         if (!state.shouldRequestOsFocus(allowConcurrentPlayback)) {
+            awaitingResume = false
             if (state.duckScale != 1f) {
                 state.onOsFocusGranted()
                 onDuckScaleChanged(1f)
@@ -164,9 +177,11 @@ internal class SharedAudioFocusManager(
             return true
         }
         val granted = runCatching {
-            audioManager.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        }.getOrDefault(true)
+            val request = activeRequest ?: newRequest()
+            request.request().also { if (it) activeRequest = request }
+        }.getOrDefault(false)
         if (granted) {
+            awaitingResume = false
             state.onOsFocusGranted()
             onDuckScaleChanged(1f)
         }
@@ -174,16 +189,17 @@ internal class SharedAudioFocusManager(
     }
 
     fun abandonFocus() {
-        val hadFocusOrTransient = state.hasFocus || state.transientlyPaused || state.duckScale != 1f
+        val request = activeRequest
+        activeRequest = null
+        awaitingResume = false
         val duckChanged = state.onAbandoned()
         if (duckChanged) onDuckScaleChanged(1f)
-        if (hadFocusOrTransient) {
-            runCatching { audioManager.abandonAudioFocusRequest(focusRequest) }
-        }
+        if (request != null) runCatching { request.abandon() }
     }
 
-    fun clearTransientPause() {
-        state.clearTransientPause()
+    /** A GAIN only wakes the watcher. The lease is claimed by acquireFocus after its checks. */
+    fun cancelPendingResume() {
+        if (awaitingResume) abandonFocus()
     }
 
     fun updateAllowConcurrentPlayback(allow: Boolean, isActivelyPlaying: Boolean) {

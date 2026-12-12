@@ -530,9 +530,46 @@ internal fun inAppQueueSelection(
     } to newIndex
 }
 
+/** In-memory provenance only. No credentials or signed URLs are carried by a deck owner. */
+internal data class PlaybackAuthority(val source: MusicSource, val revision: Long, val pluginId: String? = null)
+
+internal data class CrossfadeOwners(val outgoing: PlaybackAuthority, val incoming: PlaybackAuthority)
+
+/** Main-thread snapshot shared by queue resolution, prefetch and the two overlap decks. */
+internal class PlaybackAuthorities {
+    val qqReads = QqPlaybackAccountReads()
+    private val revisions = mutableMapOf<MusicSource, Long>()
+    private val pluginRevisions = mutableMapOf<String, Long>()
+
+    private fun revision(source: MusicSource, pluginId: String?): Long = when (source) {
+        MusicSource.QQ -> qqReads.revision
+        MusicSource.PLUGIN -> pluginRevisions[pluginId] ?: 0L
+        else -> revisions[source] ?: 0L
+    }
+
+    fun owner(song: Song) = PlaybackAuthority(song.source, revision(song.source, song.pluginId), song.pluginId)
+    fun isCurrent(owner: PlaybackAuthority) = owner.revision == revision(owner.source, owner.pluginId)
+
+    /** Returns true if an in-flight selected QQ read owns the retry. */
+    fun invalidate(sources: Set<MusicSource>, pluginId: String? = null): Boolean {
+        for (source in sources) {
+            when (source) {
+                MusicSource.QQ -> Unit
+                MusicSource.PLUGIN -> pluginRevisions[requireNotNull(pluginId)] = revision(source, pluginId) + 1
+                else -> revisions[source] = revision(source, null) + 1
+            }
+        }
+        return MusicSource.QQ in sources && qqReads.accountChanged()
+    }
+}
+
 /** A QQ metadata row without a stream would otherwise fall back to a local MediaStore URI. */
-internal fun authorizedQqQueueSong(row: Song, resolved: Song, queue: List<Song>): Song? =
-    resolved.takeIf { row.source == MusicSource.QQ && it.remoteStreamUrl?.toHttpUrlOrNull() != null }
+internal fun authorizedQqQueueSong(
+    row: Song, resolved: Song, queue: List<Song>, resolvedRevision: Long, currentRevision: Long,
+): Song? =
+    resolved.takeIf {
+        resolvedRevision == currentRevision && row.source == MusicSource.QQ && it.remoteStreamUrl?.toHttpUrlOrNull() != null
+    }
         ?.let { resolvedQueueSong(row, it, queue) }
 
 internal fun PlaybackResolution.qqVipDeniedMetadata(row: Song, queue: List<Song>): Song? {
@@ -546,7 +583,7 @@ internal fun PlaybackResolution.deniesQqVip(row: Song, queue: List<Song>): Boole
 
 internal fun sameQishuiPlaybackAccount(first: PlatformSession?, second: PlatformSession?): Boolean =
     first?.loggedIn == second?.loggedIn && first?.credentialGeneration == second?.credentialGeneration &&
-        first?.userId == second?.userId
+        first?.userId == second?.userId && first?.vipKnown == second?.vipKnown && first?.vipType == second?.vipType
 
 internal fun sameQqPlaybackAccount(first: PlatformSession?, second: PlatformSession?): Boolean =
     first?.userId == second?.userId && first?.loggedIn == second?.loggedIn &&

@@ -50,8 +50,23 @@ internal fun isExternalPlaybackDeviceType(deviceType: Int): Boolean = when (devi
         )
 }
 
+/** One interruption owns the original track, route requirement and deadline across all retries. */
+internal class InterruptionResumeAuthorization(
+    val mediaId: String,
+    private val startedAtMs: Long,
+    val requiresExternalOutput: Boolean,
+) {
+    fun allows(currentId: String?, nowMs: Long, pausedByUser: Boolean, hasExternalOutput: () -> Boolean): Boolean =
+        !pausedByUser && currentId == mediaId && nowMs - startedAtMs in 0 until MAX_WATCH_MS &&
+            (!requiresExternalOutput || hasExternalOutput())
+
+    companion object {
+        const val MAX_WATCH_MS = 30 * 60_000L
+    }
+}
+
 /**
- * Media3 owns AudioFocus; this handler hardens recovery across real-world Android/OEM edge cases:
+ * SharedAudioFocusManager owns AudioFocus; this handler owns auto-resume authorization:
  * - Uses real-time AudioFlinger [AudioManager.isMusicActive] as ground truth for `USAGE_MEDIA`/
  *   `USAGE_GAME` streams so stale PAUSED/IDLE AudioTracks retained by short-video/social apps in
  *   [AudioManager.getActivePlaybackConfigurations] (until the user manually leaves that app)
@@ -75,7 +90,7 @@ internal class PlaybackInterruptionHandler(
     private val onFocusInterrupted: () -> Unit = {},
     private val shouldIgnoreFocusLoss: () -> Boolean = { false },
     private val isRecoveryInFlight: () -> Boolean = { false },
-    private val resume: () -> Unit,
+    private val resume: (stillAuthorized: () -> Boolean) -> Unit,
 ) : Player.Listener {
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val mainHandler = HandlerCompat.createAsync(Looper.getMainLooper())
@@ -87,16 +102,15 @@ internal class PlaybackInterruptionHandler(
     private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
     private var deviceCallback: AudioDeviceCallback? = null
     private var modeListener: Any? = null
-    private var startedWithExternalOutput = false
+    private var authorization: InterruptionResumeAuthorization? = null
     private var recoveringInternally = false
     private var recoveryAttemptActive = false
     private var generation = 0L
 
-    val isWatching: Boolean
-        get() = gate.pending || watch?.isActive == true
+    val isWatching: Boolean get() = authorization != null
 
-    /** Nudge an already-armed watcher when the user returns to foreground (never starts unrequested play). */
-    fun nudgeOnAppForeground() {
+    /** Focus gain and foreground events may only wake an already authorized watch. */
+    fun nudgeWatcher() {
         if (isWatching) {
             watchWakeups?.trySend(Unit)
         }
@@ -170,6 +184,11 @@ internal class PlaybackInterruptionHandler(
             .any { isExternalPlaybackDeviceType(it.type) }
     }.getOrDefault(false)
 
+    private fun canResume(permit: InterruptionResumeAuthorization): Boolean =
+        settings.resumeAfterInterruption && !settings.allowConcurrentPlayback && player.playerError == null &&
+            permit.allows(player.currentMediaItem?.mediaId, SystemClock.elapsedRealtime(),
+                shouldIgnoreFocusLoss(), ::hasExternalAudioOutput)
+
     private fun isAudioBusy(elapsedSinceInterruptMs: Long): Pair<Boolean, Boolean> {
         val communicationActive = audioManager.mode != AudioManager.MODE_NORMAL
         // Non-music interrupting streams (calls, alarms, ringtones, assistants) may not route on
@@ -186,20 +205,21 @@ internal class PlaybackInterruptionHandler(
     }
 
     private fun watchInterruption(transient: Boolean) {
-        if (gate.pending) {
+        if (isWatching) {
             gate.markTransient(transient)
             return
         }
         val id = player.currentMediaItem?.mediaId ?: return
-        cancelResume()
-        val request = generation
+        val request = ++generation
         val watchStartMs = SystemClock.elapsedRealtime()
-        startedWithExternalOutput = hasExternalAudioOutput()
+        val permit = InterruptionResumeAuthorization(id, watchStartMs, hasExternalAudioOutput())
+        authorization = permit
         gate.arm(id, watchStartMs, transient = transient)
         onPendingChanged(true)
-        ContextCompat.registerReceiver(context, noisyReceiver,
-            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_NOT_EXPORTED)
-        receiverRegistered = true
+        receiverRegistered = runCatching {
+            ContextCompat.registerReceiver(context, noisyReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_NOT_EXPORTED)
+        }.isSuccess
 
         val changes = Channel<Unit>(Channel.CONFLATED)
         watchWakeups = changes
@@ -209,14 +229,14 @@ internal class PlaybackInterruptionHandler(
             }
         }
         playbackCallback = callback
-        audioManager.registerAudioPlaybackCallback(callback, mainHandler)
+        runCatching { audioManager.registerAudioPlaybackCallback(callback, mainHandler) }
 
         // Guard against headphone/BT unplug while already paused in a phone call (where Android
         // often skips ACTION_AUDIO_BECOMING_NOISY because our stream wasn't actively outputting).
         val devCb = object : AudioDeviceCallback() {
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
                 if (request != generation) return
-                if (startedWithExternalOutput &&
+                if (permit.requiresExternalOutput &&
                     removedDevices.any { isExternalPlaybackDeviceType(it.type) } &&
                     !hasExternalAudioOutput()
                 ) {
@@ -244,16 +264,14 @@ internal class PlaybackInterruptionHandler(
                 var retryCount = 0
                 while (gate.pending && request == generation) {
                     val now = SystemClock.elapsedRealtime()
-                    if (now - watchStartMs >= MAX_INTERRUPTION_WATCH_MS) {
-                        Log.i("SongInterruption", "interruption watch expired after ${MAX_INTERRUPTION_WATCH_MS}ms")
-                        break
-                    }
+                    val remaining = InterruptionResumeAuthorization.MAX_WATCH_MS - (now - watchStartMs)
+                    if (remaining <= 0) break
                     val pollMs = when {
                         lastActivity?.second == true && Build.VERSION.SDK_INT >= 31 -> CALL_POLL_INTERVAL_MS
                         lastActivity?.first == true -> ACTIVE_AUDIO_POLL_INTERVAL_MS
                         else -> POLL_INTERVAL_MS
                     }
-                    withTimeoutOrNull(pollMs) { changes.receive() }
+                    withTimeoutOrNull(minOf(pollMs, remaining)) { changes.receive() }
                     if (request != generation) break
                     if ((player.playWhenReady && !isTransientlySuppressed()) || player.playerError != null ||
                         player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED) break
@@ -267,16 +285,13 @@ internal class PlaybackInterruptionHandler(
                     val shouldResume = gate.sample(player.currentMediaItem?.mediaId, sampleNow,
                         activity.first, activity.second)
                     if (shouldResume) {
-                        // Last-instant headphone check before requesting audio focus.
-                        if (startedWithExternalOutput && !hasExternalAudioOutput()) {
-                            Log.i("SongInterruption", "skipping resume: external output no longer connected")
-                            break
-                        }
+                        if (!canResume(permit)) break
                         Log.i("SongInterruption", "quiet recovery attempt=${retryCount + 1} transient=${isTransientlySuppressed()}")
                         recoveryAttemptActive = true
                         recoveringInternally = true
                         try {
-                            resume()
+                            // An expired signed URL may finish resolving after this watch hands off.
+                            resume { canResume(permit) }
                         } finally {
                             recoveringInternally = false
                         }
@@ -297,17 +312,19 @@ internal class PlaybackInterruptionHandler(
                         }
                         val retryWaitMs = RECOVERY_RETRY_DELAYS_MS[retryCount]
                         retryCount++
-                        val retryId = player.currentMediaItem?.mediaId ?: break
-                        gate.arm(retryId, SystemClock.elapsedRealtime() - InterruptionResumeGate.OWN_AUDIO_DRAIN_MS, transient = true)
+                        gate.arm(permit.mediaId, SystemClock.elapsedRealtime() - InterruptionResumeGate.OWN_AUDIO_DRAIN_MS, transient = true)
                         gate.rearmAfterRetry(SystemClock.elapsedRealtime())
                         delay(retryWaitMs)
                     }
                 }
             } finally {
-                recoveryAttemptActive = false
                 if (watchWakeups === changes) watchWakeups = null
                 changes.close()
-                if (request == generation) stopWatching()
+                if (request == generation) {
+                    recoveryAttemptActive = false
+                    watch = null
+                    stopWatching()
+                }
             }
         }
     }
@@ -342,6 +359,8 @@ internal class PlaybackInterruptionHandler(
 
     private fun stopWatching() {
         gate.cancel()
+        if (authorization == null) return
+        authorization = null
         onPendingChanged(false)
         playbackCallback?.let { runCatching { audioManager.unregisterAudioPlaybackCallback(it) } }
         playbackCallback = null
@@ -362,7 +381,6 @@ internal class PlaybackInterruptionHandler(
     fun release() { cancelResume(); player.removeListener(this) }
 
     companion object {
-        private const val MAX_INTERRUPTION_WATCH_MS = 30 * 60_000L
         private const val POLL_INTERVAL_MS = 350L
         private const val ACTIVE_AUDIO_POLL_INTERVAL_MS = 500L
         private const val CALL_POLL_INTERVAL_MS = 1_200L

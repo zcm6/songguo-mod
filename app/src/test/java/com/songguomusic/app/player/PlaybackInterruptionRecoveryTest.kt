@@ -2,11 +2,82 @@ package com.songguomusic.app.player
 
 import android.media.AudioAttributes as SystemAudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackInterruptionRecoveryTest {
+    @Test fun unplugAfterTransientLossRevokesLeaseAndIgnoresLateGainEvenAfterNewPlay() {
+        val callbacks = mutableListOf<(Int) -> Unit>()
+        var abandoned = 0
+        var wakeups = 0
+        val focus = SharedAudioFocusManager(
+            createRequest = { listener ->
+                callbacks += listener
+                PlaybackFocusRequest({ true }) { abandoned++ }
+            },
+            initialAllowConcurrent = false,
+            onDuckScaleChanged = {},
+            onFocusLost = { transient -> transient },
+            onTransientFocusRegained = { wakeups++ },
+        )
+        assertTrue(focus.acquireFocus())
+        val oldRequest = callbacks.single()
+        oldRequest(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        assertTrue(focus.isTransientlyPaused)
+        val permit = InterruptionResumeAuthorization("song", 0, requiresExternalOutput = true)
+        assertFalse(permit.allows("song", 500, pausedByUser = false) { false })
+        focus.cancelPendingResume()
+        oldRequest(AudioManager.AUDIOFOCUS_GAIN)
+        assertFalse(focus.isTransientlyPaused || focus.hasFocus)
+        assertEquals(1, abandoned)
+        assertTrue(focus.acquireFocus())
+        callbacks.last()(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        oldRequest(AudioManager.AUDIOFOCUS_GAIN)
+        assertTrue(focus.isTransientlyPaused)
+        assertEquals(0, wakeups)
+    }
+
+    @Test fun gainOnlyWakesWatcherAndCannotBypassRouteSongPauseOrTimeoutChecks() {
+        lateinit var change: (Int) -> Unit
+        var abandoned = 0
+        var wakeups = 0
+        val focus = SharedAudioFocusManager(
+            createRequest = { listener ->
+                change = listener
+                PlaybackFocusRequest({ true }) { abandoned++ }
+            },
+            initialAllowConcurrent = false,
+            onDuckScaleChanged = {},
+            onFocusLost = { true },
+            onTransientFocusRegained = { wakeups++ },
+        )
+        assertTrue(focus.acquireFocus())
+        change(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        val permit = InterruptionResumeAuthorization("song", 0, requiresExternalOutput = true)
+        change(AudioManager.AUDIOFOCUS_GAIN)
+        assertEquals(1, wakeups)
+        assertFalse(permit.allows("song", 500, false) { false })
+        assertFalse(permit.allows("other", 500, false) { true })
+        assertFalse(permit.allows("song", 500, true) { true })
+        assertFalse(permit.allows("song", InterruptionResumeAuthorization.MAX_WATCH_MS, false) { true })
+        assertTrue(permit.allows("song", 500, false) { true })
+        focus.cancelPendingResume()
+        assertEquals(1, abandoned)
+        assertFalse(focus.hasFocus || focus.isTransientlyPaused)
+    }
+
+    @Test fun unplugDuringStreamRefreshRevokesPermissionBeforeDelayedPlay() {
+        var connected = true
+        val permit = InterruptionResumeAuthorization("song", 100, requiresExternalOutput = true)
+        fun mayPlay(nowMs: Long) = permit.allows("song", nowMs, pausedByUser = false) { connected }
+        assertTrue(mayPlay(2_000))
+        connected = false
+        assertFalse(mayPlay(2_100))
+    }
+
     @Test fun permanentFocusLossIgnoresBriefShortVideoGapBeforeResuming() {
         val gate = InterruptionResumeGate()
         gate.arm("track-1", nowMs = 1_000L, transient = false)

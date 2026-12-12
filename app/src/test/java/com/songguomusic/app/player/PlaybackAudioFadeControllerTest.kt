@@ -1,5 +1,6 @@
 package com.songguomusic.app.player
 
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.songguomusic.app.data.model.MusicSource
@@ -7,6 +8,7 @@ import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.prefs.AudioTransitionMode
 import com.songguomusic.app.data.remote.PRIVATE_PLAYBACK_MARKER
 import com.songguomusic.app.data.remote.usesDedicatedPlaybackAccount
+import com.songguomusic.app.player.PlaybackAudioFadeController.ResumeResult
 import java.lang.reflect.Proxy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -22,6 +24,14 @@ import org.junit.Test
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlaybackAudioFadeControllerTest {
+    private fun focus(request: () -> Boolean = { true }) = SharedAudioFocusManager(
+        createRequest = { PlaybackFocusRequest(request) {} },
+        initialAllowConcurrent = false,
+        onDuckScaleChanged = {},
+        onFocusLost = { false },
+        onTransientFocusRegained = {},
+    )
+
     private fun testSong(
         id: Long,
         album: String,
@@ -121,21 +131,33 @@ class PlaybackAudioFadeControllerTest {
     }
 
     /** The fake deck intentionally sends no isPlaying callback when play() repeats. */
-    private class Deck(var playing: Boolean = true) {
+    private class Deck(var playing: Boolean = true) : PlaybackDeckBundle {
+        override val renderer: PreferredAudioRenderer get() = error("A fade must not interact with the renderer")
+        override val smartMixProcessor = SmartMixAudioProcessor(isActiveDeck = { playing })
+        var speed = 1f
+        var playCalls = 0
+        var stopCalls = 0
         var released = false
+        private val listeners = mutableListOf<Player.Listener>()
         val gains = mutableListOf(1f)
-        val player = Proxy.newProxyInstance(
+        override val player = Proxy.newProxyInstance(
             ExoPlayer::class.java.classLoader, arrayOf(ExoPlayer::class.java),
         ) { _, method, args ->
             when (method.name) {
                 "getVolume" -> gains.last()
                 "setVolume" -> gains.add(args!![0] as Float)
+                "getPlaybackParameters" -> PlaybackParameters(speed, 1f)
+                "setPlaybackParameters" -> { speed = (args!![0] as PlaybackParameters).speed }
+                "setPlayWhenReady" -> { playing = args!![0] as Boolean }
                 "isPlaying", "getPlayWhenReady" -> playing
                 "getPlaybackState" -> Player.STATE_READY
-                "play" -> { playing = true }
-                "pause", "stop" -> { playing = false }
+                "prepare" -> listeners.toList().forEach { it.onPlaybackStateChanged(Player.STATE_READY) }
+                "play" -> { playCalls++; playing = true }
+                "pause" -> { playing = false }
+                "stop" -> { stopCalls++; playing = false }
                 "release" -> { released = true }
-                "addListener", "removeListener" -> Unit
+                "addListener" -> listeners.add(args!![0] as Player.Listener)
+                "removeListener" -> listeners.remove(args!![0] as Player.Listener)
                 else -> error("Unexpected deck call: " + method.name)
             }
         } as ExoPlayer
@@ -143,13 +165,17 @@ class PlaybackAudioFadeControllerTest {
 
     private class Overlap(scope: CoroutineScope, ready: Boolean = true) {
         var now = 0L
-        val fade = PlaybackAudioFadeController(scope, nowMs = { now }, logOverlapStart = {})
+        val accounts = PlaybackAuthorities()
+        val fade = PlaybackAudioFadeController(scope, nowMs = { now }, logOverlapStart = {}, authorities = accounts)
         val outgoing = Deck()
         val incoming = Deck(ready)
         val primary = incoming.player
 
-        suspend fun startAt(elapsedMs: Long) {
-            fade.beginManualOverlapCrossfade(outgoing.player, primary, fadeOutMs = 2_000L, fadeInMs = 2_000L)
+        suspend fun startAt(elapsedMs: Long, owners: CrossfadeOwners = localOwners) {
+            fade.beginManualOverlapCrossfade(
+                outgoing.player, primary, owners, fadeOutMs = 2_000L, fadeInMs = 2_000L,
+                outgoingProcessor = outgoing.smartMixProcessor, incomingProcessor = incoming.smartMixProcessor,
+            )
             now = elapsedMs
             await { outgoing.player.volume == equalPowerFadeOutGain(elapsedMs / 2_000f) }
         }
@@ -177,6 +203,111 @@ class PlaybackAudioFadeControllerTest {
                 while (!done()) delay(1L)
             }
         }
+    }
+
+    private companion object {
+        val local = PlaybackAuthority(MusicSource.LOCAL, 0L)
+        val localOwners = CrossfadeOwners(local, local)
+    }
+
+    @Test fun qqSwitchAndFailedNewLookupCannotPromoteOrReinstallAPrefetchedStream() = runBlocking {
+        val scene = Overlap(this, ready = false)
+        val old = testSong(42, "QQ", source = MusicSource.QQ).copy(
+            remoteStreamUrl = "https://example.invalid/old", platformData = mapOf("songid" to "42"),
+        )
+        val rows = mutableListOf(testSong(1, "Now", source = MusicSource.LOCAL), old)
+        val owner = scene.accounts.owner(old)
+        val owners = CrossfadeOwners(local, owner)
+        val cached = NeighborAudioResolution(old.neighborAudioIdentity(), old, owner, "old", "bytes", 10L)
+        val cache = mutableMapOf(1 to cached)
+        assertTrue(cached.isUsableFor(old, owner, 11L))
+        assertEquals(old, authorizedQqQueueSong(old, old, rows, owner.revision, owner.revision))
+        scene.fade.prepareIncomingDeck("next", owners, {}) { scene.incoming }
+        assertTrue(scene.fade.isIncomingReadyFor("next"))
+
+        invalidatePrivatePlaybackRows(rows, setOf(MusicSource.QQ), -1) { cache.remove(it) }
+        scene.accounts.invalidate(setOf(MusicSource.QQ))
+        scene.fade.retireUnauthorizedDecks()
+        val current = scene.accounts.owner(rows[1])
+        assertTrue(cache.isEmpty())
+        assertNull(rows[1].remoteStreamUrl)
+        assertFalse(cached.isUsableFor(rows[1], current, 12L))
+        assertNull(authorizedQqQueueSong(rows[1], old, rows, owner.revision, current.revision))
+        assertNull(authorizedQqQueueSong(rows[1], rows[1], rows, current.revision, current.revision))
+        assertTrue(scene.incoming.released)
+        assertEquals(1, scene.incoming.stopCalls)
+        scene.fade.prepareIncomingDeck("next", owners, {}) { error("stale prepare") }
+        assertFalse(scene.fade.beginOverlapCrossfade("next", owners, scene.outgoing.player, 2_000L, { error("stale promote") }))
+        assertTrue(scene.outgoing.playing)
+        assertEquals(0, scene.incoming.playCalls)
+    }
+
+    @Test fun promotionRechecksThePreparedDeckOwnerEvenBeforeCleanupRuns() = runBlocking {
+        val scene = Overlap(this, ready = false)
+        val owners = CrossfadeOwners(local, PlaybackAuthority(MusicSource.QQ, 0))
+        scene.fade.prepareIncomingDeck("next", owners, {}) { scene.incoming }
+        assertTrue(scene.fade.isIncomingReadyFor("next"))
+        scene.accounts.invalidate(setOf(MusicSource.QQ))
+        assertFalse(scene.fade.beginOverlapCrossfade("next", owners, scene.outgoing.player, 2_000L, { error("promoted") }))
+        assertTrue(scene.incoming.released)
+        assertTrue(scene.outgoing.playing)
+    }
+
+    @Test fun dedicatedSwitchDuringAutomaticOverlapReleasesOnlyOutgoingAndNeutralizesPrimary() = runBlocking {
+        val scene = Overlap(this, ready = false)
+        val owners = CrossfadeOwners(PlaybackAuthority(MusicSource.NETEASE, 0), local)
+        scene.fade.prepareIncomingDeck("local", owners, {}) { scene.incoming }
+        assertTrue(scene.fade.beginOverlapCrossfade("local", owners, scene.outgoing.player, 2_000L,
+            promoteIncoming = { it.player.play(); true }, outgoingProcessor = scene.outgoing.smartMixProcessor))
+        yield()
+        scene.now = 600L
+        scene.await { scene.primary.volume > 0f }
+        scene.incoming.speed = 1.04f
+        scene.incoming.smartMixProcessor.setDspState(SmartMixDspState(lowGain = 0.3f))
+        scene.outgoing.smartMixProcessor.setDspState(SmartMixDspState(midGain = 0.5f))
+        scene.accounts.invalidate(setOf(MusicSource.QQ))
+        scene.fade.retireUnauthorizedDecks()
+        assertTrue(scene.fade.isActiveOverlapForForeground)
+        scene.accounts.invalidate(privatePlaybackSources(toggleChanged = false))
+        scene.fade.retireUnauthorizedDecks()
+        assertTrue(scene.outgoing.released)
+        assertEquals(1, scene.outgoing.stopCalls)
+        assertFalse(scene.outgoing.playing || scene.incoming.released || scene.fade.isOverlapCrossfadeActive)
+        assertTrue(scene.incoming.playing)
+        assertEquals(1f, scene.primary.volume, 0f)
+        assertEquals(1f, scene.incoming.speed, 0f)
+        assertTrue(scene.incoming.smartMixProcessor.currentTargetState().isNeutral)
+        assertTrue(scene.outgoing.smartMixProcessor.currentTargetState().isNeutral)
+    }
+
+    @Test fun switchingDuringOrAfterPauseCannotWakeRevokedOutgoingOnResume() = runBlocking {
+        for (frozen in listOf(true, false)) {
+            val scene = Overlap(this)
+            scene.startAt(600L, CrossfadeOwners(PlaybackAuthority(MusicSource.NETEASE, 0), local))
+            if (frozen) scene.freeze() else assertTrue(scene.fade.pauseActiveCrossfade(scene.primary))
+            scene.accounts.invalidate(privatePlaybackSources(toggleChanged = false))
+            scene.fade.retireUnauthorizedDecks()
+            assertTrue(scene.outgoing.released)
+            assertEquals(1, scene.outgoing.stopCalls)
+            assertFalse(scene.primary.playWhenReady || scene.fade.isActiveOverlapForForeground)
+            assertEquals(1f, scene.primary.volume, 0f)
+            assertEquals(ResumeResult.SINGLE_DECK, scene.fade.resumePausedTransition(scene.primary, focus()))
+            scene.primary.play()
+            scene.now += AUDIO_FADE_CROSSFADE_PAUSE_MS
+            yield()
+            assertTrue(scene.primary.isPlaying)
+            assertEquals(0, scene.outgoing.playCalls)
+        }
+    }
+
+    @Test fun revokedIncomingStopsBothDecksBeforePrimaryReResolution() = runBlocking {
+        val scene = Overlap(this)
+        scene.startAt(600L, CrossfadeOwners(local, PlaybackAuthority(MusicSource.QQ, 0)))
+        scene.accounts.invalidate(setOf(MusicSource.QQ))
+        scene.fade.retireUnauthorizedDecks()
+        assertTrue(scene.outgoing.released)
+        assertFalse(scene.primary.playWhenReady || scene.fade.isOverlapCrossfadeActive)
+        assertFalse(scene.incoming.released)
     }
 
     @Test fun replacingFrozenDecksRetiresOldWriterEvenWhenResolutionStartedDuringOverlap() = runBlocking {
@@ -208,11 +339,53 @@ class PlaybackAudioFadeControllerTest {
         scene.finishRamp()
     }
 
+    @Test fun deniedFocusKeepsBothDecksFrozenUntilAnExplicitGrantedRetry() = runBlocking {
+        val scene = Overlap(this)
+        scene.startAt(600L)
+        scene.freeze()
+        var granted = false
+        val manager = focus {
+            assertFalse(scene.outgoing.playing || scene.incoming.playing)
+            granted
+        }
+        assertEquals(ResumeResult.FOCUS_DENIED, scene.fade.resumePausedTransition(scene.primary, manager))
+        assertFalse(scene.outgoing.playing || scene.incoming.playing || manager.hasFocus)
+        assertTrue(scene.fade.isCrossfadePaused)
+        assertFalse(scene.fade.isActiveOverlapForForeground)
+        granted = true
+        assertEquals(ResumeResult.RESUMED, scene.fade.resumePausedTransition(scene.primary, manager))
+        assertTrue(scene.outgoing.playing && scene.incoming.playing && manager.hasFocus)
+        scene.fade.cancelAll(scene.primary)
+    }
+
+    @Test fun deniedFocusDuringPauseRampSilencesBothDecksImmediately() = runBlocking {
+        val scene = Overlap(this)
+        scene.startAt(600L)
+        assertTrue(scene.fade.pauseActiveCrossfade(scene.primary))
+        val manager = focus { false }
+        assertEquals(ResumeResult.FOCUS_DENIED, scene.fade.resumePausedTransition(scene.primary, manager))
+        assertFalse(scene.primary.playWhenReady || scene.outgoing.playing)
+        assertFalse(scene.fade.isActiveOverlapForForeground)
+        assertTrue(scene.outgoing.released)
+    }
+
+    @Test fun focusRequestExceptionDoesNotPlayOrHoldForeground() = runBlocking {
+        val scene = Overlap(this)
+        scene.startAt(600L)
+        scene.freeze()
+        val manager = focus { throw SecurityException("focus unavailable") }
+        assertEquals(ResumeResult.FOCUS_DENIED, scene.fade.resumePausedTransition(scene.primary, manager))
+        assertFalse(scene.outgoing.playing || scene.incoming.playing || manager.hasFocus)
+        assertFalse(scene.fade.isActiveOverlapForForeground)
+        assertTrue(scene.fade.isCrossfadePaused)
+        scene.fade.cancelAll(scene.primary)
+    }
+
     @Test fun resumingLateOverlapKeepsItsGainWhenRejoiningTheBlend() = runBlocking {
         val scene = Overlap(this)
         scene.startAt(1_900L)
         scene.freeze()
-        assertTrue(scene.fade.resumeActiveCrossfade(scene.primary))
+        assertEquals(ResumeResult.RESUMED, scene.fade.resumePausedTransition(scene.primary, focus()))
         val writesBeforeRamp = scene.incoming.gains.size
         scene.now += AUDIO_FADE_CROSSFADE_RESUME_MS
         scene.await { scene.incoming.gains.size >= writesBeforeRamp + 2 }
@@ -230,7 +403,7 @@ class PlaybackAudioFadeControllerTest {
         scene.startAt(1_980L)
         assertTrue(scene.fade.pauseActiveCrossfade(scene.primary))
         yield()
-        assertTrue(scene.fade.resumeActiveCrossfade(scene.primary))
+        assertEquals(ResumeResult.RESUMED, scene.fade.resumePausedTransition(scene.primary, focus()))
         scene.now += AUDIO_FADE_CROSSFADE_PAUSE_MS
         yield()
         assertFalse(scene.fade.isOverlapCrossfadeActive)
@@ -453,7 +626,7 @@ class PlaybackAudioFadeControllerTest {
         )
         val outgoing = Deck(playing = true)
         val incoming = Deck(playing = false)
-        fade.beginManualOverlapCrossfade(outgoing.player, incoming.player, fadeOutMs = 1_200L, fadeInMs = 1_000L)
+        fade.beginManualOverlapCrossfade(outgoing.player, incoming.player, localOwners, fadeOutMs = 1_200L, fadeInMs = 1_000L)
         assertTrue(fade.isActiveOverlapForForeground)
         assertTrue(holdTransitions > 0)
 
@@ -466,7 +639,7 @@ class PlaybackAudioFadeControllerTest {
         assertFalse(fade.isActiveOverlapForForeground)
 
         // Resuming restores active foreground hold until completion.
-        assertTrue(fade.resumeActiveCrossfade(incoming.player))
+        assertEquals(ResumeResult.RESUMED, fade.resumePausedTransition(incoming.player, focus()))
         assertTrue(fade.isActiveOverlapForForeground)
         withTimeout(3_000L) {
             while (fade.isOverlapCrossfadeActive) {
@@ -480,7 +653,7 @@ class PlaybackAudioFadeControllerTest {
         // Manual-overlap handoff when outgoing finishes before incoming starts must not stick at volume 0.
         val outgoing2 = Deck(playing = true)
         val incoming2 = Deck(playing = false)
-        fade.beginManualOverlapCrossfade(outgoing2.player, incoming2.player, fadeOutMs = 1_200L, fadeInMs = 900L)
+        fade.beginManualOverlapCrossfade(outgoing2.player, incoming2.player, localOwners, fadeOutMs = 1_200L, fadeInMs = 900L)
         now += 1_500L
         withTimeout(3_000L) {
             while (fade.isOverlapCrossfadeActive) delay(1L)
