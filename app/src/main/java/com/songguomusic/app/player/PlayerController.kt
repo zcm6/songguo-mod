@@ -3053,8 +3053,7 @@ class PlayerController @Inject constructor(
             if (lazyOnlineQueueIndex != null) prefetchOnlineQueueAround(currentIndex)
             null
         } finally {
-            primaryPlayback.finishQualitySwitch(qualityRequest, switchIntent)
-            if (qualityRequest == lazyOnlineQueueRequest && pendingStart != null) {
+            if (primaryPlayback.finishQualitySwitch(qualityRequest, switchIntent) && pendingStart != null) {
                 _onlineTransitionPending.value = false
                 miniReplacementRequest = null
                 publishMiniPlayPause()
@@ -3240,6 +3239,9 @@ class PlayerController @Inject constructor(
             }
             playbackFailureNotices.finishRecovery(notice)
         }
+        // Direct Play took over the installed media without starting a new URL lookup.
+        _onlineTransitionPending.value = false
+        miniReplacementRequest = null
         if (activePlayer.playbackState == Player.STATE_IDLE) activePlayer.prepare()
         if (activePlayer.playbackState == Player.STATE_ENDED || listeningEnded) listeningIntent(ListeningEndReason.EXPLICIT_REPLAY)
         if (activePlayer.playbackState == Player.STATE_ENDED) activePlayer.seekTo(0, 0L)
@@ -4851,6 +4853,7 @@ class PlayerController @Inject constructor(
                 if (request == lazyOnlineQueueRequest && refreshGen == onlineRefreshGeneration) {
                     primaryPlayback.finishStart(request)
                     _onlineTransitionPending.value = false
+                    miniReplacementRequest = null
                     playerInstance?.let(::startPendingFadeIfCurrent)
                     wakePositionTicker()
                     publishMiniPlayPause()

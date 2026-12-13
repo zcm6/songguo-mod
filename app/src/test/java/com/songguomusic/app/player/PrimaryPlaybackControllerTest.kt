@@ -15,6 +15,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -398,6 +399,98 @@ class PrimaryPlaybackControllerTest {
         assertEquals(0, deck.abandons)
     }
 
+    @Test fun failedQualityLookupCannotRevokeExplicitResumeRefreshingAnExpiredUrl() {
+        val deck = Deck()
+        deck.play(netease)
+        deck.player.pause()
+        deck.focus.abandonFocus()
+        deck.bufferedMs = deck.positionMs
+        val intent = deck.focus.qualitySwitchIntent(null)
+        val quality = deck.controller.advance()
+        val resume = PlaybackStart(deck.focus)
+        deck.controller.resume(netease, 1L, rebuild = { error("Expected installed media") }) {
+            deck.controller.beginRefresh(resume)
+        }
+        assertEquals(quality, deck.controller.request)
+        assertFalse(deck.controller.finishQualitySwitch(quality, intent))
+        assertSame(resume, deck.controller.pendingStart)
+        deck.media = deck.controller.identity(netease.copy(remoteStreamUrl = "https://example.invalid/fresh"), 1L)
+        deck.player.prepare()
+        assertTrue(deck.controller.startPending(quality) { deck.start() })
+        deck.controller.finishStart(quality)
+        assertTrue(deck.playing && deck.focus.hasFocus)
+        assertEquals(2, deck.requests)
+    }
+
+    @Test fun failedQualityLookupCannotReleaseFocusOrPermitOfLaterErrorRefresh() {
+        for (inheritedStart in listOf(false, true)) {
+            val deck = Deck()
+            deck.play(netease)
+            if (inheritedStart) assertTrue(deck.beginErrorRefresh(netease))
+            val pending = deck.controller.pendingStart
+            val intent = deck.focus.qualitySwitchIntent(pending)
+            val quality = deck.controller.advance(pending)
+            assertTrue(deck.beginErrorRefresh(netease))
+            val refresh = requireNotNull(deck.controller.pendingStart)
+            assertEquals(quality, deck.controller.request)
+            assertFalse(deck.controller.finishQualitySwitch(quality, intent))
+            deck.controller.releaseFailedFocusIfIdle()
+            assertTrue(deck.focus.hasFocus)
+            assertEquals(0, deck.abandons)
+            assertSame(refresh, deck.controller.pendingStart)
+            deck.player.prepare()
+            assertTrue(deck.controller.startPending(quality) { deck.start() })
+            assertEquals(1, deck.requests)
+        }
+    }
+
+    @Test fun laterRefreshCannotAutoplayAfterPauseOrTransientLossDuringQualityLookup() {
+        for (userPause in listOf(true, false)) {
+            val deck = Deck()
+            deck.play(netease)
+            val intent = deck.focus.qualitySwitchIntent(null)
+            val quality = deck.controller.advance()
+            assertTrue(deck.beginErrorRefresh(netease))
+            val refresh = requireNotNull(deck.controller.pendingStart)
+            if (userPause) {
+                deck.controller.advance()
+                deck.player.pause()
+                deck.focus.abandonFocus()
+            } else {
+                deck.focusEvent(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+                assertFalse(refresh.isAuthorized())
+            }
+            assertFalse(deck.controller.finishQualitySwitch(quality, intent))
+            if (userPause) {
+                assertNull(deck.controller.pendingStart)
+            } else {
+                assertSame(refresh, deck.controller.pendingStart)
+            }
+            deck.player.prepare()
+            assertFalse(deck.controller.startPending(quality) { deck.start() })
+            assertFalse(deck.playing || deck.focus.hasFocus)
+            assertEquals(1, deck.requests)
+            assertEquals(listOf(netease.stableKey), deck.played)
+        }
+    }
+
+    @Test fun directPlayTakesOverQualitySwitchWithoutLeavingADeferredFocusRelease() {
+        val deck = Deck()
+        deck.play(netease)
+        deck.player.pause()
+        deck.focus.abandonFocus()
+        val intent = deck.focus.qualitySwitchIntent(null)
+        val quality = deck.controller.advance()
+        deck.controller.resume(netease, 1L, rebuild = { error("Expected installed media") }) {
+            assertTrue(deck.start())
+        }
+        assertFalse(deck.controller.finishQualitySwitch(quality, intent))
+        deck.failed = true
+        deck.controller.releaseFailedFocusIfIdle()
+        assertTrue(deck.focus.hasFocus)
+        assertEquals(1, deck.abandons)
+    }
+
     @Test fun qualityLookupFailureAfterTakingOverErrorRefreshReleasesRetainedFocus() {
         val deck = Deck()
         deck.play(netease)
@@ -408,7 +501,7 @@ class PrimaryPlaybackControllerTest {
         val quality = deck.controller.advance(pending)
         deck.controller.resolutionFailed(refresh)
         assertTrue(deck.focus.hasFocus)
-        deck.controller.finishQualitySwitch(quality, intent)
+        assertTrue(deck.controller.finishQualitySwitch(quality, intent))
         assertNull(deck.controller.pendingStart)
         assertFalse(deck.focus.hasFocus)
         assertEquals(1, deck.abandons)

@@ -26,6 +26,8 @@ internal class PrimaryPlaybackController(
     private val onDetached: () -> Unit,
     private val overlapActive: () -> Boolean,
 ) {
+    // A queue request keeps its initial token even when a later Play or refresh takes ownership.
+    private var operationToken = 0L
     var request = 0L
         private set
     private var failedRequest: Long? = null
@@ -33,14 +35,19 @@ internal class PrimaryPlaybackController(
         private set
 
     fun advance(start: PlaybackStart? = null): Long {
+        request = claimOperation(start)
+        return request
+    }
+
+    private fun claimOperation(start: PlaybackStart?): Long {
         failedRequest = null
         pendingStart = start
-        return ++request
+        return ++operationToken
     }
 
     /** Refresh runs within the current queue request and has its own URL generation. */
     fun beginRefresh(start: PlaybackStart?) {
-        pendingStart = start
+        claimOperation(start)
     }
 
     fun finishStart(generation: Long) {
@@ -101,6 +108,7 @@ internal class PrimaryPlaybackController(
 
     fun resume(selected: Song?, queueItemUid: Long?, rebuild: () -> Unit, resumeInstalled: () -> Unit) {
         if (matches(selected, queueItemUid)) {
+            claimOperation(null)
             resumeInstalled()
         } else {
             if ((player()?.mediaItemCount ?: 0) > 0) detach()
@@ -108,8 +116,11 @@ internal class PrimaryPlaybackController(
         }
     }
 
-    fun finishQualitySwitch(generation: Long, intent: QualitySwitchIntent) {
+    /** Only the owning switch may finish its start and release the caller's foreground hold. */
+    fun finishQualitySwitch(generation: Long, intent: QualitySwitchIntent): Boolean {
+        if (generation != request || generation != operationToken) return false
         if (intent.mediaPrepared) finishStart(generation) else resolutionFailed(generation)
+        return true
     }
 
     fun resolutionFailed(generation: Long) {
