@@ -125,6 +125,15 @@ import javax.inject.Singleton
 /** 播放模式（网易云式三态）：列表循环 → 随机播放 → 单曲循环 */
 enum class PlayMode { LIST_LOOP, SHUFFLE, REPEAT_ONE }
 
+internal fun Song.qualitySwitchObservation(observed: Song, isCurrent: () -> Boolean): Song? {
+    if (!isCurrent()) return null
+    return if (source == MusicSource.NETEASE) withNeteaseAvailabilityFrom(observed)
+    else mergePlaybackQualityAvailability(
+        available = observed.availablePlaybackQualities.orEmpty(),
+        unavailable = observed.unavailablePlaybackQualities.orEmpty(),
+    )
+}
+
 internal fun decodePlayMode(raw: String?): PlayMode =
     PlayMode.entries.firstOrNull { it.name == raw } ?: PlayMode.LIST_LOOP
 
@@ -545,6 +554,7 @@ class PlayerController @Inject constructor(
     private var explicitPlayModeVersion = 0L
     private var historyDayOriginalPlayMode: PlayMode? = null
     private val qualitySwitchMutex = Mutex()
+    private val qualityPreferenceCommit = QualityPreferenceCommit()
     // Media3 can synchronously report ENDED/position=0 while replacing the current
     // resource. Those callbacks are not a track boundary. Never hold this across
     // URL resolution or DataStore suspension, where a real track end still counts.
@@ -710,8 +720,10 @@ class PlayerController @Inject constructor(
             }
         }
         scope.launch {
-            settingsRepository.playbackQualityPreferences.collectLatest {
-                _playbackQualityPreferences.value = it
+            settingsRepository.playbackQualityPreferences.distinctUntilChanged().collectLatest {
+                // A notification may describe the provisional write of a superseded switch.
+                qualityPreferenceCommit.awaitSettled()
+                _playbackQualityPreferences.value = settingsRepository.playbackQualityPreferences.first()
             }
         }
         scope.launch {
@@ -1507,6 +1519,7 @@ class PlayerController @Inject constructor(
                 if (autoplay) reportUnavailableSong(unavailable)
                 return
             }
+            qualityPreferenceCommit.awaitSettled()
             val cached = liveNeighborAudioResolution(selectedIndex() ?: return, target)
             if (selectedIndex() == null) return
             val resolved = if (cached != null && !isQq && target.source != MusicSource.PLUGIN) {
@@ -2887,8 +2900,6 @@ class PlayerController @Inject constructor(
             return@withLock null
         }
         val currentSongToSwitch = requireNotNull(current)
-        val previousPreferences = _playbackQualityPreferences.value
-        val previousQuality = previousPreferences[source] ?: defaultPlaybackQuality(source)
         val pendingStart = primaryPlayback.pendingStart?.takeUnless {
             suppressPendingAutoplay || audioFadeController.isFadingOutToPause ||
                 (interruptionHandler?.isWatching == true && it.interruptionCheck == null)
@@ -2903,21 +2914,11 @@ class PlayerController @Inject constructor(
         val targetUid = queueItemUids[currentIndex]
         val qqAccount = qqPlaybackAccountRevision
         fun targetIsStillCurrent(): Boolean =
-            qualityRequest == lazyOnlineQueueRequest &&
+            primaryPlayback.ownsQualitySwitch(qualityRequest) &&
                 (source != MusicSource.QQ || qqAccount == qqPlaybackAccountRevision) &&
                 currentQueueItemIndex(queueItemUids, currentQueueIndex(), targetUid) == currentIndex &&
                 queueSongs.getOrNull(currentIndex)?.stableKey == originalStableKey &&
                 _currentSong.value?.stableKey == originalStableKey
-
-        suspend fun restorePreviousPreference() {
-            try {
-                settingsRepository.setPlaybackQuality(source, previousQuality)
-            } catch (error: Throwable) {
-                if (error is CancellationException) throw error
-                Log.e(TAG, "Failed to roll back playback quality preference", error)
-            }
-            _playbackQualityPreferences.value = previousPreferences
-        }
 
         _qualitySwitching.value = true
         try {
@@ -2925,20 +2926,16 @@ class PlayerController @Inject constructor(
                 currentSongToSwitch.withoutResolvedPlaybackQuality(),
                 normalized,
             )
+            val superseded = "播放请求已变更，本次未更改音质"
+            if (!targetIsStillCurrent()) return@withLock superseded
             val playable = resolution.song?.let {
                 if (source == MusicSource.QQ) {
                     authorizedQqQueueSong(currentSongToSwitch, it, queueSongs, qqAccount, qqPlaybackAccountRevision)
                 } else it
             } ?: run {
-                resolution.observedSong?.takeIf { targetIsStillCurrent() &&
-                    (source != MusicSource.QQ || resolvedQueueSong(currentSongToSwitch, it, queueSongs) != null)
-                }?.let { observed ->
-                    val annotated = if (source == MusicSource.NETEASE) {
-                        currentSongToSwitch.withNeteaseAvailabilityFrom(observed)
-                    } else currentSongToSwitch.mergePlaybackQualityAvailability(
-                        available = observed.availablePlaybackQualities.orEmpty(),
-                        unavailable = observed.unavailablePlaybackQualities.orEmpty(),
-                    )
+                resolution.observedSong?.takeIf {
+                    source != MusicSource.QQ || resolvedQueueSong(currentSongToSwitch, it, queueSongs) != null
+                }?.let { currentSongToSwitch.qualitySwitchObservation(it, ::targetIsStillCurrent) }?.let { annotated ->
                     queueSongs[currentIndex] = annotated
                     _queue.value = queueSongs.toList()
                     _currentSong.value = annotated
@@ -2952,106 +2949,124 @@ class PlayerController @Inject constructor(
                 return@withLock "${source.displayName}未返回所选" +
                     playbackQualityLongLabel(source, normalized) + "，未更改音质"
             }
-            if (!targetIsStillCurrent()) {
-                return@withLock "歌曲已切换，本次未更改音质"
-            }
-
-            try {
-                settingsRepository.setPlaybackQuality(source, normalized)
-            } catch (error: Throwable) {
+            val previousQuality = try {
+                settingsRepository.playbackQuality(source).first()
+            } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                return@withLock "${source.displayName}音质设置保存失败，请稍后重试"
+                return@withLock "${source.displayName}音质设置读取失败，请稍后重试"
             }
-            // DataStore is a suspension point. If the user changed tracks while it was writing,
-            // roll the preference back and leave the new current item untouched.
-            if (!targetIsStillCurrent()) {
-                restorePreviousPreference()
-                return@withLock "歌曲已切换，本次未更改音质"
+            fun replaceMedia(): Boolean {
+                val shownPosition = _positionMs.value
+                val activePlayer = player
+                val resumeAt = if (matchesCurrentMedia() &&
+                    activePlayer.playbackState != Player.STATE_IDLE) {
+                    activePlayer.currentPosition
+                } else shownPosition
+                val resumePosition = resumeAt.coerceAtLeast(0L)
+                val mediaIndex = if (lazyOnlineQueueIndex != null) 0 else currentIndex
+                val listeningBefore = captureListeningState()
+                val listeningTime = listeningClock.now()
+                listeningSemanticPending = true
+                audioFadeController.cancelAll(activePlayer, restoreVolume = true, activeProcessor = activeSmartMixProcessor)
+                fun install(resource: Song) {
+                    _positionMs.value = resumePosition
+                    if (resource === currentSongToSwitch && !resource.isLocal && resource.remoteStreamUrl.isNullOrBlank()) {
+                        // An unresolved original row has no playable resource to roll back to.
+                        detachCurrentMedia()
+                        return
+                    }
+                    if (lazyOnlineQueueIndex != null) {
+                        activePlayer.setMediaItem(resource.toMediaItem(currentIndex), resumePosition)
+                    } else if (mediaIndex >= activePlayer.mediaItemCount) {
+                        activePlayer.setMediaItems(queueSongs.mapIndexed { index, song ->
+                            (if (index == currentIndex) resource else song).toMediaItem(index)
+                        }, mediaIndex, resumePosition)
+                    } else {
+                        activePlayer.replaceMediaItem(mediaIndex, resource.toMediaItem(currentIndex))
+                        activePlayer.seekTo(mediaIndex, resumePosition)
+                    }
+                    activePlayer.repeatMode = when {
+                        _playMode.value == PlayMode.REPEAT_ONE -> Player.REPEAT_MODE_ONE
+                        lazyOnlineQueueIndex != null -> Player.REPEAT_MODE_OFF
+                        else -> Player.REPEAT_MODE_ALL
+                    }
+                }
+                val switched = try {
+                    mutateQualityMediaItem {
+                        switchIntent.replaceOrRestore(
+                            activePlayer, playable, currentSongToSwitch, ::install,
+                            isCurrent = { targetIsStillCurrent() && playerInstance === activePlayer },
+                            blocked = {
+                                suppressPendingAutoplay ||
+                                    audioFadeController.isFadingOutToPause ||
+                                    (interruptionHandler?.isWatching == true && pendingStart?.interruptionCheck == null &&
+                                        !activePlayer.playWhenReady)
+                            },
+                            start = {
+                                startOrResumePlayer(activePlayer, prepareIfIdle = false,
+                                    stillAuthorized = pendingStart?.let { it::isAuthorized }).also { started ->
+                                    if (started) startPlaybackService()
+                                }
+                            },
+                        )
+                    }
+                } catch (restoreError: Throwable) {
+                    if (restoreError is CancellationException) throw restoreError
+                    Log.e(TAG, "Failed to restore MediaItem after quality switch error", restoreError)
+                    false
+                }
+                if (!targetIsStillCurrent() || playerInstance !== activePlayer) return false
+                _isPlaying.value = activePlayer.isPlaying || activePlayer.playWhenReady
+                publishMiniPlayPause(activePlayer)
+                if (!switched || !targetIsStillCurrent()) return false
+
+                // Commit observable state only after every fallible step above has succeeded.
+                queueSongs.indices.forEach { index ->
+                    if (queueSongs[index].source == source && index != currentIndex) {
+                        queueSongs[index] = queueSongs[index].withoutResolvedPlaybackQuality()
+                        queueItemUids.getOrNull(index)?.let(queueUrlResolvedAtMs::remove)
+                    }
+                }
+                queueSongs[currentIndex] = playable
+                markQueueUrlResolved(queueItemUids.getOrNull(currentIndex), playable)
+                _queue.value = queueSongs.toList()
+                _currentSong.value = playable
+                resourceListeningBoundary(listeningBefore, listeningTime)
+                _durationMs.value = playable.durationMs.coerceAtLeast(0L)
+                _playbackQualityPreferences.value = _playbackQualityPreferences.value + (source to normalized)
+                onlineRefreshAttemptKey = null
+                persistCurrentQueue()
+                if (lazyOnlineQueueIndex != null) prefetchOnlineQueueAround(currentIndex)
+                return true
             }
 
-            val shownPosition = _positionMs.value
-            val activePlayer = player
-            val resumeAt = if (matchesCurrentMedia() &&
-                activePlayer.playbackState != Player.STATE_IDLE) {
-                activePlayer.currentPosition
-            } else shownPosition
-            val resumePosition = resumeAt.coerceAtLeast(0L)
-            val mediaIndex = if (lazyOnlineQueueIndex != null) 0 else currentIndex
-            val listeningBefore = captureListeningState()
-            val listeningTime = listeningClock.now()
-            listeningSemanticPending = true
-            audioFadeController.cancelAll(activePlayer, restoreVolume = true, activeProcessor = activeSmartMixProcessor)
-            fun install(resource: Song) {
-                _positionMs.value = resumePosition
-                if (resource === currentSongToSwitch && !resource.isLocal && resource.remoteStreamUrl.isNullOrBlank()) {
-                    // An unresolved original row has no playable resource to roll back to.
-                    detachCurrentMedia()
-                    return
-                }
-                if (lazyOnlineQueueIndex != null) {
-                    activePlayer.setMediaItem(resource.toMediaItem(currentIndex), resumePosition)
-                } else if (mediaIndex >= activePlayer.mediaItemCount) {
-                    activePlayer.setMediaItems(queueSongs.mapIndexed { index, song ->
-                        (if (index == currentIndex) resource else song).toMediaItem(index)
-                    }, mediaIndex, resumePosition)
-                } else {
-                    activePlayer.replaceMediaItem(mediaIndex, resource.toMediaItem(currentIndex))
-                    activePlayer.seekTo(mediaIndex, resumePosition)
-                }
-                activePlayer.repeatMode = when {
-                    _playMode.value == PlayMode.REPEAT_ONE -> Player.REPEAT_MODE_ONE
-                    lazyOnlineQueueIndex != null -> Player.REPEAT_MODE_OFF
-                    else -> Player.REPEAT_MODE_ALL
-                }
+            val result = qualityPreferenceCommit.commit(
+                isCurrent = ::targetIsStillCurrent,
+                save = {
+                    try {
+                        settingsRepository.setPlaybackQuality(source, normalized)
+                        true
+                    } catch (error: Throwable) {
+                        if (error is CancellationException) throw error
+                        false
+                    }
+                },
+                restore = {
+                    try {
+                        settingsRepository.setPlaybackQuality(source, previousQuality)
+                    } catch (error: Throwable) {
+                        if (error is CancellationException) throw error
+                        Log.e(TAG, "Failed to roll back playback quality preference", error)
+                    }
+                },
+                replaceMedia = ::replaceMedia,
+            )
+            when (result) {
+                QualityPreferenceCommit.Result.SUPERSEDED -> return@withLock superseded
+                QualityPreferenceCommit.Result.SAVE_FAILED -> return@withLock "${source.displayName}音质设置保存失败，请稍后重试"
+                QualityPreferenceCommit.Result.MEDIA_FAILED -> return@withLock "音质切换失败，已保留原播放状态"
+                QualityPreferenceCommit.Result.APPLIED -> null
             }
-            val switched = try {
-                mutateQualityMediaItem {
-                    switchIntent.replaceOrRestore(
-                        activePlayer, playable, currentSongToSwitch, ::install,
-                        blocked = {
-                            !targetIsStillCurrent() || playerInstance !== activePlayer || suppressPendingAutoplay ||
-                                audioFadeController.isFadingOutToPause ||
-                                (interruptionHandler?.isWatching == true && pendingStart?.interruptionCheck == null &&
-                                    !activePlayer.playWhenReady)
-                        },
-                        start = {
-                            startOrResumePlayer(activePlayer, prepareIfIdle = false,
-                                stillAuthorized = pendingStart?.let { it::isAuthorized }).also { started ->
-                                if (started) startPlaybackService()
-                            }
-                        },
-                    )
-                }
-            } catch (restoreError: Throwable) {
-                if (restoreError is CancellationException) throw restoreError
-                Log.e(TAG, "Failed to restore MediaItem after quality switch error", restoreError)
-                false
-            }
-            _isPlaying.value = activePlayer.isPlaying || activePlayer.playWhenReady
-            publishMiniPlayPause(activePlayer)
-            if (!switched) {
-                restorePreviousPreference()
-                return@withLock "音质切换失败，已保留原播放状态"
-            }
-
-            // Commit observable state only after every fallible step above has succeeded.
-            queueSongs.indices.forEach { index ->
-                if (queueSongs[index].source == source && index != currentIndex) {
-                    queueSongs[index] = queueSongs[index].withoutResolvedPlaybackQuality()
-                    queueItemUids.getOrNull(index)?.let(queueUrlResolvedAtMs::remove)
-                }
-            }
-            queueSongs[currentIndex] = playable
-            markQueueUrlResolved(queueItemUids.getOrNull(currentIndex), playable)
-            _queue.value = queueSongs.toList()
-            _currentSong.value = playable
-            resourceListeningBoundary(listeningBefore, listeningTime)
-            _durationMs.value = playable.durationMs.coerceAtLeast(0L)
-            _playbackQualityPreferences.value = previousPreferences + (source to normalized)
-            onlineRefreshAttemptKey = null
-            persistCurrentQueue()
-            if (lazyOnlineQueueIndex != null) prefetchOnlineQueueAround(currentIndex)
-            null
         } finally {
             if (primaryPlayback.finishQualitySwitch(qualityRequest, switchIntent) && pendingStart != null) {
                 _onlineTransitionPending.value = false
@@ -3361,6 +3376,8 @@ class PlayerController @Inject constructor(
                 )
                 val resolved = if (recovery.song.isLocal) recovery.song else {
                     // Paused services may be reclaimed long after a signed stream URL expires.
+                    qualityPreferenceCommit.awaitSettled()
+                    if (!stillCurrent()) return
                     remoteMusicRepository.invalidatePlaybackCache(recovery.song)
                     val resolution = remoteMusicRepository.resolvePlayback(recovery.song.copy(remoteStreamUrl = null))
                     if (!stillCurrent()) return
@@ -4786,6 +4803,11 @@ class PlayerController @Inject constructor(
         val freshTarget = song.restoredQueueMetadata().copy(remoteStreamUrl = null)
         scope.launch {
             try {
+                // The resolver reads DataStore directly. Never resolve R with Q's provisional preference.
+                qualityPreferenceCommit.awaitSettled()
+                if (playerInstance !== p || request != lazyOnlineQueueRequest || refreshGen != onlineRefreshGeneration ||
+                    !playbackFailureNotices.isCurrent(notice)
+                ) return@launch
                 suspend fun resolveOnce(): RemoteMusicRepository.PlaybackResolution? =
                     try { remoteMusicRepository.resolvePlayback(freshTarget) }
                     catch (e: kotlinx.coroutines.CancellationException) { throw e }

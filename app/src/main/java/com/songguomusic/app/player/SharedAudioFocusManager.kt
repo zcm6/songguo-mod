@@ -240,14 +240,17 @@ internal class QualitySwitchIntent(
         replacement: Song,
         original: Song,
         install: (Song) -> Unit,
+        isCurrent: () -> Boolean = { true },
         blocked: () -> Boolean,
         start: () -> Boolean,
     ): Boolean {
         fun commit(song: Song): Boolean {
+            // A stale operation must neither install the original nor pause its successor.
+            if (!isCurrent()) return false
             install(song)
-            if (player.mediaItemCount == 0) return false
+            if (!isCurrent() || player.mediaItemCount == 0) return false
             player.prepare()
-            if (player.playerError != null ||
+            if (!isCurrent() || player.playerError != null ||
                 (player.playbackState != Player.STATE_BUFFERING && player.playbackState != Player.STATE_READY)
             ) return false
             apply(player, blocked(), start)

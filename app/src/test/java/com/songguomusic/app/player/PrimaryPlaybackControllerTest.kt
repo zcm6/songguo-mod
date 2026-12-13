@@ -3,13 +3,18 @@ package com.songguomusic.app.player
 import android.media.AudioManager
 import androidx.media3.common.Player
 import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.model.PLAYBACK_RESOLVED_QUALITY_KEY
+import com.songguomusic.app.data.model.PLAYBACK_UNAVAILABLE_QUALITIES_KEY
+import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.resolvedPlaybackQuality
 import com.songguomusic.app.data.prefs.PlaybackInterruptionSettings
 import com.songguomusic.app.data.remote.NeteasePlaybackResponse
 import com.songguomusic.app.data.remote.sessionExpired
 import java.lang.reflect.Proxy
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -397,6 +402,200 @@ class PrimaryPlaybackControllerTest {
         deck.controller.resolutionFailed(deck.controller.advance())
         assertTrue(deck.focus.hasFocus)
         assertEquals(0, deck.abandons)
+    }
+
+    /** One occurrence, three different streams. Only an installed stream can deliver READY. */
+    private inner class SwitchRace(paused: Boolean = true) {
+        val deck = Deck()
+        val controller = deck.controller
+        val notices = PlaybackFailureNotices()
+        val preferences = QualityPreferenceCommit()
+        var stored = PlaybackQuality.HIGH
+        val original = stream("expired", PlaybackQuality.STANDARD)
+        val queue = mutableListOf(original)
+        var installed = original
+        val installations = mutableListOf<Song>()
+        val intent: QualitySwitchIntent
+        val generation: Long
+
+        init {
+            deck.play(original)
+            if (paused) {
+                deck.player.pause()
+                deck.focus.abandonFocus()
+                deck.bufferedMs = deck.positionMs
+            }
+            intent = deck.focus.qualitySwitchIntent(null)
+            generation = controller.advance()
+            assertTrue(current())
+        }
+
+        fun current() = controller.ownsQualitySwitch(generation)
+
+        private fun stream(path: String, quality: PlaybackQuality) = netease.copy(
+            remoteStreamUrl = "https://example.invalid/$path",
+            platformData = mapOf(PLAYBACK_RESOLVED_QUALITY_KEY to quality.name),
+        )
+
+        private fun install(song: Song) {
+            installations += song
+            installed = song
+            deck.media = controller.identity(song, 1L)
+        }
+
+        fun resume(): PlaybackFailureNotices.Ticket {
+            lateinit var ticket: PlaybackFailureNotices.Ticket
+            controller.resume(queue.single(), 1L, rebuild = { error("Expected installed media") }) {
+                assertFalse(current())
+                ticket = notices.beginRecovery("refresh")
+                controller.beginRefresh(PlaybackStart(deck.focus))
+            }
+            assertEquals(generation, controller.request)
+            return ticket
+        }
+
+        suspend fun finishRefresh(ticket: PlaybackFailureNotices.Ticket) {
+            preferences.awaitSettled()
+            if (generation != controller.request || !notices.isCurrent(ticket)) return
+            queue[0] = stream("fresh", stored)
+            install(queue.single())
+            deck.player.prepare()
+            controller.startPending(generation) { deck.start() }
+            controller.finishStart(generation)
+            ready()
+        }
+
+        private fun ready() {
+            assertEquals(Player.STATE_READY, deck.player.playbackState)
+            if (controller.matches(queue.single(), 1L)) notices.clear()
+        }
+
+        suspend fun finishQuality(write: suspend () -> Unit = {}): QualityPreferenceCommit.Result {
+            val previous = stored
+            val replacement = stream("quality", PlaybackQuality.LOSSLESS)
+            try {
+                return preferences.commit(
+                    isCurrent = ::current,
+                    save = { stored = PlaybackQuality.LOSSLESS; write(); true },
+                    restore = { stored = previous },
+                    replaceMedia = {
+                        intent.replaceOrRestore(
+                            deck.player, replacement, original, ::install, isCurrent = ::current,
+                            blocked = { false }, start = deck::start,
+                        ).also { if (it) queue[0] = replacement }
+                    },
+                )
+            } finally {
+                controller.finishQualitySwitch(generation, intent)
+                if (intent.mediaPrepared) ready()
+            }
+        }
+    }
+
+    @Test fun successfulQualityResponseBeforeRefreshCannotPrepareOrRetireRecovery() = runBlocking {
+        val race = SwitchRace()
+        val ticket = race.resume()
+        val pending = requireNotNull(race.controller.pendingStart)
+        assertEquals(QualityPreferenceCommit.Result.SUPERSEDED, race.finishQuality { error("Stale write") })
+        assertTrue(race.installations.isEmpty())
+        assertFalse(race.intent.mediaPrepared)
+        assertTrue(race.notices.isCurrent(ticket))
+        assertSame(pending, race.controller.pendingStart)
+        race.finishRefresh(ticket)
+        assertFalse(race.notices.isCurrent(ticket))
+        assertNull(race.notices.failure)
+        assertTrue(race.deck.playing && race.deck.focus.hasFocus)
+        assertEquals(2, race.deck.requests)
+        assertEquals(listOf(race.installed), race.installations)
+    }
+
+    @Test fun failedQualityObservationAfterRefreshCannotOverwriteFreshStream() = runBlocking {
+        val race = SwitchRace()
+        race.finishRefresh(race.resume())
+        val freshMedia = requireNotNull(race.deck.media)
+        val observedSong = race.original.copy(
+            platformData = race.original.platformData + (PLAYBACK_UNAVAILABLE_QUALITIES_KEY to "LOSSLESS"),
+        )
+        race.original.qualitySwitchObservation(observedSong, race::current)?.let { race.queue[0] = it }
+        assertFalse(race.controller.finishQualitySwitch(race.generation, race.intent))
+        assertEquals("https://example.invalid/fresh", race.queue.single().remoteStreamUrl)
+        assertEquals(PlaybackQuality.HIGH, race.queue.single().resolvedPlaybackQuality)
+        assertSame(race.installed, race.queue.single())
+        assertSame(freshMedia, race.deck.media)
+        assertTrue(race.controller.matches(race.installed, 1L))
+        assertTrue(race.deck.playing && race.deck.focus.hasFocus)
+    }
+
+    @Test fun ownedQualityCommitUpdatesPausedMediaWithoutRequestingFocus() = runBlocking {
+        val race = SwitchRace()
+        assertEquals(QualityPreferenceCommit.Result.APPLIED, race.finishQuality())
+        assertEquals(PlaybackQuality.LOSSLESS, race.stored)
+        assertEquals(race.stored, race.installations.single().resolvedPlaybackQuality)
+        assertSame(race.queue.single(), race.installed)
+        assertFalse(race.deck.playing || race.deck.focus.hasFocus)
+        assertEquals(1, race.deck.requests)
+    }
+
+    @Test fun refreshDuringPreferenceWriteReadsOnlyRestoredQuality() = runBlocking {
+        val race = SwitchRace()
+        val written = CompletableDeferred<Unit>()
+        val quality = async(start = CoroutineStart.UNDISPATCHED) { race.finishQuality { written.await() } }
+        assertEquals(PlaybackQuality.LOSSLESS, race.stored)
+        val ticket = race.resume()
+        val refresh = launch(start = CoroutineStart.UNDISPATCHED) { race.finishRefresh(ticket) }
+        assertFalse(refresh.isCompleted)
+        assertTrue(race.installations.isEmpty())
+        written.complete(Unit)
+        assertEquals(QualityPreferenceCommit.Result.SUPERSEDED, quality.await())
+        refresh.join()
+        assertEquals(PlaybackQuality.HIGH, race.stored)
+        assertEquals(race.stored, race.queue.single().resolvedPlaybackQuality)
+        assertSame(race.installed, race.queue.single())
+        assertEquals("https://example.invalid/fresh", race.installations.single().remoteStreamUrl)
+        assertTrue(race.deck.playing && race.deck.focus.hasFocus)
+    }
+
+    @Test fun pauseOrTransientLossWhileRefreshOwnsStartCannotReviveEitherRequest() = runBlocking {
+        for (pause in listOf(true, false)) {
+            val race = SwitchRace(paused = false)
+            val ticket = race.notices.beginRecovery("error")
+            assertTrue(race.deck.beginErrorRefresh(race.original))
+            assertFalse(race.current())
+            if (pause) {
+                race.notices.dismiss()
+                race.controller.advance()
+                race.deck.player.pause()
+                race.deck.focus.abandonFocus()
+            } else {
+                race.deck.focusEvent(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+                assertFalse(requireNotNull(race.controller.pendingStart).isAuthorized())
+            }
+            assertEquals(QualityPreferenceCommit.Result.SUPERSEDED, race.finishQuality())
+            assertTrue(race.installations.isEmpty())
+            race.finishRefresh(ticket)
+            assertFalse(race.deck.playing || race.deck.focus.hasFocus)
+            assertEquals(1, race.deck.requests)
+            assertEquals(listOf(netease.stableKey), race.deck.played)
+            assertNull(race.controller.pendingStart)
+        }
+    }
+
+    @Test fun takeoverInsideFailedInstallationSkipsMediaRollback() {
+        val race = SwitchRace()
+        val attempted = mutableListOf<Song>()
+        val replacement = netease.copy(remoteStreamUrl = "https://example.invalid/quality")
+        assertFalse(race.intent.replaceOrRestore(
+            race.deck.player, replacement, race.original,
+            install = {
+                attempted += it
+                race.resume()
+                error("Replacement failed")
+            },
+            isCurrent = race::current, blocked = { false }, start = race.deck::start,
+        ))
+        assertEquals(listOf(replacement), attempted)
+        assertFalse(race.intent.mediaPrepared)
+        assertTrue(requireNotNull(race.controller.pendingStart).isAuthorized())
     }
 
     @Test fun failedQualityLookupCannotRevokeExplicitResumeRefreshingAnExpiredUrl() {

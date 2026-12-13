@@ -3,6 +3,12 @@ package com.songguomusic.app.player
 import androidx.media3.common.Player
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /** Travels with the MediaItem, including when a pre-armed deck becomes primary. */
 internal data class PrimaryMedia(val stableKey: String, val owner: PlaybackAuthority, val queueItemUid: Long)
@@ -116,9 +122,13 @@ internal class PrimaryPlaybackController(
         }
     }
 
+    /** Play and refresh can supersede a switch without changing the queue or its selected row. */
+    fun ownsQualitySwitch(generation: Long): Boolean =
+        generation == request && generation == operationToken
+
     /** Only the owning switch may finish its start and release the caller's foreground hold. */
     fun finishQualitySwitch(generation: Long, intent: QualitySwitchIntent): Boolean {
-        if (generation != request || generation != operationToken) return false
+        if (!ownsQualitySwitch(generation)) return false
         if (intent.mediaPrepared) finishStart(generation) else resolutionFailed(generation)
         return true
     }
@@ -139,5 +149,42 @@ internal class PrimaryPlaybackController(
         ) return
         failedRequest = null
         focus.abandonFocus()
+    }
+}
+
+/** Only the DataStore write through commit/compensation is exclusive. URL lookups can overlap. */
+internal class QualityPreferenceCommit {
+    private val write = Mutex()
+
+    enum class Result { APPLIED, SUPERSEDED, SAVE_FAILED, MEDIA_FAILED }
+
+    suspend fun awaitSettled() = write.withLock { Unit }
+
+    suspend fun commit(
+        isCurrent: () -> Boolean,
+        save: suspend () -> Boolean,
+        restore: suspend () -> Unit,
+        replaceMedia: () -> Boolean,
+    ): Result = write.withLock {
+        currentCoroutineContext().ensureActive()
+        if (!isCurrent()) return@withLock Result.SUPERSEDED
+        // Once a write starts, learn its outcome even if the caller is cancelled mid-edit.
+        if (!withContext(NonCancellable) { save() }) return@withLock Result.SAVE_FAILED
+        var applied = false
+        try {
+            currentCoroutineContext().ensureActive()
+            if (!isCurrent()) return@withLock Result.SUPERSEDED
+            // A successful replacement has already published the queue and preference together.
+            applied = replaceMedia()
+            when {
+                applied -> Result.APPLIED
+                !isCurrent() -> Result.SUPERSEDED
+                else -> Result.MEDIA_FAILED
+            }
+        } finally {
+            // The switch mutex still excludes newer user edits. Undo only this preference,
+            // even when the successor now exclusively owns the media and pending start.
+            if (!applied) withContext(NonCancellable) { restore() }
+        }
     }
 }
