@@ -7,9 +7,14 @@ import com.songguomusic.app.data.model.Song
 /** Travels with the MediaItem, including when a pre-armed deck becomes primary. */
 internal data class PrimaryMedia(val stableKey: String, val owner: PlaybackAuthority, val queueItemUid: Long)
 
-/** An interruption borrows the session's live permit, never a snapshot of its result. */
-internal class PlaybackStart(val interruptionCheck: (() -> Boolean)? = null) {
-    fun isAuthorized(): Boolean = interruptionCheck?.invoke() != false
+/** Ordinary starts expire on any focus loss. Recovery borrows the interruption session's live permit. */
+internal class PlaybackStart(
+    private val focus: SharedAudioFocusManager,
+    val interruptionCheck: (() -> Boolean)? = null,
+) {
+    private val lossGeneration = focus.lossGeneration
+
+    fun isAuthorized(): Boolean = interruptionCheck?.invoke() ?: (focus.lossGeneration == lossGeneration)
 }
 
 /** Main-thread owner of the primary timeline and the focus retained during URL resolution. */
@@ -45,7 +50,7 @@ internal class PrimaryPlaybackController(
     fun replacementStart(livePlayback: Boolean): PlaybackStart? {
         val pending = pendingStart
         if (pending != null) return pending.takeIf { it.isAuthorized() }
-        return if (livePlayback) PlaybackStart() else null
+        return if (livePlayback) PlaybackStart(focus) else null
     }
 
     fun startPending(generation: Long, start: (PlaybackStart) -> Boolean): Boolean {
@@ -64,6 +69,15 @@ internal class PrimaryPlaybackController(
 
     fun matches(selected: Song?, queueItemUid: Long?): Boolean =
         selected != null && queueItemUid != null && installed() == identity(selected, queueItemUid)
+
+    fun refreshPosition(
+        active: Player, selected: Song, queueItemUid: Long?, shownMs: Long, overrideMs: Long?,
+    ): Long {
+        // Even the duration and any caller-supplied native position may belong to a previous occurrence.
+        if (active !== player() || !matches(selected, queueItemUid)) return shownMs.coerceAtLeast(0L)
+        val position = (overrideMs ?: maxOf(active.currentPosition, shownMs)).coerceAtLeast(0L)
+        return active.duration.takeIf { it > 0L }?.let { position.coerceAtMost(it) } ?: position
+    }
 
     fun detach() {
         val active = player() ?: return
@@ -92,6 +106,10 @@ internal class PrimaryPlaybackController(
             if ((player()?.mediaItemCount ?: 0) > 0) detach()
             rebuild()
         }
+    }
+
+    fun finishQualitySwitch(generation: Long, intent: QualitySwitchIntent) {
+        if (intent.mediaPrepared) finishStart(generation) else resolutionFailed(generation)
     }
 
     fun resolutionFailed(generation: Long) {

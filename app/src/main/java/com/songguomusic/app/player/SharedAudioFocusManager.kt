@@ -230,6 +230,10 @@ internal class QualitySwitchIntent(
     private val generation: Long,
     private val pendingStart: PlaybackStart?,
 ) {
+    /** A failed switch may still leave a playable original, including a deliberately paused one. */
+    var mediaPrepared = false
+        private set
+
     /** Both paths prepare the resource first and sample the live focus/intent afterwards. */
     fun replaceOrRestore(
         player: Player,
@@ -243,16 +247,20 @@ internal class QualitySwitchIntent(
             install(song)
             if (player.mediaItemCount == 0) return false
             player.prepare()
+            if (player.playerError != null ||
+                (player.playbackState != Player.STATE_BUFFERING && player.playbackState != Player.STATE_READY)
+            ) return false
             apply(player, blocked(), start)
+            mediaPrepared = true
             return true
         }
-        return try {
-            commit(replacement)
+        try {
+            if (commit(replacement)) return true
         } catch (error: Throwable) {
             if (error is CancellationException) throw error
-            commit(original)
-            false
         }
+        commit(original)
+        return false
     }
 
     fun apply(player: Player, blocked: Boolean, start: () -> Boolean): Boolean {

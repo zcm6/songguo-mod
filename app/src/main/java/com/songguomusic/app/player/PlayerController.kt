@@ -297,7 +297,7 @@ class PlayerController @Inject constructor(
     private fun startPendingPlayback(request: Long, p: ExoPlayer): Boolean =
         primaryPlayback.startPending(request) { start ->
             !suppressPendingAutoplay && playerInstance === p &&
-                startOrResumePlayer(p, prepareIfIdle = false, stillAuthorized = start.interruptionCheck)
+                startOrResumePlayer(p, prepareIfIdle = false, stillAuthorized = start::isAuthorized)
         }
 
     private fun updatePlaybackWakeMode(mode: Int) {
@@ -1437,7 +1437,8 @@ class PlayerController @Inject constructor(
 
     /** 在线队列只解析目标歌曲；单首播放结束后也由这里按队列顺序解析下一首。 */
     private fun playLazyOnlineQueueAt(
-        index: Int, positionMs: Long = 0L, start: PlaybackStart? = PlaybackStart(), continueVipAdvance: QqVipQueueAdvance? = null,
+        index: Int, positionMs: Long = 0L, start: PlaybackStart? = PlaybackStart(sharedAudioFocus),
+        continueVipAdvance: QqVipQueueAdvance? = null,
         allowVipAdvance: Boolean = true,
         fadeInDurationMs: Long = AUDIO_FADE_MANUAL_SWITCH_IN_MS,
         fromAutoAdvance: Boolean = false,
@@ -2126,7 +2127,7 @@ class PlayerController @Inject constructor(
                         if (playerInstance !== p) return
                         if (qualityMediaItemMutationDepth > 0) return
                         if (playing) {
-                            if (p.currentMediaItem?.mediaId == _currentSong.value?.stableKey) {
+                            if (matchesCurrentMedia()) {
                                 playbackFailureNotices.clear()
                             }
                             // 也覆盖锁屏/蓝牙等直接经 MediaSession 发起的显式恢复播放。
@@ -2302,14 +2303,12 @@ class PlayerController @Inject constructor(
                         Log.d(TAG, "playbackState=$playbackState error=${p.playerError}")
                         when (playbackState) {
                             Player.STATE_READY -> {
-                                if (p.currentMediaItem?.mediaId == _currentSong.value?.stableKey) {
-                                    playbackFailureNotices.clear()
-                                    // A healthy READY stream clears any prior expired-URL retry lock
-                                    // so a later background pause can refresh the URL again if needed.
-                                    onlineRefreshAttemptKey = null
-                                    onlineRefreshAttemptCount = 0
-                                    consecutiveLocalErrorSkips = 0
-                                }
+                                if (!matchesCurrentMedia()) return
+                                playbackFailureNotices.clear()
+                                // Only the selected occurrence can reset its expired-URL retry budget.
+                                onlineRefreshAttemptKey = null
+                                onlineRefreshAttemptCount = 0
+                                consecutiveLocalErrorSkips = 0
                                 updateCurrentSong()
                                 if (!publishRecoveryReadyProgress(p)) {
                                     _durationMs.value = p.duration.coerceAtLeast(0L)
@@ -2351,12 +2350,7 @@ class PlayerController @Inject constructor(
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
-                        if (playerInstance !== p) return
-                        val mediaId = p.currentMediaItem?.mediaId
-                        if (mediaId != null && mediaId != _currentSong.value?.stableKey) {
-                            updateCurrentSong()
-                        }
-                        if (mediaId != null && mediaId != _currentSong.value?.stableKey) return
+                        if (playerInstance !== p || !matchesCurrentMedia()) return
                         emptyTimelineRecoveryProgress = null
                         audioFadeController.cancelAll(p, restoreVolume = true, activeProcessor = activeSmartMixProcessor)
                         p.currentMediaItem?.localConfiguration?.customCacheKey?.let { key ->
@@ -3022,7 +3016,7 @@ class PlayerController @Inject constructor(
                         },
                         start = {
                             startOrResumePlayer(activePlayer, prepareIfIdle = false,
-                                stillAuthorized = pendingStart?.interruptionCheck).also { started ->
+                                stillAuthorized = pendingStart?.let { it::isAuthorized }).also { started ->
                                 if (started) startPlaybackService()
                             }
                         },
@@ -3059,8 +3053,8 @@ class PlayerController @Inject constructor(
             if (lazyOnlineQueueIndex != null) prefetchOnlineQueueAround(currentIndex)
             null
         } finally {
+            primaryPlayback.finishQualitySwitch(qualityRequest, switchIntent)
             if (qualityRequest == lazyOnlineQueueRequest && pendingStart != null) {
-                primaryPlayback.finishStart(qualityRequest)
                 _onlineTransitionPending.value = false
                 miniReplacementRequest = null
                 publishMiniPlayPause()
@@ -3343,7 +3337,9 @@ class PlayerController @Inject constructor(
             recovery.song.stableKey, releasedPlayerDuration, recovery.song.durationMs,
         )
         val vipAdvance = if (recovery.song.source == MusicSource.QQ) QqVipQueueAdvance() else null
-        val request = advanceLazyOnlineQueueRequest(vipAdvance = vipAdvance, pendingStart = PlaybackStart(), holdForeground = false)
+        val request = advanceLazyOnlineQueueRequest(
+            vipAdvance = vipAdvance, pendingStart = PlaybackStart(sharedAudioFocus), holdForeground = false,
+        )
         val targetKey = recovery.song.stableKey
         val targetUid = queueItemUids[recovery.index]
         val progressOwner = PlaybackRecoveryProgress(
@@ -3405,7 +3401,7 @@ class PlayerController @Inject constructor(
                 resourceListeningBoundary(listeningBefore, listeningTime)
                 if (!suppressPendingAutoplay) {
                     audioFadeController.armTimelineFadeIn(activePlayer, AUDIO_FADE_RESUME_MS, resume = true)
-                    if (startOrResumePlayer(activePlayer, prepareIfIdle = false)) {
+                    if (startPendingPlayback(request, activePlayer)) {
                         startPlaybackService()
                     }
                     if (vipAdvance != null) persistCurrentQueue(progressOwner.positionMs)
@@ -4483,7 +4479,7 @@ class PlayerController @Inject constructor(
                             clearSmartMixPlan()
                             val committedUid = queueItemUids.getOrNull(committedNext)
                             val promotion = advanceLazyOnlineQueueRequest(
-                                preserveNeteaseKey = readySong.stableKey, pendingStart = PlaybackStart(),
+                                preserveNeteaseKey = readySong.stableKey, pendingStart = PlaybackStart(sharedAudioFocus),
                             )
                             lazyOnlineQueueIndex = committedNext
                             queueSongs[committedNext] = readySong
@@ -4771,12 +4767,11 @@ class PlayerController @Inject constructor(
                 scope.launch { evictNeighborAudioCache(context, key) }
             }
         }
-        val rawResumeAt = (overridePositionMs ?: maxOf(p.currentPosition, _positionMs.value)).coerceAtLeast(0L)
-        val resumeAt = p.duration.takeIf { it > 0L }?.let { d -> rawResumeAt.coerceAtMost(d) } ?: rawResumeAt
+        val resumeAt = primaryPlayback.refreshPosition(p, song, queueItemUidAt(index), _positionMs.value, overridePositionMs)
         val request = lazyOnlineQueueRequest
         val refreshGen = ++onlineRefreshGeneration
         val shouldResume = forceResume || p.playWhenReady
-        val start = if (shouldResume && !suppressPendingAutoplay) PlaybackStart(interruptionCheck) else null
+        val start = if (shouldResume && !suppressPendingAutoplay) PlaybackStart(sharedAudioFocus, interruptionCheck) else null
         if (song.source == MusicSource.QQ) {
             // Retire the failed native stream. Retry and any explicit VIP denial now share the selection's UID and intent.
             lazyOnlineQueueIndex = index

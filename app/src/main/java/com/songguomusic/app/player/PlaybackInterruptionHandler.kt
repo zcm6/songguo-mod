@@ -95,6 +95,9 @@ internal class InterruptionResumeSession {
         permit.allows(mediaId, nowMs, pausedByUser, hasExternalOutput)
 }
 
+internal fun PlaybackInterruptionSettings.canWatchAfterFocusLoss(hasError: Boolean, hasMedia: Boolean): Boolean =
+    resumeAfterInterruption && !allowConcurrentPlayback && !hasError && hasMedia
+
 /**
  * SharedAudioFocusManager owns AudioFocus; this handler owns auto-resume authorization:
  * - Uses real-time AudioFlinger [AudioManager.isMusicActive] as ground truth for `USAGE_MEDIA`/
@@ -175,8 +178,7 @@ internal class PlaybackInterruptionHandler(
         }
         onFocusInterrupted()
         // A new OS loss invalidates even a URL refresh that already left the polling loop.
-        val canWatch = settings.resumeAfterInterruption && !settings.allowConcurrentPlayback &&
-            player.playerError == null && player.currentMediaItem != null
+        val canWatch = settings.canWatchAfterFocusLoss(player.playerError != null, player.currentMediaItem != null)
         if (isWatching) cancelWatch(replacing = canWatch)
         if (canWatch) watchInterruption(transient = transient)
     }
