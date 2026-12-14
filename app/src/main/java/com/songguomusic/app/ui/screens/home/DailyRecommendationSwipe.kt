@@ -31,16 +31,14 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 @Stable
-private class RecommendationSwipeState(private val thresholdPx: Float) {
-    var pullPx by mutableFloatStateOf(0f)
-    var committed = false
+private class RecommendationSwipeState(private val thresholdPx: Float, expanded: Boolean) {
+    var pullPx by mutableFloatStateOf(if (expanded) thresholdPx else 0f)
     var settling: Job? = null
     val progress: Float get() = (pullPx / thresholdPx).coerceIn(0f, 1f)
 
     fun begin() {
         settling?.cancel()
         settling = null
-        committed = false
     }
 
     fun pullTo(value: Float) {
@@ -52,12 +50,13 @@ private class RecommendationSwipeState(private val thresholdPx: Float) {
 @Composable
 internal fun DailyRecommendationSwipeViewport(
     showingList: Boolean,
+    showReturn: Boolean,
     enabled: Boolean,
     onSwitch: () -> Unit,
     content: @Composable (() -> Float) -> Unit,
 ) {
     val threshold = with(LocalDensity.current) { 72.dp.toPx() }
-    val state = remember(threshold) { RecommendationSwipeState(threshold) }
+    val state = remember(threshold) { RecommendationSwipeState(threshold, showReturn) }
     val scope = rememberCoroutineScope()
     val motion by rememberUpdatedState(LocalSongMotion.current)
     val haptics by rememberUpdatedState(LocalHapticFeedback.current)
@@ -65,24 +64,22 @@ internal fun DailyRecommendationSwipeViewport(
     val currentSwitch by rememberUpdatedState(onSwitch)
     val progress = remember(state) { { state.progress } }
 
-    fun retract() {
+    fun settle(expanded: Boolean) {
         state.settling?.cancel()
         state.settling = null
-        if (state.pullPx == 0f) return
+        val target = if (expanded) threshold else 0f
+        if (state.pullPx == target) return
         state.settling = scope.launch {
-            animate(state.pullPx, 0f, animationSpec = motion.response(200)) { value, _ ->
+            animate(state.pullPx, target, animationSpec = motion.response(if (showingList || expanded) 280 else 200)) { value, _ ->
                 state.pullPx = value.coerceAtLeast(0f)
             }
             state.settling = null
         }
     }
 
-    LaunchedEffect(enabled) {
-        if (enabled) {
-            state.committed = false
-            retract()
-        } else if (state.committed) state.settling?.cancel()
-        else retract()
+    // One continuous pose drives the hint and the toolbar through drag, release and Back.
+    LaunchedEffect(state, enabled, showingList, showReturn) {
+        settle(showReturn)
     }
     Box(Modifier.fillMaxSize().semantics {
         if (enabled) customActions = listOf(CustomAccessibilityAction(
@@ -127,11 +124,10 @@ internal fun DailyRecommendationSwipeViewport(
                     }
                 }
             } finally {
-                state.committed = readyToSwitch && currentEnabled
-                if (state.committed) {
+                if (readyToSwitch && currentEnabled) {
                     haptics.performHapticFeedback(HapticFeedbackType.Confirm)
                     currentSwitch()
-                } else retract()
+                } else settle(false)
             }
         }
     }) { content(progress) }

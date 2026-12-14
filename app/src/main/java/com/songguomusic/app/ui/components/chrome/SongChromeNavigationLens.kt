@@ -535,7 +535,6 @@ internal fun SongChromeNavigationLens(
                         .chromeReferenceGlass(material.source.forArchiveRimConsumer(ArchiveRimConsumer.Replica),
                             material.quality, material.dark, NavigationCapsule,
                             ChromeMaterialRole.Navigation, renderEdges = false,
-                            appearancePolicy = material.appearancePolicy, protectForeground = false,
                             surfaceTint = { Color.White.copy(alpha = (if (material.dark) .14f else .65f) *
                                 (1f - chromeSmoothPhase(collapse()))) })
                         .clip(NavigationCapsule))
@@ -544,7 +543,7 @@ internal fun SongChromeNavigationLens(
             val lensOptics = if (fullyCompact) Modifier else if (recordSelection && selectionBackdrop != null && material != null)
                 Modifier.readyNavigationSource(material.source)
                 .chromeReferenceGlass(selectionBackdrop, material.quality, material.dark, NavigationCapsule,
-                    ChromeMaterialRole.Lens, appearancePolicy = material.appearancePolicy, protectForeground = false,
+                    ChromeMaterialRole.Lens,
                     thickness = {
                         // Observe the animated lens position so motion.velocity (non-snapshot on
                         // Animatable) and sliding-lens backdrop re-sampling stay live during glide

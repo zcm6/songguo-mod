@@ -13,6 +13,7 @@ import androidx.compose.ui.geometry.Size
 import kotlin.math.PI
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /** The attached source edge remains the spatial origin of this one live shell. */
 internal data class ReferenceCardMorphGeometry(
@@ -61,9 +62,14 @@ internal fun anchoredSearchCardBounds(anchor: SurfaceAnchor, destination: Rect,
     progress: Float, density: Float): Rect {
     val live = referenceCardGeometry(anchor, destination).surfaceAt(progress)
     val growth = (destination.height - anchor.bounds.height).coerceAtLeast(0f)
-    val stretch = growth * .10f * anchoredSearchGlassFlow(progress)
-    val rebound = (capsuleOvertravel(progress).coerceAtLeast(0f) * maxOf(190f * density, growth))
-        .coerceAtMost(16f * density)
+    val stretch = growth * .055f * anchoredSearchGlassFlow(progress)
+    // Continue surfaceAt's height slope beyond either endpoint, then ease into the
+    // travel limit. A hard cap freezes tall cards for several frames at the peak.
+    val overtravel = capsuleOvertravel(progress)
+    val travel = overtravel * growth * if (overtravel > 0f) 1.08f else .92f
+    val limit = if (overtravel > 0f) 12f * density else minOf(2.4f * density, live.height * .1f)
+    val ratio = if (limit > 0f) travel / limit else 0f
+    val rebound = if (limit > 0f) travel / sqrt(1f + ratio * ratio) else 0f
     return Rect(live.left, live.top, live.right, live.bottom - stretch + rebound)
 }
 
@@ -78,7 +84,7 @@ internal fun anchoredSearchLowerCorner(radius: Float, height: Float, width: Floa
         .coerceIn(0f, minOf(height, width).coerceAtLeast(0f) / 2f)
 
 internal fun searchCardOpeningSpring(motion: SongMotionScheme) =
-    motion.spatialSpring(dampingRatio = .62f, stiffness = 300f, visibilityThreshold = .0025f)
+    motion.spatialSpring(dampingRatio = .71f, stiffness = 390f, visibilityThreshold = .001f)
 
 /** The anchored side holds while the free edges overshoot the card and compress on return. */
 internal fun elasticCapsuleMenuBounds(

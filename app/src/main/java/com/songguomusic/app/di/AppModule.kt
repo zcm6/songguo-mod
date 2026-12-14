@@ -46,10 +46,10 @@ object AppModule {
 
     @Provides
     @Singleton
-    fun provideMusicSourceApi(client: OkHttpClient, json: Json): MusicSourceApi =
+    fun provideMusicSourceApi(clients: SongHttpClients, json: Json): MusicSourceApi =
         Retrofit.Builder()
             .baseUrl(NETEASE_BASE_URL)
-            .client(client)
+            .callFactory { request -> clients.api.newCall(request) }
             .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
             .build()
             .create(MusicSourceApi::class.java)
@@ -59,7 +59,7 @@ object AppModule {
     fun provideLrclibApi(json: Json, clients: SongHttpClients): LrclibApi {
         return Retrofit.Builder()
             .baseUrl("https://lrclib.net/")
-            .client(clients.lyrics)
+            .callFactory { request -> clients.lyrics.newCall(request) }
             .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
             .build()
             .create(LrclibApi::class.java)

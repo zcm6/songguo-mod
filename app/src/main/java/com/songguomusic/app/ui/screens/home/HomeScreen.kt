@@ -108,6 +108,7 @@ import androidx.lifecycle.compose.currentStateAsState
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.songguomusic.app.data.prefs.RecommendationProvider
 import com.songguomusic.app.data.prefs.HomeModule
 import com.songguomusic.app.data.prefs.RecentSession
@@ -332,13 +333,18 @@ fun HomeScreen(
         val current = LocalDate.now()
         if (today != current) today = current
     }
-    LaunchedEffect(Unit) {
-        while (true) {
-            val zone = java.time.ZoneId.systemDefault()
-            val nowMs = System.currentTimeMillis()
-            val nextMidnightMs = LocalDate.now(zone).plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
-            delay((nextMidnightMs - nowMs).coerceAtLeast(1_000L))
-            today = LocalDate.now(zone)
+    val homeLifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(homeLifecycleOwner) {
+        homeLifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val zone = java.time.ZoneId.systemDefault()
+                val current = LocalDate.now(zone)
+                if (today != current) today = current
+                val nowMs = System.currentTimeMillis()
+                val nextMidnightMs = current.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+                delay((nextMidnightMs - nowMs).coerceAtLeast(1_000L))
+                today = LocalDate.now(zone)
+            }
         }
     }
     val homeScrollState = rememberScrollState()
@@ -395,10 +401,12 @@ fun HomeScreen(
     var trayTargeted by remember { mutableStateOf(false) }
     var trayCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val editMotion = LocalSongMotion.current
-    val editProgress by animateFloatAsState(if (editingCards && isPageActive) 1f else 0f,
+    val editProgressState = animateFloatAsState(if (editingCards && isPageActive) 1f else 0f,
         editMotion.spatialSpring(dampingRatio = .63f, stiffness = 350f, visibilityThreshold = .001f),
         label = "homeSearchToEditControls")
-    val searchChromeInteractive = !editingCards && (isPageActive || isBackdropExposed) && editProgress <= .18f
+    val searchChromeInteractive by remember(editingCards, isPageActive, isBackdropExposed) {
+        derivedStateOf { !editingCards && (isPageActive || isBackdropExposed) && editProgressState.value <= .18f }
+    }
     val traySurfaceInset = with(LocalDensity.current) { PageHeaderMetrics.ButtonSurfaceInset.toPx() }
     val homeCardSidePadding = with(LocalDensity.current) { PageCardMetrics.HorizontalPadding.toPx() }
     val trayOverlapWidthLimit = with(LocalDensity.current) { 32.dp.toPx() }
@@ -413,7 +421,7 @@ fun HomeScreen(
     }
     val visibleTopInset = WindowInsets.statusBars.getTop(density) + with(density) { 68.dp.toPx() }
     val visibleBottomInset = with(density) { contentBottomPadding.toPx() }
-    var homeInWindow by remember { mutableStateOf(Rect.Zero) }
+    val homeInWindowRef = remember { arrayOf(Rect.Zero) }
     val availableModules = displayedContent.availableModules()
     val hiddenModules = homeModuleOrder?.let { order ->
         displayedContent.source.configurableHomeModules().filterNot(order::contains)
@@ -487,7 +495,7 @@ fun HomeScreen(
         val destination = withTimeoutOrNull(1_200L) { snapshotFlow { card.destination }.filterNotNull().first() }
         if (destination != null) coroutineScope {
             val revealDelta = if (card.fromDrag) 0f else homeModuleRevealDelta(destination,
-                homeInWindow.top + visibleTopInset, homeInWindow.bottom - visibleBottomInset)
+                homeInWindowRef[0].top + visibleTopInset, homeInWindowRef[0].bottom - visibleBottomInset)
             if (revealDelta != 0f) launch {
                 val scrollTarget = (homeScrollState.value + revealDelta.roundToInt()).coerceIn(0, homeScrollState.maxValue)
                 homeScrollState.animateScrollTo(scrollTarget, editMotion.spatialSpring(dampingRatio = .90f, stiffness = 390f))
@@ -682,8 +690,9 @@ fun HomeScreen(
     BoundedHomeSearchBackdropRasterization(
         source = searchBackdrop,
         enabled = isBackdropExposed && LocalWindowInfo.current.isWindowFocused &&
-            homeLifecycleState == Lifecycle.State.RESUMED && isPageActive &&
-            !homeScrollState.isScrollInProgress && rootBodyActivity?.rootBodyRasterized != true,
+            homeLifecycleState == Lifecycle.State.RESUMED && isPageActive,
+        isScrolling = { homeScrollState.isScrollInProgress },
+        rootBodyRasterized = { rootBodyActivity?.rootBodyRasterized == true },
     )
     HomeFlowBackgroundSurface(
         artworkUri = backgroundArtworkUri,
@@ -693,7 +702,7 @@ fun HomeScreen(
     CompositionLocalProvider(LocalCoverBackdrop provides searchBackdrop) {
     Box(Modifier.fillMaxSize().onGloballyPositioned { coordinates ->
         radarArtworkPreparation.placeViewport(coordinates)
-        homeInWindow = coordinates.boundsInWindow()
+        homeInWindowRef[0] = coordinates.boundsInWindow()
     }) {
         CaptureCoverBackdrop { capture ->
         HomeEdgeBounceColumn(
@@ -736,7 +745,7 @@ fun HomeScreen(
                 ScrollWhileMovingHomeCard(homeScrollState, {
                     if (!editThisSource) Float.NaN else
                         trayDrag?.takeIf { trayOpen && it.canDrop && it.module in modules }?.pointerInWindow?.y ?: dragPointerY
-                }, homeInWindow, contentBottomPadding)
+                }, { homeInWindowRef[0] }, contentBottomPadding)
                 val dropPreview = if (editThisSource) committingDrop ?: liveTrayDrop else null
                 val recommendationMessage = content.source.homeRecommendationMessage(
                     hasRecommendations = content.recommendations.isNotEmpty(),
@@ -811,8 +820,8 @@ fun HomeScreen(
         }
 
         }
-        val hideSearchSemantics by remember { derivedStateOf { editingCards || editProgress > .18f } }
-        val showEditToolbar by remember { derivedStateOf { isPageActive && (editingCards || editProgress > 0f) } }
+        val hideSearchSemantics by remember(editingCards) { derivedStateOf { editingCards || editProgressState.value > .18f } }
+        val showEditToolbar by remember(isPageActive, editingCards) { derivedStateOf { isPageActive && (editingCards || editProgressState.value > 0f) } }
         HomeSearchChromeHost(
             searchViewModel = searchViewModel,
             navigationCollapsed = topbarNavigationCollapsed,
@@ -825,7 +834,7 @@ fun HomeScreen(
                 onSearchVisibilityChanged(visible)
             },
             chromeModifier = Modifier.graphicsLayer {
-                val progress = editProgress
+                val progress = editProgressState.value
                 alpha = 1f - referenceCardSmoothPhase(progress, 0f, .28f)
                 val rebound = (-progress).coerceIn(0f, .12f)
                 scaleX = 1f + rebound * .24f
@@ -835,7 +844,7 @@ fun HomeScreen(
         )
         if (showEditToolbar) {
             HomeEditToolbar(
-                progress = editProgress,
+                progress = editProgressState.value,
                 trayTargeted = trayTargeted,
                 onTrayPositioned = { trayCoordinates = it },
                 onAdd = ::openModuleTray,
@@ -1211,8 +1220,13 @@ private fun RecommendationStrip(
                             modifier = Modifier.size(36.dp),
                         )
                     } else if (visual.provider == RecommendationProvider.KUGOU) {
+                        val context = LocalContext.current
+                        val iconPx = with(LocalDensity.current) { 54.dp.roundToPx() }
+                        val iconRequest = remember(context, iconPx) {
+                            ImageRequest.Builder(context).data(R.drawable.kugou_music_logo).size(iconPx).build()
+                        }
                         coil3.compose.AsyncImage(
-                            model = R.drawable.kugou_music_logo,
+                            model = iconRequest,
                             contentDescription = "酷狗音乐图标",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
@@ -1223,8 +1237,13 @@ private fun RecommendationStrip(
                                 },
                         )
                     } else if (visual.provider == RecommendationProvider.QISHUI) {
+                        val context = LocalContext.current
+                        val iconPx = with(LocalDensity.current) { 54.dp.roundToPx() }
+                        val iconRequest = remember(context, iconPx) {
+                            ImageRequest.Builder(context).data(R.drawable.qishui_music_app_icon).size(iconPx).build()
+                        }
                         coil3.compose.AsyncImage(
-                            model = R.drawable.qishui_music_app_icon,
+                            model = iconRequest,
                             contentDescription = "汽水音乐图标",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.size(54.dp),

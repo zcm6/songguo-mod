@@ -129,9 +129,9 @@ internal fun DailyShelfMetadata(song: Song, modifier: Modifier = Modifier) {
                 Spacer(Modifier.width(7.dp))
                 SongVipBadge(song)
             }
-            if (song.platformData["unplayable_reason"] != null) {
+            song.dailyUnavailableReason()?.let { reason ->
                 Spacer(Modifier.width(7.dp))
-                Icon(Icons.Filled.Lock, "当前账号无播放权益", Modifier.size(15.dp))
+                Icon(Icons.Filled.Lock, reason, Modifier.size(15.dp))
             }
         }
     }
@@ -198,7 +198,7 @@ internal fun DailyShelfControls(
                     leadingIcon = {
                         SoftLiquidIcon(SoftLiquidGlyph.NEXT, modifier = Modifier.size(22.dp))
                     },
-                    enabled = !busy && !playBusy && song.platformData["unplayable_reason"] == null,
+                    enabled = !busy && !playBusy && song.dailyUnavailableReason() == null,
                     executeImmediately = true,
                     onClick = {
                         onMoreExpandedChange(false)

@@ -127,6 +127,8 @@ class EmilySceneView(
     internal var presentationPreparationAllowed: (() -> Boolean)? = null
     var onInteraction: (Boolean) -> Unit = {}
     var onToggleShelf: () -> Unit = {}
+    internal var hostedInProjection: Boolean = false
+    internal var onDisallowIntercept: ((Boolean) -> Unit)? = null
 
     private val main = Handler(Looper.getMainLooper())
     private val uiEpoch = AtomicLong()
@@ -210,6 +212,8 @@ class EmilySceneView(
         presentationGate.invalidate()
         onReady = {}; onPresentationReady = {}; onState = null; onError = {}
         onInteraction = {}; onToggleShelf = {}; positionSettings = null; pausedSessionSnapshot = null
+        hostedInProjection = false
+        onDisallowIntercept = null
         currentPlayerProvider = null
         analysisAuthorityProvider = null
         presentationPreparationAllowed = null
@@ -521,6 +525,13 @@ class EmilySceneView(
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (hostedInProjection) return false
+        return handleSceneTouchEvent(event)
+    }
+
+    internal fun dispatchProjectedTouchEvent(event: MotionEvent): Boolean = handleSceneTouchEvent(event)
+
+    private fun handleSceneTouchEvent(event: MotionEvent): Boolean {
         if (!isEnabled || !active || disposed) return false
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             ownsTouch = touchBounds?.contains(event.x, event.y) ?: true
@@ -1064,6 +1075,7 @@ class EmilySceneView(
         if (interaction == value) return
         interaction = value
         parent?.requestDisallowInterceptTouchEvent(value)
+        onDisallowIntercept?.invoke(value)
         onInteraction(value)
     }
 

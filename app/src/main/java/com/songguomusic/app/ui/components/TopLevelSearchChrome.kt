@@ -7,6 +7,7 @@ import com.songguomusic.app.ui.motion.rootPagerAwareClickable as clickable
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Box
@@ -153,6 +154,17 @@ internal fun TopLevelSearchChrome(
         }
     }
     val motion = LocalSongMotion.current
+    var searchContact by remember { mutableStateOf(false) }
+    val pressing = searchContact && isPageActive && !searchPaintVisible && motion.spatialMotionEnabled
+    val searchPressure = animateFloatAsState(
+        targetValue = if (pressing) 1f else 0f,
+        animationSpec = motion.spatialSpring(
+            dampingRatio = if (pressing) .90f else .74f,
+            stiffness = if (pressing) 1150f else 580f,
+            visibilityThreshold = .005f,
+        ),
+        label = "SearchLensPress",
+    )
     val navigationTransition = updateTransition(
         targetState = navigationHidden,
         label = "${testTagPrefix}SearchNavigation",
@@ -228,7 +240,9 @@ internal fun TopLevelSearchChrome(
                 Box(
                     Modifier.matchParentSize()
                         .armSurfaceVisualOnTouch(searchSourceVisual)
-                        .clickable(enabled = isPageActive, role = Role.Button, onClickLabel = "在线搜索") {
+                        // A ripple on the touch slot outlives the source and paints through the card.
+                        .clickable(interactionSource = remember { MutableInteractionSource() },
+                            indication = null, enabled = isPageActive, role = Role.Button, onClickLabel = "在线搜索") {
                             val reopening = searchSurface == HomeSearchSurface.SEARCH && searchReopenController.isReturning()
                             if (searchSurface == HomeSearchSurface.SEARCH && !reopening) return@clickable
                             // Cancel the old exit completion in this input callback, before
@@ -249,7 +263,16 @@ internal fun TopLevelSearchChrome(
                         .pointerInput(Unit) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = true, pass = PointerEventPass.Main)
-                                if (!reopenSearchOnDown()) return@awaitEachGesture
+                                if (!reopenSearchOnDown()) {
+                                    // Observe immediately, without consuming a potential pager drag.
+                                    searchContact = true
+                                    try {
+                                        waitForUpOrCancellation()
+                                    } finally {
+                                        searchContact = false
+                                    }
+                                    return@awaitEachGesture
+                                }
                                 down.consume()
                                 do {
                                     val event = awaitPointerEvent(PointerEventPass.Main)
@@ -271,7 +294,15 @@ internal fun TopLevelSearchChrome(
                         val foregroundLayer = if (retainSearchForeground && android.os.Build.VERSION.SDK_INT >= 31)
                             Modifier.graphicsLayer() else Modifier
                         Row(Modifier.fillMaxSize().then(foregroundLayer)
-                            .recordSurfaceVisual(searchSourceForeground).padding(horizontal = 14.dp),
+                            .recordSurfaceVisual(searchSourceForeground)
+                            // Keep the measured glass anchor fixed. The recorded foreground carries
+                            // the release spring through the first frames of the expanding shell.
+                            .graphicsLayer {
+                                val pressure = searchPressure.value
+                                scaleX = 1f - .014f * pressure
+                                scaleY = scaleX
+                                translationY = .75.dp.toPx() * pressure
+                            }.padding(horizontal = 14.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.Search, null, tint = secondaryInk, modifier = Modifier.size(PageHeaderMetrics.IconSize))
                             Spacer(Modifier.width(PageHeaderMetrics.ButtonContentGap))

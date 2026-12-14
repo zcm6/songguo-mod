@@ -65,9 +65,35 @@ internal data class ImmersiveEntryOverlayPose(
 )
 
 /**
+ * Returns true only when the entire [fullCard] sits unclipped inside [overlayBounds] and strictly
+ * outside both the top search bar apron and bottom chrome (MiniPlayer) apron. Whenever the card
+ * overlaps or feeds any live glass consumer's sampling apron, it must remain inside
+ * `root_body_backdrop_source` so MiniPlayer/Dock/Search continuously refract its crescent moon
+ * and stars without flashing on NowPlaying or Queue transitions.
+ */
+internal fun canProjectImmersiveEntryCard(
+    fullCard: Rect,
+    overlayBounds: Rect,
+    topSafeBottom: Float,
+    bottomChromeTop: Float?,
+    requireBottomChromeTop: Boolean,
+    bottomApronPx: Float,
+): Boolean {
+    if (fullCard.isEmpty || overlayBounds.isEmpty) return false
+    if (fullCard.left < overlayBounds.left || fullCard.right > overlayBounds.right ||
+        fullCard.top < overlayBounds.top || fullCard.bottom > overlayBounds.bottom) {
+        return false
+    }
+    if (fullCard.top < topSafeBottom) return false
+    if (requireBottomChromeTop && bottomChromeTop == null) return false
+    if (bottomChromeTop != null && fullCard.bottom > bottomChromeTop - bottomApronPx) return false
+    return true
+}
+
+/**
  * Projects the settled Home ImmersiveEntryCard's animated stars/moon into a sibling layer
- * outside `root_body_backdrop_source` (mirroring RootArchiveSelectedRim) so its 30fps glow
- * never invalidates the 5 floating chrome liquid-glass FBO caches while idle on Home.
+ * outside `root_body_backdrop_source` (mirroring RootArchiveSelectedRim) ONLY when the full
+ * card is completely clear of every floating glass consumer's sampling apron.
  */
 internal class RootImmersiveEntryOverlay {
     private data class OverlayRectSnapshot(val bounds: Rect, val origin: Offset)
@@ -84,7 +110,11 @@ internal class RootImmersiveEntryOverlay {
     private var cardAttached by mutableStateOf(false)
     var pageReady by mutableStateOf<(() -> Boolean)?>(null)
     var cardReady by mutableStateOf<(() -> Boolean)?>(null)
+    var topSafeBottomProvider by mutableStateOf<(() -> Float)?>(null)
     var bottomChromeTopProvider by mutableStateOf<(() -> Float)?>(null)
+    var requireBottomChromeTop by mutableStateOf<(() -> Boolean)?>(null)
+    var bottomApronPx by mutableFloatStateOf(0f)
+    var outsideGlassSamplesProvider by mutableStateOf<((Rect) -> Boolean)?>(null)
 
     // Plain non-snapshot paint data read only by the sibling overlay's drawBehind.
     internal var currentGeometry: ImmersiveEntryGeometry? = null
@@ -160,31 +190,27 @@ internal class RootImmersiveEntryOverlay {
         if (!cardOrigin.x.isFinite() || !cardOrigin.y.isFinite() ||
             !cardFar.x.isFinite() || !cardFar.y.isFinite() ||
             !overlayOrigin.x.isFinite() || !overlayOrigin.y.isFinite()) return@derivedStateOf null
-        // Require unscaled, axis-aligned geometry, while allowing partially scrolled/peeking cards
-        // (e.g. peeking right above MiniPlayer on default Home) so their 30fps stars never dirty
-        // root_body_backdrop_source or searchBackdrop Offscreen FBOs while idle.
+        // Require unscaled, axis-aligned, completely unclipped geometry clear of every live glass bar.
         if (kotlin.math.abs((cardFar.x - cardOrigin.x) - cardW) > 1.5f ||
             kotlin.math.abs((cardFar.y - cardOrigin.y) - cardH) > 1.5f) {
             return@derivedStateOf null
         }
-        val minTop = overlayBounds.top + overlayBounds.height * 0.05f
+        val fullCard = Rect(cardOrigin, cardFar)
+        val topSafe = topSafeBottomProvider?.invoke()?.takeIf { it.isFinite() && it > 0f }
+            ?.let { it + overlayBounds.top }
+            ?: (overlayBounds.top + overlayBounds.height * 0.14f)
         val chromeTop = bottomChromeTopProvider?.invoke()?.takeIf { it.isFinite() && it > 0f }
             ?.let { it + overlayBounds.top }
-            ?: overlayBounds.bottom
-        val clipTop = maxOf(cardBounds.top, overlayBounds.top, minTop)
-        val clipBottom = minOf(cardBounds.bottom, overlayBounds.bottom, chromeTop)
-        val clipLeft = maxOf(cardBounds.left, overlayBounds.left)
-        val clipRight = minOf(cardBounds.right, overlayBounds.right)
-        if (clipRight <= clipLeft + 1f || clipBottom <= clipTop + 1f) return@derivedStateOf null
+        val mustHaveBottomChrome = requireBottomChromeTop?.invoke() == true
+        if (!canProjectImmersiveEntryCard(fullCard, overlayBounds, topSafe, chromeTop, mustHaveBottomChrome, bottomApronPx)) {
+            return@derivedStateOf null
+        }
+        val outsideSamples = outsideGlassSamplesProvider
+        if (outsideSamples != null && !outsideSamples(fullCard)) {
+            return@derivedStateOf null
+        }
         val offset = cardOrigin - overlayOrigin
-        val localClip = Rect(
-            left = (clipLeft - cardOrigin.x).coerceIn(0f, cardW),
-            top = (clipTop - cardOrigin.y).coerceIn(0f, cardH),
-            right = (clipRight - cardOrigin.x).coerceIn(0f, cardW),
-            bottom = (clipBottom - cardOrigin.y).coerceIn(0f, cardH),
-        )
-        if (localClip.isEmpty) return@derivedStateOf null
-        ImmersiveEntryOverlayPose(offset, Size(cardW, cardH), localClip)
+        ImmersiveEntryOverlayPose(offset, Size(cardW, cardH), Rect(0f, 0f, cardW, cardH))
     }
 }
 

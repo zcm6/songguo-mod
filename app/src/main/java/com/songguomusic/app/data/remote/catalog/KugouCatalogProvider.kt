@@ -531,9 +531,4 @@ private fun kgClean(value: String) = value.replace(KG_LINE_BREAK_REGEX, "\n")
 private fun kgArtwork(value: String?): String? = value?.replace("{size}", "500")?.let {
     if (it.startsWith("http://")) "https://${it.removePrefix("http://")}" else it
 }?.takeIf { it.startsWith("https://") }
-private fun kgStableId(value: String): Long {
-    val bytes = MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
-    var result = 0L
-    for (index in 0 until 8) result = (result shl 8) or (bytes[index].toLong() and 0xff)
-    return result and Long.MAX_VALUE
-}
+private fun kgStableId(value: String): Long = com.songguomusic.app.util.stableSha256Id(value)

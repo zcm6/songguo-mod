@@ -16,7 +16,6 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.core.os.HandlerCompat
 import androidx.media3.common.MediaItem
-import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -53,7 +52,7 @@ internal fun isExternalPlaybackDeviceType(deviceType: Int): Boolean = when (devi
 /** One interruption owns the original track, route requirement and deadline across all retries. */
 internal class InterruptionResumeAuthorization(
     val mediaId: String,
-    private val startedAtMs: Long,
+    val startedAtMs: Long,
     val requiresExternalOutput: Boolean,
     val generation: Long = 0L,
 ) {
@@ -91,8 +90,13 @@ internal class InterruptionResumeSession {
     fun canResume(
         permit: InterruptionResumeAuthorization, mediaId: String?, nowMs: Long,
         pausedByUser: Boolean, hasExternalOutput: () -> Boolean,
-    ): Boolean = current === permit && permit.generation == generation &&
-        permit.allows(mediaId, nowMs, pausedByUser, hasExternalOutput)
+    ): Boolean {
+        if (current !== permit || permit.generation != generation) return false
+        if (permit.allows(mediaId, nowMs, pausedByUser, hasExternalOutput)) return true
+        // A reconnect or a return to the original occurrence cannot revive a failed check.
+        permit.revoke()
+        return false
+    }
 }
 
 internal fun PlaybackInterruptionSettings.canWatchAfterFocusLoss(hasError: Boolean, hasMedia: Boolean): Boolean =
@@ -113,6 +117,23 @@ internal fun PlaybackInterruptionSettings.canWatchAfterFocusLoss(hasError: Boole
  * - Guards against "zombie speaker blast" when wired/BT headphones disconnect while paused in a call.
  * - Resilient 5-step backoff retry (up to ~8.6 s) for slow BT SCO->A2DP / VoIP focus handoffs.
  */
+/**
+ * Pure continuation predicate for the interruption watcher loop:
+ * - Stops watching once playback has already resumed unsuppressed or the logical track changed.
+ * - Intentionally stays armed across `STATE_IDLE` / expired-URL errors that occur while paused
+ *   during a phone call or long interruption so [PlayerController.resumePlaybackFromInterruption]
+ *   can refresh the stream and resume cleanly once the interruption finishes.
+ */
+internal fun shouldContinueInterruptionWatch(
+    playWhenReady: Boolean,
+    transientlySuppressed: Boolean,
+    liveTrackId: String?,
+    watchedTrackId: String,
+): Boolean {
+    if (playWhenReady && !transientlySuppressed) return false
+    return liveTrackId != null && liveTrackId == watchedTrackId
+}
+
 @UnstableApi
 internal class PlaybackInterruptionHandler(
     private val context: Context,
@@ -123,6 +144,8 @@ internal class PlaybackInterruptionHandler(
     private val onFocusInterrupted: () -> Unit = {},
     private val shouldIgnoreFocusLoss: () -> Boolean = { false },
     private val isRecoveryInFlight: () -> Boolean = { false },
+    private val isDelayedFocusPending: () -> Boolean = { false },
+    private val currentTrackKey: () -> String? = { null },
     private val resume: (stillAuthorized: () -> Boolean) -> Unit,
 ) : Player.Listener {
     private val audioManager = context.getSystemService(AudioManager::class.java)
@@ -139,6 +162,8 @@ internal class PlaybackInterruptionHandler(
     private var recoveringInternally = false
     private var recoveryAttemptActive = false
     private val generation get() = session.generation
+    private var focusReStolenDuringVerify = false
+    private var focusGranted = false
 
     val isWatching: Boolean get() = session.current != null
 
@@ -165,11 +190,22 @@ internal class PlaybackInterruptionHandler(
         }
     }
 
-    /**
-     * Entry point called by [SharedAudioFocusManager] whenever OS AudioFocus is lost while
-     * [player] is the active deck. Keeps the exact same recovery state machine without needing
-     * per-deck ExoPlayer focus re-acquisition.
-     */
+    // Queue occurrence UIDs survive a temporary detach and distinguish repeated tracks.
+    private fun activeTrackId(): String? = currentTrackKey() ?: player.currentMediaItem?.mediaId
+
+    fun onDelayedFocus() {
+        if (!isWatching && !shouldIgnoreFocusLoss() && settings.resumeAfterInterruption && !settings.allowConcurrentPlayback) {
+            watchInterruption(transient = true)
+        }
+    }
+
+    fun onFocusGranted() {
+        if (isWatching) {
+            focusGranted = true
+            nudgeWatcher()
+        }
+    }
+
     fun onExternalFocusLoss(transient: Boolean) {
         Log.i("SongInterruption", "externalFocusLoss transient=$transient ignoring=${shouldIgnoreFocusLoss()}")
         if (shouldIgnoreFocusLoss()) {
@@ -177,10 +213,23 @@ internal class PlaybackInterruptionHandler(
             return
         }
         onFocusInterrupted()
-        // A new OS loss invalidates even a URL refresh that already left the polling loop.
-        val canWatch = settings.canWatchAfterFocusLoss(player.playerError != null, player.currentMediaItem != null)
-        if (isWatching) cancelWatch(replacing = canWatch)
-        if (canWatch) watchInterruption(transient = transient)
+        focusGranted = false
+        if (recoveryAttemptActive && !isRecoveryInFlight()) {
+            focusReStolenDuringVerify = true
+            return
+        }
+        // An in-flight URL refresh must lose its borrowed permit on a second interruption.
+        val previous = session.current
+        if (previous != null && isRecoveryInFlight()) {
+            if (!canResume(previous)) {
+                cancelResume()
+                return
+            }
+            cancelWatch(replacing = true)
+            watchInterruption(transient, previous)
+        } else if (isWatching || settings.canWatchAfterFocusLoss(player.playerError != null, activeTrackId() != null)) {
+            watchInterruption(transient)
+        }
     }
 
     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -229,8 +278,8 @@ internal class PlaybackInterruptionHandler(
     }.getOrDefault(false)
 
     private fun canResume(permit: InterruptionResumeAuthorization): Boolean =
-        settings.resumeAfterInterruption && !settings.allowConcurrentPlayback && player.playerError == null &&
-            session.canResume(permit, player.currentMediaItem?.mediaId, SystemClock.elapsedRealtime(),
+        settings.resumeAfterInterruption && !settings.allowConcurrentPlayback &&
+            session.canResume(permit, activeTrackId(), SystemClock.elapsedRealtime(),
                 shouldIgnoreFocusLoss(), ::hasExternalAudioOutput)
 
     private fun isAudioBusy(elapsedSinceInterruptMs: Long): Pair<Boolean, Boolean> {
@@ -248,16 +297,18 @@ internal class PlaybackInterruptionHandler(
         return (nonMusicConfigActive || musicActive) to communicationActive
     }
 
-    private fun watchInterruption(transient: Boolean) {
+    private fun watchInterruption(transient: Boolean, previous: InterruptionResumeAuthorization? = null) {
         if (isWatching) {
-            gate.markTransient(transient)
+            gate.onAdditionalFocusLoss(SystemClock.elapsedRealtime(), transient)
+            nudgeWatcher()
             return
         }
-        val id = player.currentMediaItem?.mediaId ?: return
-        val watchStartMs = SystemClock.elapsedRealtime()
-        val permit = session.begin(id, watchStartMs, hasExternalAudioOutput())
+        val id = activeTrackId() ?: return
+        val nowMs = SystemClock.elapsedRealtime()
+        val watchStartMs = previous?.startedAtMs ?: nowMs
+        val permit = session.begin(id, watchStartMs, previous?.requiresExternalOutput == true || hasExternalAudioOutput())
         val request = permit.generation
-        gate.arm(id, watchStartMs, transient = transient)
+        gate.arm(id, nowMs, transient = transient)
         onPendingChanged(true)
         receiverRegistered = runCatching {
             ContextCompat.registerReceiver(context, noisyReceiver,
@@ -315,8 +366,14 @@ internal class PlaybackInterruptionHandler(
                     }
                     withTimeoutOrNull(minOf(pollMs, remaining)) { changes.receive() }
                     if (request != generation) break
-                    if ((player.playWhenReady && !isTransientlySuppressed()) || player.playerError != null ||
-                        player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED) break
+                    val liveTrackId = activeTrackId()
+                    if (!shouldContinueInterruptionWatch(
+                            playWhenReady = player.playWhenReady,
+                            transientlySuppressed = isTransientlySuppressed(),
+                            liveTrackId = liveTrackId,
+                            watchedTrackId = id,
+                        )
+                    ) break
 
                     val sampleNow = SystemClock.elapsedRealtime()
                     val activity = isAudioBusy(sampleNow - watchStartMs)
@@ -324,11 +381,19 @@ internal class PlaybackInterruptionHandler(
                         Log.i("SongInterruption", "activeAudio=${activity.first} communication=${activity.second} transient=$transient")
                         lastActivity = activity
                     }
-                    val shouldResume = gate.sample(player.currentMediaItem?.mediaId, sampleNow,
-                        activity.first, activity.second)
-                    if (shouldResume) {
+                    // Real ongoing interrupting audio resets quiet-failure retries so a long call or
+                    // multi-video session never exhausts retries before the user finishes.
+                    if (activity.first || activity.second) {
+                        retryCount = 0
+                    }
+                    if (isDelayedFocusPending()) continue
+                    val gained = focusGranted && !activity.first && !activity.second
+                    if (gained || gate.sample(liveTrackId, sampleNow, activity.first, activity.second)) {
+                        focusGranted = false
+                        gate.cancel()
                         if (!canResume(permit)) break
                         Log.i("SongInterruption", "quiet recovery attempt=${retryCount + 1} transient=${isTransientlySuppressed()}")
+                        focusReStolenDuringVerify = false
                         recoveryAttemptActive = true
                         recoveringInternally = true
                         try {
@@ -340,28 +405,37 @@ internal class PlaybackInterruptionHandler(
                         // can briefly delay focus release, so allow bounded backoff retries.
                         delay(RESUME_VERIFY_DELAY_MS)
                         if (request != generation) break
-                        // Hand off retries, but keep unplug/noisy callbacks and the permit alive
-                        // until the asynchronous refresh completes or the original deadline expires.
-                        if (isRecoveryInFlight()) {
-                            while (request == generation && isRecoveryInFlight() &&
-                                SystemClock.elapsedRealtime() - watchStartMs < InterruptionResumeAuthorization.MAX_WATCH_MS
-                            ) delay(POLL_INTERVAL_MS)
-                            break
+                        // Route removal and explicit pause can revoke the borrowed permit
+                        // throughout a slow URL refresh, including a subsequent delayed grant.
+                        while (request == generation && isRecoveryInFlight() && canResume(permit)) {
+                            delay(POLL_INTERVAL_MS)
                         }
+                        if (request != generation || !canResume(permit)) break
                         recoveryAttemptActive = false
-                        val recovered = player.isPlaying ||
+                        val recovered = !focusReStolenDuringVerify && (player.isPlaying ||
                             (player.playWhenReady && !isTransientlySuppressed() &&
-                                player.playbackState == Player.STATE_BUFFERING)
+                                player.playbackState == Player.STATE_BUFFERING))
                         if (recovered) break
-                        if (retryCount >= RECOVERY_RETRY_DELAYS_MS.size || player.playerError != null) {
-                            Log.i("SongInterruption", "recovery did not stick after ${retryCount + 1} attempts")
+                        val delayedByOs = isDelayedFocusPending()
+                        if (!delayedByOs && !focusReStolenDuringVerify && retryCount >= RECOVERY_RETRY_DELAYS_MS.size) {
+                            Log.i("SongInterruption", "recovery did not stick after ${retryCount + 1} quiet attempts")
                             break
                         }
-                        val retryWaitMs = RECOVERY_RETRY_DELAYS_MS[retryCount]
-                        retryCount++
-                        gate.arm(permit.mediaId, SystemClock.elapsedRealtime() - InterruptionResumeGate.OWN_AUDIO_DRAIN_MS, transient = true)
-                        gate.rearmAfterRetry(SystemClock.elapsedRealtime())
-                        delay(retryWaitMs)
+                        val retryWaitMs = when {
+                            focusReStolenDuringVerify -> RESTOLEN_BACKOFF_DELAYS_MS[minOf(retryCount, RESTOLEN_BACKOFF_DELAYS_MS.lastIndex)]
+                            delayedByOs -> DELAYED_FOCUS_RECHECK_MS
+                            else -> RECOVERY_RETRY_DELAYS_MS[minOf(retryCount, RECOVERY_RETRY_DELAYS_MS.lastIndex)]
+                        }
+                        if (!delayedByOs) retryCount++
+                        val retryId = permit.mediaId
+                        val rearmTransient = !focusReStolenDuringVerify && delayedByOs
+                        gate.arm(retryId, SystemClock.elapsedRealtime() - InterruptionResumeGate.OWN_AUDIO_DRAIN_MS, transient = rearmTransient)
+                        gate.rearmAfterRetry(
+                            SystemClock.elapsedRealtime(),
+                            transient = rearmTransient,
+                            heardMedia = !delayedByOs,
+                        )
+                        withTimeoutOrNull(retryWaitMs) { changes.receive() }
                     }
                 }
             } finally {
@@ -397,20 +471,19 @@ internal class PlaybackInterruptionHandler(
     }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-        // A same-track replacement may detach synchronously (QQ) or later on account expiry.
-        // Keep watching for unplug until the replacement can validate the original permit.
+        // A playlist replacement may detach briefly while refreshing the same occurrence.
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED &&
-            (mediaItem != null && mediaItem.mediaId == session.current?.mediaId ||
-                mediaItem == null && recoveryAttemptActive && isRecoveryInFlight())
+            activeTrackId() == session.current?.mediaId &&
+            (mediaItem != null || recoveryAttemptActive && isRecoveryInFlight())
         ) return
         cancelResume()
     }
-    override fun onPlayerError(error: PlaybackException) { cancelResume() }
 
     fun cancelResume() = cancelWatch(replacing = false)
 
     private fun cancelWatch(replacing: Boolean) {
         recoveryAttemptActive = false
+        focusGranted = false
         watchWakeups = null
         val oldWatch = watch
         watch = null
@@ -420,6 +493,7 @@ internal class PlaybackInterruptionHandler(
 
     private fun stopWatching(replacing: Boolean = false) {
         gate.cancel()
+        focusGranted = false
         if (!isWatching) return
         session.cancel()
         if (!replacing) onPendingChanged(false)
@@ -446,7 +520,9 @@ internal class PlaybackInterruptionHandler(
         private const val ACTIVE_AUDIO_POLL_INTERVAL_MS = 500L
         private const val CALL_POLL_INTERVAL_MS = 1_200L
         private const val RESUME_VERIFY_DELAY_MS = 450L
+        private const val DELAYED_FOCUS_RECHECK_MS = 3_000L
         private val RECOVERY_RETRY_DELAYS_MS = longArrayOf(700L, 1_100L, 1_600L, 2_200L, 3_000L)
+        private val RESTOLEN_BACKOFF_DELAYS_MS = longArrayOf(3_000L, 5_000L, 8_000L, 12_000L)
 
         internal fun isInterruptingAudioUsage(usage: Int): Boolean =
             when (usage) {

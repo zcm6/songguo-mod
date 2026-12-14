@@ -1,16 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">松果SONG 专属版</string>
-    <string name="tab_library">音乐库</string>
-    <string name="tab_songs">歌曲</string>
     <string name="tab_albums">专辑</string>
     <string name="tab_artists">歌手</string>
     <string name="permission_title">需要音乐文件访问权限</string>
     <string name="permission_desc">松果SONG 需要读取手机中的音乐文件，才能为你播放本地音乐。\n\n我们不会上传或收集你的任何文件。</string>
     <string name="permission_grant">授予权限</string>
     <string name="no_music_found">没有找到本地音乐\n请确认手机里存有音乐文件</string>
-    <string name="favorites_only">只看收藏</string>
-    <string name="empty_favorites">还没有收藏的歌曲</string>
     <string name="no_lyrics">暂无歌词</string>
     <string name="lyrics_loading">歌词加载中…</string>
     <string name="no_lyrics_hint">没有找到这首歌的歌词\n已自动尝试可用的在线歌词源</string>
@@ -32,8 +28,6 @@
     <string name="lyrics_font_decrease_glyph">T−</string>
     <string name="lyrics_font_increase_glyph">T+</string>
     <string name="reset">重置</string>
-    <string name="refresh">重新扫描</string>
-    <string name="back">返回</string>
     <string name="play_mode">播放模式</string>
 
     <!-- 首页 -->

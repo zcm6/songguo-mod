@@ -160,9 +160,11 @@ internal fun UnifiedPlaylistHeader(
                     enabled = isPageActive,
                     modifier = Modifier.weight(1f),
                 )
+                val creationCapabilityEnabled = creationAvailable && creationSupported
                 LibraryCreatePlaylistAction(
                     onCreate = { onCreatePlaylist(creationSource) },
-                    createEnabled = isPageActive && creationAvailable && creationSupported,
+                    createEnabled = isPageActive && creationCapabilityEnabled,
+                    visuallyEnabled = creationCapabilityEnabled,
                     createDescription = when {
                         !creationAvailable -> "登录${creationSourceName}后可新建歌单"
                         !creationSupported -> "${creationSourceName}暂不支持新建歌单"
@@ -243,13 +245,15 @@ internal fun UnifiedPlaylistRow(
             role = if (dragging) GlassRenderRole.LIFTED else GlassRenderRole.CONTENT,
         ).border(1.dp, palette.accent.copy(alpha = 0.40f * lift), shape)
     }
+    val rowVisual = rememberSurfaceVisual(recordOnDemand = true)
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(musicListRowStride())
             .onboardingAnchor("library_first_playlist", enabled = isPageActive && index == 0)
             .then(if (pageSourceKey != null && enabled && !dragging) Modifier
-                .surfaceReturnTarget(pageSourceKey, cornerRadius = 0.dp)
+                .armSurfaceVisualOnTouch(rowVisual)
+                .surfaceReturnTarget(pageSourceKey, cornerRadius = 0.dp, visualOverride = rowVisual)
                 .testTag("card_page_source_$pageSourceKey") else Modifier)
             .then(rowSurface),
     ) {
@@ -268,7 +272,8 @@ internal fun UnifiedPlaylistRow(
                 .padding(horizontal = 10.dp, vertical = MusicListRowMetrics.VerticalPadding),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PlaylistArtwork(item, artworkPageKey?.let(::playlistArtworkSourceKey), sourceEnabled = isPageActive && !dragging)
+            PlaylistArtwork(item, artworkPageKey?.let(::playlistArtworkSourceKey), sourceEnabled = isPageActive && !dragging,
+                recordingOwner = if (pageSourceKey != null && enabled && !dragging) rowVisual else null)
             androidx.compose.foundation.layout.Column(
                 modifier = Modifier.weight(1f).padding(start = 12.dp, end = 12.dp),
             ) {
@@ -356,7 +361,12 @@ internal fun UnifiedPlaylistRow(
 }
 
 @Composable
-private fun PlaylistArtwork(item: UnifiedPlaylistUiModel, artworkKey: String?, sourceEnabled: Boolean) {
+private fun PlaylistArtwork(
+    item: UnifiedPlaylistUiModel,
+    artworkKey: String?,
+    sourceEnabled: Boolean,
+    recordingOwner: com.songguomusic.app.ui.motion.SurfaceVisual? = null,
+) {
     if (item.artworkUrl.isNotBlank()) {
         val uri = remember(item.artworkUrl) { Uri.parse(item.artworkUrl) }
         var realArtworkReady by remember(item.stableKey, uri) { mutableStateOf(false) }
@@ -364,7 +374,8 @@ private fun PlaylistArtwork(item: UnifiedPlaylistUiModel, artworkKey: String?, s
         // Clip the library thumbnail outside its recording, so flight can use its real square pixels.
         val source = if (artworkKey == null) Modifier else Modifier.clip(RoundedCornerShape(corner))
             .surfaceReturnTarget(artworkKey, enabled = sourceEnabled && realArtworkReady,
-                cornerRadius = corner, artworkOnly = true, artworkUri = uri)
+                cornerRadius = corner, artworkOnly = true, artworkUri = uri,
+                recordingOwner = recordingOwner)
         ArtworkImage(
             uri = uri,
             modifier = Modifier.size(MusicListRowMetrics.ArtworkSize).then(source),

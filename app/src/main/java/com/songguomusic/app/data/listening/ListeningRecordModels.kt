@@ -40,15 +40,6 @@ data class ListeningRecordBackup(
     val state: ListeningRecordState? = null,
 )
 
-data class ListeningClearPreview(
-    val from: LocalDate,
-    val to: LocalDate,
-    val eventCount: Int,
-    val segmentCount: Int,
-    val legacyDayCount: Int,
-    val listenedMs: Long,
-)
-
 /** Only the legacy store and device-local scope are injected; tests never open user preferences. */
 interface ListeningLegacySource {
     suspend fun readDays(): List<ListeningLegacyDay>

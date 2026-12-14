@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
     @Inject lateinit var mainActivityStartState: MainActivityStartState
     @Inject lateinit var playerController: Lazy<PlayerController>
     private val refreshRateController by lazy { WindowRefreshRateController(window) }
+    private var returnedFromStop = false
     private var debugRoute by mutableStateOf<String?>(null)
     private var debugRouteToken by mutableIntStateOf(0)
     private var debugSkipOnboarding by mutableStateOf(false)
@@ -117,7 +118,9 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         mainActivityStartState.setStarted(true)
-        playerController.get().onAppReturnedToForeground()
+        if (returnedFromStop) {
+            playerController.get().onAppReturnedToForeground()
+        }
     }
 
     override fun onResume() {
@@ -131,6 +134,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        returnedFromStop = true
         mainActivityStartState.setStarted(false)
         super.onStop()
     }

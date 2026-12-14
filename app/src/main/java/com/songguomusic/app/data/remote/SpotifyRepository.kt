@@ -1,7 +1,6 @@
 package com.songguomusic.app.data.remote
 
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -12,10 +11,8 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.songguomusic.app.BuildConfig
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.util.stableSha256Id
 import dagger.hilt.android.qualifiers.ApplicationContext
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.util.Base64
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.Dispatchers
@@ -43,9 +40,10 @@ internal val Context.spotifyDataStore: DataStore<Preferences> by preferencesData
 @Singleton
 class SpotifyRepository @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val client: OkHttpClient,
+    private val clientProvider: dagger.Lazy<OkHttpClient>,
     private val json: Json,
 ) {
+    private val client: OkHttpClient get() = clientProvider.get()
     data class Status(val configured: Boolean, val loggedIn: Boolean)
     data class Playlist(
         val id: String,
@@ -60,57 +58,10 @@ class SpotifyRepository @Inject constructor(
         val ACCESS_TOKEN = stringPreferencesKey("access_token")
         val REFRESH_TOKEN = stringPreferencesKey("refresh_token")
         val EXPIRES_AT = longPreferencesKey("expires_at")
-        val VERIFIER = stringPreferencesKey("pkce_verifier")
-        val STATE = stringPreferencesKey("oauth_state")
     }
 
     val status: Flow<Status> = context.spotifyDataStore.data.map {
         Status(clientId(it).isNotBlank(), !it[Keys.ACCESS_TOKEN].isNullOrBlank())
-    }
-
-    val clientId: Flow<String> = context.spotifyDataStore.data.map(::clientId)
-
-    suspend fun saveClientId(value: String) {
-        context.spotifyDataStore.edit { prefs ->
-            val normalized = value.trim()
-            if (normalized.isBlank()) prefs.remove(Keys.CLIENT_ID) else prefs[Keys.CLIENT_ID] = normalized
-        }
-    }
-
-    suspend fun beginLogin(): String? {
-        val clientId = clientId(context.spotifyDataStore.data.first())
-        if (clientId.isBlank()) return "请先在 local.properties 配置 spotify.clientId"
-        val verifier = randomUrlSafe(64)
-        val challenge = base64Url(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray()))
-        val state = randomUrlSafe(24)
-        context.spotifyDataStore.edit {
-            it[Keys.VERIFIER] = verifier
-            it[Keys.STATE] = state
-        }
-        val uri = Uri.parse(AUTH_URL).buildUpon()
-            .appendQueryParameter("client_id", clientId)
-            .appendQueryParameter("response_type", "code")
-            .appendQueryParameter("redirect_uri", REDIRECT_URI)
-            .appendQueryParameter("code_challenge_method", "S256")
-            .appendQueryParameter("code_challenge", challenge)
-            .appendQueryParameter("state", state)
-            .appendQueryParameter("scope", SCOPES)
-            .build()
-        context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        return null
-    }
-
-    suspend fun handleRedirect(uri: Uri): String? {
-        if (uri.scheme != "songguo" || uri.host != "spotify-callback") return null
-        uri.getQueryParameter("error")?.let { return "Spotify 授权失败：$it" }
-        val code = uri.getQueryParameter("code") ?: return "Spotify 授权回调缺少 code"
-        val stored = context.spotifyDataStore.data.first()
-        if (uri.getQueryParameter("state") != stored[Keys.STATE]) return "Spotify 授权状态校验失败"
-        val verifier = stored[Keys.VERIFIER] ?: return "Spotify 授权会话已过期"
-        return runCatching {
-            withContext(Dispatchers.IO) { exchangeToken(code, verifier) }
-            null
-        }.getOrElse { "Spotify 登录失败：${it.message ?: "未知错误"}" }
     }
 
     suspend fun logout() {
@@ -153,7 +104,8 @@ class SpotifyRepository @Inject constructor(
         val token = validToken() ?: error("请先登录 Spotify")
         val playlists = mutableListOf<Playlist>()
         var url: String? = "$API_BASE/me/playlists?limit=50"
-        while (url != null && playlists.size < 300) {
+        val seenUrls = mutableSetOf<String>()
+        while (url != null && seenUrls.add(url) && playlists.size < 1_000) {
             val root = executeJson(Request.Builder().url(url).bearer(token).get().build())
             root.array("items").orEmpty().mapNotNullTo(playlists) { raw ->
                 val item = raw as? JsonObject ?: return@mapNotNullTo null
@@ -246,17 +198,6 @@ class SpotifyRepository @Inject constructor(
         return refreshToken(refresh)
     }
 
-    private suspend fun exchangeToken(code: String, verifier: String) {
-        val body = FormBody.Builder()
-            .add("client_id", clientId(context.spotifyDataStore.data.first()))
-            .add("grant_type", "authorization_code")
-            .add("code", code)
-            .add("redirect_uri", REDIRECT_URI)
-            .add("code_verifier", verifier)
-            .build()
-        saveToken(executeJson(Request.Builder().url(TOKEN_URL).post(body).build()))
-    }
-
     private suspend fun refreshToken(refresh: String): String? {
         val body = FormBody.Builder()
             .add("client_id", clientId(context.spotifyDataStore.data.first()))
@@ -278,8 +219,6 @@ class SpotifyRepository @Inject constructor(
             it[Keys.ACCESS_TOKEN] = access
             refresh?.let { value -> it[Keys.REFRESH_TOKEN] = value }
             it[Keys.EXPIRES_AT] = System.currentTimeMillis() + expires * 1_000L
-            it.remove(Keys.VERIFIER)
-            it.remove(Keys.STATE)
         }
     }
 
@@ -301,26 +240,13 @@ class SpotifyRepository @Inject constructor(
     private fun JsonObject.string(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
     private fun JsonObject.long(key: String): Long? = this[key]?.jsonPrimitive?.longOrNull
 
-    private fun randomUrlSafe(size: Int): String = ByteArray(size).also(SecureRandom()::nextBytes).let(::base64Url)
-    private fun base64Url(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
-    private fun stableLong(value: String): Long {
-        val bytes = MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
-        var result = 0L
-        for (index in 0 until 8) result = (result shl 8) or (bytes[index].toLong() and 0xff)
-        return result and Long.MAX_VALUE
-    }
+    private fun stableLong(value: String): Long = stableSha256Id(value)
 
     private fun clientId(prefs: Preferences): String = prefs[Keys.CLIENT_ID].orEmpty().ifBlank { BuildConfig.SPOTIFY_CLIENT_ID }
 
     private companion object {
-        const val REDIRECT_URI = "songguo://spotify-callback"
-        const val AUTH_URL = "https://accounts.spotify.com/authorize"
         const val TOKEN_URL = "https://accounts.spotify.com/api/token"
         const val API_BASE = "https://api.spotify.com/v1"
-        const val SCOPES =
-            "user-read-private playlist-read-private playlist-read-collaborative " +
-                "user-library-read user-library-modify playlist-modify-private playlist-modify-public " +
-                "user-modify-playback-state user-read-playback-state"
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }

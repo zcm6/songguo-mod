@@ -59,7 +59,7 @@ private enum class DailyCdSwitchPhase(val description: String) {
 
 /** Only the selected real artwork produces the backdrop sampled by the sibling controls. */
 @Composable
-internal fun DailyCoverShelfScene(song: Song, fallbackColor: Color, content: @Composable () -> Unit) {
+internal fun DailyCoverShelfScene(song: Song, playerListScope: String, fallbackColor: Color, content: @Composable () -> Unit) {
     val motion = LocalSongMotion.current
     val tint = animateColorAsState(
         rememberArtworkGlassColor(song.albumArtUri, song.albumId), motion.color(), label = "dailyShelfTint",
@@ -117,7 +117,7 @@ internal fun DailyCoverShelfScene(song: Song, fallbackColor: Color, content: @Co
                 LocalCoverBackdrop provides backdrop,
                 LocalPopupCoverBackdrop provides backdrop,
                 LocalGlassDarkInk provides false,
-                LocalSongPlayerListScope provides "recommendation:NETEASE:DAILY",
+                LocalSongPlayerListScope provides playerListScope,
             ) {
                 ProvideSongChromePlaybackMaterial(
                     source = backdrop,
@@ -134,6 +134,7 @@ internal fun DailyCoverShelfScene(song: Song, fallbackColor: Color, content: @Co
 @Composable
 internal fun DailyCoverShelf(
     songs: List<Song>,
+    badgeSongs: List<Song>,
     rendererOwnerKey: String,
     positionState: MutableFloatState,
     openedSongKey: String?,
@@ -158,7 +159,8 @@ internal fun DailyCoverShelf(
     val position = positionState.floatValue
     val selected = clampDailyCoverShelfPosition(position, songs.size).roundToInt()
     val song = songs[selected]
-    val viewing = songs.any { it.stableKey == inspectedSongKey }
+    val viewing = song.stableKey == inspectedSongKey
+    val latestInspected by rememberUpdatedState(inspectedSongKey)
     val playSelected = rememberPlayerLaunchWithoutSongOrigin { onPlay(selected) }
     val motion = LocalSongMotion.current
     val context = LocalContext.current
@@ -234,7 +236,7 @@ internal fun DailyCoverShelf(
     // saved fractional pose instead of leaving a half-turned cover permanently at rest.
     LaunchedEffect(songs, motion) {
         settling?.cancelAndJoin()
-        val target = clampDailyCoverShelfPosition(positionState.floatValue, latestCount).roundToInt()
+        val target = restoredDailyShelfPosition(songs, positionState.floatValue, latestInspected).roundToInt()
         if (!dragging && abs(positionState.floatValue - target) > .001f) focus(target)
     }
     val extractions = songs.associate { item ->
@@ -410,7 +412,8 @@ internal fun DailyCoverShelf(
                     }
                 }
             }
-            Crossfade(song, animationSpec = motion.optical(if (dragging || settling?.isActive == true) 0 else 140),
+            val metadata = badgeSongs.getOrNull(selected)?.takeIf { it.stableKey == song.stableKey } ?: song
+            Crossfade(metadata, animationSpec = motion.optical(if (dragging || settling?.isActive == true) 0 else 140),
                 label = "dailyShelfMetadata") { displayedSong ->
                 DailyShelfMetadata(displayedSong)
             }

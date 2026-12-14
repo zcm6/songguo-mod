@@ -115,9 +115,9 @@ android {
 
         targetSdk = 34
 
-        versionCode = 41
+        versionCode = 42
 
-        versionName = "1.0.36-mod1"
+        versionName = "1.0.38-mod1"
 
         buildConfigField("boolean", "SONG_RENDER_OBSERVATION",
             providers.gradleProperty("song.renderTracing")
@@ -256,11 +256,24 @@ android {
 
 
 
+    androidResources {
+
+        localeFilters += listOf("zh", "zh-rCN", "zh-rTW", "en")
+
+    }
+
     packaging {
 
         resources {
 
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += listOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/*.version",
+                "/META-INF/*.kotlin_module",
+                "/META-INF/com/android/build/gradle/aar-metadata.properties",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json",
+            )
 
         }
 
@@ -300,7 +313,6 @@ tasks.matching { it.name.contains("ComposeMapping") }.configureEach {
 
 dependencies {
     implementation(libs.kyant.backdrop)
-    implementation(libs.kyant.shapes)
 
     implementation(libs.androidx.profileinstaller)
 
@@ -331,8 +343,6 @@ dependencies {
     implementation(libs.androidx.ui)
 
     implementation(libs.androidx.ui.graphics)
-
-    implementation(libs.androidx.ui.tooling.preview)
 
     implementation(libs.androidx.material3)
 
@@ -389,8 +399,6 @@ dependencies {
     implementation(libs.androidx.palette)
 
     implementation(libs.kotlinx.coroutines.android)
-
-    implementation(libs.opencc4j)
 
     implementation(libs.zxing.core)
 

@@ -62,6 +62,7 @@ class PlaylistViewModel @Inject constructor(
 ) : ViewModel() {
 
     val playlistId: Long = savedStateHandle.get<Long>("playlistId") ?: FAVORITES_PLAYLIST_ID
+    internal val playback = PlaylistPlaybackBinding(playerController, "LOCAL:$playlistId")
 
     private val allSongs = MutableStateFlow<List<Song>?>(null)
     private var loadJob: Job? = null
@@ -71,20 +72,20 @@ class PlaylistViewModel @Inject constructor(
     val notice = MutableStateFlow<String?>(null)
 
     val playlist: StateFlow<PlaylistEntity?> = playlistRepository.observePlaylist(playlistId)
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
 
     val favoriteIds: StateFlow<Set<Long>> = playlistRepository.favoriteIds
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptySet())
 
     val playlists: StateFlow<List<PlaylistEntity>> = playlistRepository.playlists
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
     /** 曲库、已完成下载曲目（含 SAF 负哈希 ID）与 Room 成员均返回后才确定封面归属与曲序。成员变动复用已有媒体索引。 */
     val songs: StateFlow<List<Song>?> = observeLocalPlaylistSongs(
         catalog = allSongs,
         membership = playlistRepository.observeSongIds(playlistId),
         completedDownloadedSongs = downloadRepository.completedPlayableSongs,
-    ).flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    ).flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
 
     init {
         viewModelScope.launch { kotlinx.coroutines.delay(420L); libraryHistory.recordPlaylist(com.songguomusic.app.data.model.MusicSource.LOCAL, playlistId.toString()) }
@@ -117,11 +118,11 @@ class PlaylistViewModel @Inject constructor(
     fun playAll(shuffle: Boolean? = null) {
         val list = songs.value.orEmpty()
         val index = collectionPlaybackStartIndex(list.size, playerController.playMode.value, shuffle) ?: return
-        playerController.playQueue(list, index, shuffle = shuffle, source = sourceLabel(), playlistKey = "LOCAL:$playlistId")
+        playerController.playQueue(list, index, shuffle = shuffle, source = sourceLabel(), playlistKey = playback.key)
     }
 
     fun playAt(list: List<Song>, index: Int) {
-        if (index in list.indices) playerController.playQueue(list, index, source = sourceLabel(), playlistKey = "LOCAL:$playlistId")
+        if (index in list.indices) playerController.playQueue(list, index, source = sourceLabel(), playlistKey = playback.key)
     }
 
     private fun sourceLabel(): String =

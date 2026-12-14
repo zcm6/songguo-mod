@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.input.pointer.pointerInput
@@ -92,6 +93,7 @@ import com.songguomusic.app.ui.glass.LocalGlassConfiguration
 import com.songguomusic.app.ui.components.SoftLiquidGlyph
 import com.songguomusic.app.ui.components.SoftLiquidIcon
 import com.songguomusic.app.ui.components.onboardingAnchor
+import com.songguomusic.app.ui.motion.LocalPageBackGesture
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.SongMotionDurations
 import com.songguomusic.app.ui.motion.SourceSurfaceKind
@@ -100,6 +102,8 @@ import com.songguomusic.app.visual.immersive.ImmersiveSceneView
 import com.songguomusic.app.visual.immersive.StageCard
 import com.songguomusic.app.visual.immersive.StageFrame
 import com.songguomusic.app.visual.emily.EmilySceneRetainer
+import com.songguomusic.app.visual.emily.LocalRetainedEmilyScene
+import com.songguomusic.app.visual.emily.RetainedEmilySceneProjection
 import com.songguomusic.app.visual.immersive.StageShelfGlassFaces
 import com.songguomusic.app.visual.emily.EmilyLyricsPayload
 import com.songguomusic.app.visual.emily.EmilyStageLayout
@@ -182,24 +186,31 @@ fun ImmersiveScreen(
     }
     var resumed by remember { mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
     var started by remember { mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
+    var hasBeenResumed by remember { mutableStateOf(resumed) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, _ ->
-            resumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            val nowResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            resumed = nowResumed
             started = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            if (nowResumed) hasBeenResumed = true
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    val active = isPageActive && resumed
+    SideEffect { if (resumed) hasBeenResumed = true }
+    val backGesture = LocalPageBackGesture.current
+    val backGestureActive = backGesture.dragging || backGesture.localPreviewActive
+    val foreground = resumed || (started && hasBeenResumed && activityResumed)
+    val active = immersiveVisualActive(isPageActive, resumed, started, hasBeenResumed, activityResumed)
     val windowFocused = LocalWindowInfo.current.isWindowFocused
-    val prepareEntry = isPageActive && started && !resumed && activityResumed && windowFocused
+    val prepareEntry = immersivePrepareEntryEligible(isPageActive, started, resumed, hasBeenResumed, activityResumed, windowFocused)
     val prepareEntryNow by rememberUpdatedState {
         prepareEntry && activity != null && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
             !activity.isFinishing && !activity.isDestroyed &&
             lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
     }
-    DisposableEffect(resumed, viewModel) {
-        viewModel.setForeground(resumed)
+    DisposableEffect(foreground, viewModel) {
+        viewModel.setForeground(foreground)
         onDispose { viewModel.setForeground(false) }
     }
     val interactionCallback by rememberUpdatedState(onInteractionChange)
@@ -225,6 +236,14 @@ fun ImmersiveScreen(
     val queueLabel by viewModel.queueSource.collectAsStateWithLifecycle()
     val queuePlaylistKey by viewModel.queuePlaylistKey.collectAsStateWithLifecycle()
     val lyrics by viewModel.lyrics.collectAsStateWithLifecycle()
+    var retainedLyrics by remember { mutableStateOf<Pair<String, LyricDocument>?>(null) }
+    SideEffect {
+        val key = song?.stableKey
+        if (key == null) retainedLyrics = null
+        else if (lyrics != null) retainedLyrics = key to lyrics!!
+        else if (retainedLyrics?.first != key) retainedLyrics = null
+    }
+    val stageLyrics = lyrics ?: retainedLyrics?.takeIf { !active && hasBeenResumed && it.first == song?.stableKey }?.second
     val lyricsLoading by viewModel.lyricsLoading.collectAsStateWithLifecycle()
     val translated by viewModel.translation.collectAsStateWithLifecycle()
     val lyricOffset by viewModel.lyricOffset.collectAsStateWithLifecycle()
@@ -244,7 +263,7 @@ fun ImmersiveScreen(
     val shelfMotion = remember { StageShelfMotion() }
     val shelfMotionScope = rememberCoroutineScope()
     val stageMotion = LocalSongMotion.current
-    val shelfInteractionEnabled = active && shelfOpen && detail == null && !globalQueueOpen
+    val shelfInteractionEnabled = active && resumed && !backGestureActive && shelfOpen && detail == null && !globalQueueOpen
     fun settleShelf(next: Float) {
         shelfMotion.settle(shelfMotionScope, shelfPosition, clampShelfPosition(next, catalog.size),
             if (shelfInteractionEnabled) stageMotion else stageMotion.copy(animationSpeed = 0f)) {
@@ -295,8 +314,8 @@ fun ImmersiveScreen(
     }
     val selectedIndex = clampShelfPosition(shelfPosition, catalog.size).roundToInt()
     val selected = catalog.getOrNull(selectedIndex)
-    LaunchedEffect(resumed, shelfOpen) {
-        viewModel.setShelfOpen(resumed && shelfOpen)
+    LaunchedEffect(foreground, shelfOpen) {
+        viewModel.setShelfOpen(foreground && shelfOpen)
     }
     LaunchedEffect(active, detail != null) {
         if (!active) gestureActive = false
@@ -330,12 +349,12 @@ fun ImmersiveScreen(
         viewModel.closeDetail()
     }
     val artworkUri = song?.albumArtUri?.toString()
-    val artworkFrame = rememberStageArtwork(artworkUri, 512, resumed || prepareEntry)
+    val artworkFrame = rememberStageArtwork(artworkUri, 512, foreground || prepareEntry)
     val artwork = artworkFrame.bitmap
     val emilyArtwork = artworkFrame.bitmap.takeIf { artworkFrame.bitmapUri == artworkUri }
     val emilyArtworkMissing = emilyArtwork == null && (artworkUri.isNullOrBlank() ||
         artworkFrame.requestedUri == artworkUri && artworkFrame.resolved)
-    val cards = rememberStageCards(viewModel, catalog, selectedIndex, resumed || prepareEntry, shelfOpen)
+    val cards = rememberStageCards(viewModel, catalog, selectedIndex, foreground || prepareEntry, shelfOpen)
     val playingCardKey = catalog.getOrNull(playingStagePlaylistIndex(catalog, song?.source, queueLabel, queuePlaylistKey))?.key
 
     BoxWithConstraints(Modifier.fillMaxSize().testTag("immersive_page")) {
@@ -393,12 +412,19 @@ fun ImmersiveScreen(
                 }
                 key(emilyReload) { EmilyStage(
                         viewModel = viewModel, song = song, artworkIdentity = artworkUri,
-                        artwork = emilyArtwork, artworkMissing = emilyArtworkMissing, document = lyrics,
+                        artwork = emilyArtwork, artworkMissing = emilyArtworkMissing, document = stageLyrics,
                         translated = translated, offsetMs = lyricOffset, settings = emilySettings,
                         active = active && !detailRevealFull && emilyFailure == null,
                         prepareEntry = prepareEntry && !detailRevealFull && emilyFailure == null,
                         preparationAllowed = { prepareEntryNow() && detailRevealState.value < .999f && emilyFailure == null },
-                        interactive = active && detail == null && !globalQueueOpen && emilyFailure == null,
+                        interactive = immersiveInteractive(
+                            isPageActive = isPageActive,
+                            resumed = resumed,
+                            backGestureActive = backGestureActive,
+                            detailOpen = detail != null,
+                            globalQueueOpen = globalQueueOpen,
+                            hasFailure = emilyFailure != null,
+                        ),
                         reduced = reducedMotion,
                         layoutGeometry = layoutGeometry, touchBounds = emilyTouchBounds,
                         modifier = Modifier.fillMaxSize()
@@ -612,7 +638,8 @@ private fun StageScene(
     val lifecycleOwner = LocalLifecycleOwner.current
     val scene = remember(context) { ImmersiveSceneView(context) }
     val renderErrorCallback by rememberUpdatedState(onError)
-    LaunchedEffect(scene, lifecycleOwner, viewModel) {
+    LaunchedEffect(scene, lifecycleOwner, viewModel, active) {
+        if (!active) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             viewModel.features.collect { scene.submitAudio(it) }
         }
@@ -687,7 +714,10 @@ private fun EmilyStage(
     val toggle by rememberUpdatedState(onToggleShelf)
     val publishBounds by rememberUpdatedState(onBoundsChange)
     val canPrepare by rememberUpdatedState(preparationAllowed)
+    val currentInteractive by rememberUpdatedState(interactive)
     var bounds by remember { mutableStateOf<Rect?>(null) }
+    val lastCoords = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val retainedHost = LocalRetainedEmilyScene.current
     val positionSettingsJson = remember(settings, reduced) {
         EmilyPositionSettingsJsonCache(settings.toStored(), motionEnabled = !reduced)
     }
@@ -704,33 +734,25 @@ private fun EmilyStage(
             EmilyLyricsPayload.encode(it, song?.title.orEmpty(), offsetMs, translated)
         }
     }
+    LaunchedEffect(interactive) {
+        if (interactive) {
+            lastCoords[0]?.takeIf { it.isAttached }?.let { bounds = it.boundsInRoot() }
+        }
+    }
     LaunchedEffect(interactive, bounds, touchBounds) {
         publishBounds(if (interactive) bounds?.let { full -> Rect(full.left + touchBounds.left,
             full.top + touchBounds.top, full.left + touchBounds.right, full.top + touchBounds.bottom) } else null)
     }
-    DisposableEffect(lease) {
-        onDispose {
-            if (lease.isCurrent) { publishBounds(null); lock(false); lease.release() }
-        }
+    val bindView: (com.songguomusic.app.visual.emily.EmilySceneView) -> Unit = { view ->
+        view.onError = { failure(it) }
+        view.onInteraction = { lock(it) }
+        view.onToggleShelf = { toggle() }
+        view.analysisAuthorityProvider = { viewModel.emilyAnalysisAuthority.value }
+        view.bindPlayer(viewModel.emilyPlayer, viewModel.emilySpectrum)
+        view.attach()
     }
-    AndroidView(
-        factory = { scene.apply {
-            this.onError = { failure(it) }
-            this.onInteraction = { lock(it) }
-            this.onToggleShelf = { toggle() }
-            analysisAuthorityProvider = { viewModel.emilyAnalysisAuthority.value }
-            bindPlayer(viewModel.emilyPlayer, viewModel.emilySpectrum)
-            attach()
-        } },
-        modifier = modifier.testTag("immersive_emily_stage")
-            .onGloballyPositioned { bounds = it.boundsInRoot() }
-            .semantics { contentDescription = "沉浸舞台 ${song?.title.orEmpty()}，拖动旋转，双指缩放，双击歌单架" },
-        onReset = null,
-        onRelease = {
-            if (lease.isCurrent) { publishBounds(null); lock(false); lease.release() }
-        },
-        update = { view ->
-            if (!lease.isCurrent) return@AndroidView
+    val updateView: (com.songguomusic.app.visual.emily.EmilySceneView) -> Unit = { view ->
+        if (lease.isCurrent) {
             RenderPipelineDiagnostics.section(RenderPipelineDiagnostics.Role.EMILY_UPDATE) {
                 view.pausedSessionSnapshot = viewModel::emilyPausedVisualSnapshot
                 view.currentPlayerProvider = { viewModel.emilyPlayer }
@@ -750,8 +772,45 @@ private fun EmilyStage(
                 else if (prepareEntry) view.preparePresentation()
                 else view.suspendScene()
             }
-        },
-    )
+        }
+    }
+    val stageModifier = modifier.testTag("immersive_emily_stage")
+        .onGloballyPositioned { coords ->
+            lastCoords[0] = coords
+            if (currentInteractive) bounds = coords.boundsInRoot()
+        }
+        .semantics { contentDescription = "沉浸舞台 ${song?.title.orEmpty()}，拖动旋转，双指缩放，双击歌单架" }
+    if (retainedHost != null) {
+        RetainedEmilySceneProjection(
+            host = retainedHost,
+            lease = lease,
+            interactive = interactive,
+            modifier = stageModifier,
+            onBindView = bindView,
+            onUpdateView = updateView,
+            onDisposeLease = {
+                if (lease.isCurrent) {
+                    publishBounds(null)
+                    lock(false)
+                }
+            },
+        )
+    } else {
+        DisposableEffect(lease) {
+            onDispose {
+                if (lease.isCurrent) { publishBounds(null); lock(false); lease.release() }
+            }
+        }
+        AndroidView(
+            factory = { scene.apply(bindView) },
+            modifier = stageModifier,
+            onReset = null,
+            onRelease = {
+                if (lease.isCurrent) { publishBounds(null); lock(false); lease.release() }
+            },
+            update = updateView,
+        )
+    }
 }
 
 @Composable

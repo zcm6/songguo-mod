@@ -60,14 +60,14 @@ class LibraryCollectionsViewModel @Inject constructor(
     private val albumCollections: AlbumCollectionRepository,
     private val artistCollections: ArtistCollectionRepository,
 ) : ViewModel() {
-    val category = history.category.stateIn(viewModelScope, SharingStarted.Eagerly, LibraryCategory.RECENT)
-    val visits = history.visits.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val category = history.category.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), LibraryCategory.RECENT)
+    val visits = history.visits.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
     internal val state = MutableStateFlow(LibraryCollectionState())
     internal val collectionRevision: StateFlow<Pair<Long, Long>> = combine(
         albumCollections.revision,
         artistCollections.revision,
         ::Pair,
-    ).stateIn(viewModelScope, SharingStarted.Eagerly, albumCollections.revision.value to artistCollections.revision.value)
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), albumCollections.revision.value to artistCollections.revision.value)
     private var job: Job? = null
     private var generation = 0
     private var refreshedAt = 0L

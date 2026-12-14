@@ -9,17 +9,18 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.GraphicsContext
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
-import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalGraphicsContext
 import kotlin.math.min
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
@@ -45,9 +46,23 @@ internal class SurfaceDrawStart {
 
 internal data class SongRowGlyphTravel(val progress: Float, val direction: Offset, val returningBodyProgress: Float?)
 
-/** A live display list, never a bitmap readback. Released with the actual opener. */
-internal class SurfaceVisual(val layer: GraphicsLayer, val commentGlyph: Boolean = false) {
-    val concealedPaint = Paint().apply { alpha = 0f }
+/** A live display list, never a bitmap readback. Lazily allocated on first record and released with the opener. */
+internal class SurfaceVisual(
+    private val graphicsContext: GraphicsContext,
+    val commentGlyph: Boolean = false,
+) {
+    private var backingLayer: GraphicsLayer? = null
+    val layer: GraphicsLayer
+        get() = backingLayer ?: graphicsContext.createGraphicsLayer().also { backingLayer = it }
+    fun peekLayer(): GraphicsLayer? = backingLayer
+    val hasRecordedPixels: Boolean
+        get() = available && backingLayer?.let { !it.isReleased && it.size.width > 0 && it.size.height > 0 } == true
+    internal fun releaseLayer() {
+        val current = backingLayer ?: return
+        backingLayer = null
+        if (!current.isReleased) graphicsContext.releaseGraphicsLayer(current)
+    }
+    val concealedPaint: Paint by lazy { Paint().apply { alpha = 0f } }
     /** Optional glyph-only recording for a live glass shell which replaces the complete source. */
     var foreground: SurfaceVisual? = null
     var songRowGlyphTravel by mutableStateOf<(() -> SongRowGlyphTravel)?>(null)
@@ -93,9 +108,9 @@ internal fun surfaceSourceHasReplacement(consumers: Collection<() -> Float>): Bo
 
 @Composable
 internal fun rememberSurfaceVisual(commentGlyph: Boolean = false, recordOnDemand: Boolean = false): SurfaceVisual {
-    val layer = rememberGraphicsLayer()
-    val visual = remember(layer, commentGlyph, recordOnDemand) {
-        SurfaceVisual(layer, commentGlyph).also { it.recordOnDemand = recordOnDemand }
+    val graphicsContext = LocalGraphicsContext.current
+    val visual = remember(graphicsContext, commentGlyph, recordOnDemand) {
+        SurfaceVisual(graphicsContext, commentGlyph).also { it.recordOnDemand = recordOnDemand }
     }
     DisposableEffect(visual) {
         visual.available = true
@@ -104,6 +119,7 @@ internal fun rememberSurfaceVisual(commentGlyph: Boolean = false, recordOnDemand
             visual.captureArmed = false
             visual.markVisibleDraw()
             visual.consumers.clear()
+            visual.releaseLayer()
         }
     }
     return visual
@@ -139,7 +155,8 @@ internal fun Modifier.recordSurfaceVisual(visual: SurfaceVisual, foregroundOnly:
         visual.markVisibleDraw()
         return@drawWithContent
     }
-    visual.layer.record { this@drawWithContent.drawContent() }
+    val recorded = visual.layer
+    recorded.record { this@drawWithContent.drawContent() }
     // There is one travelling identity, not a second icon left behind underneath it.
     // Keep the opener owned until disposal, including p=1: glass is translucent, so putting
     // the original back underneath a settled card would produce a second, suddenly visible icon.
@@ -147,7 +164,7 @@ internal fun Modifier.recordSurfaceVisual(visual: SurfaceVisual, foregroundOnly:
         // A joined chrome shell draws its material once for both controls. Keep
         // the complete individual source recorded for card handoff, while only
         // its sharp foreground is visible over that common shell.
-        drawLayer(if (foregroundOnly) visual.foreground?.layer ?: visual.layer else visual.layer)
+        drawLayer(if (foregroundOnly) visual.foreground?.peekLayer() ?: recorded else recorded)
         visual.markVisibleDraw()
     }
     else {
@@ -155,7 +172,7 @@ internal fun Modifier.recordSurfaceVisual(visual: SurfaceVisual, foregroundOnly:
         // may discard the unreferenced layer when the handoff reaches full card content; the
         // reverse animation then has no source image to return to.
         drawContext.canvas.saveLayer(Rect(Offset.Zero, size), visual.concealedPaint)
-        drawLayer(visual.layer)
+        drawLayer(recorded)
         drawContext.canvas.restore()
     }
 }
@@ -223,7 +240,7 @@ internal fun Modifier.surfaceIdentity(progress: () -> Float, anchor: () -> Surfa
             return@drawWithContent
         }
         val p = if (progress.isFinite()) progress.coerceIn(0f, 1f) else 0f
-        val source = anchor()?.visual?.takeIf { it.available && it.layer.size.width > 0 && it.layer.size.height > 0 }
+        val source = anchor()?.visual?.takeIf { it.hasRecordedPixels }
         val mix = identityMix(p)
         if (source == null || mix >= 1f) {
             drawContent()

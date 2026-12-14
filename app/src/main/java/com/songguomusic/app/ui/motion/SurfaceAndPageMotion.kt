@@ -67,6 +67,7 @@ import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.navigation.NavBackStackEntry
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -398,6 +399,95 @@ internal suspend fun releaseCoveredRootScroll(
     rootInputActive: Boolean,
 ) {
     if (!rootInputActive) state.stopScroll(MutatePriority.PreventUserInput)
+}
+
+/**
+ * Chooses the natural destination page to finish settling onto when an overlay (such as the
+ * Account card) opens mid-transition while the root [PagerState] is still travelling between pages.
+ */
+internal fun resolveCoveredPagerSettleTarget(
+    currentPage: Int,
+    targetPage: Int,
+    settledPage: Int,
+    offsetFraction: Float,
+    pageCount: Int,
+    pendingTargetPage: Int? = null,
+): Int {
+    if (pageCount <= 0) return 0
+    val last = pageCount - 1
+    if (pendingTargetPage != null && pendingTargetPage in 0..last) {
+        return pendingTargetPage
+    }
+    if (targetPage != currentPage && targetPage in 0..last) {
+        return targetPage
+    }
+    if (offsetFraction.isFinite() && kotlin.math.abs(offsetFraction) >= 0.001f) {
+        return (currentPage + offsetFraction).roundToInt().coerceIn(0, last)
+    }
+    if (settledPage != currentPage && settledPage in 0..last) {
+        return currentPage.coerceIn(0, last)
+    }
+    return currentPage.coerceIn(0, last)
+}
+
+/**
+ * Smoothly finishes any in-flight root pager travel to its intended page when an overlay (e.g. the
+ * Account card) covers the root body, preventing the pager from freezing halfway between two pages.
+ */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+internal suspend fun settleCoveredRootPager(
+    pager: androidx.compose.foundation.pager.PagerState,
+    pendingTargetPage: Int?,
+    motion: SongMotionScheme,
+) {
+    val count = pager.pageCount
+    if (count <= 0) return
+    val target = resolveCoveredPagerSettleTarget(
+        currentPage = pager.currentPage,
+        targetPage = pager.targetPage,
+        settledPage = pager.settledPage,
+        offsetFraction = pager.currentPageOffsetFraction,
+        pageCount = count,
+        pendingTargetPage = pendingTargetPage,
+    )
+    val alreadySettled = !pager.isScrollInProgress &&
+        pager.currentPage == target &&
+        pager.settledPage == target &&
+        kotlin.math.abs(pager.currentPageOffsetFraction) < 0.001f
+    if (alreadySettled) {
+        pager.stopScroll(MutatePriority.PreventUserInput)
+        return
+    }
+    pager.scroll(MutatePriority.PreventUserInput) {
+        val distance = rootPagerTapDistance(
+            pager.getOffsetDistanceInPages(target),
+            pager.layoutInfo.pageSize,
+            pager.layoutInfo.pageSpacing,
+        ) ?: return@scroll
+        with(pager) { updateTargetPage(target) }
+        val duration = motion.durationMillis(180).coerceIn(0, 180)
+        var consumed = 0f
+        if (motion.spatialMotionEnabled && duration > 0 && kotlin.math.abs(distance) > 0.5f) {
+            androidx.compose.animation.core.animate(
+                initialValue = 0f,
+                targetValue = distance,
+                animationSpec = androidx.compose.animation.core.tween(
+                    durationMillis = duration,
+                    easing = androidx.compose.animation.core.FastOutSlowInEasing,
+                ),
+            ) { value, _ ->
+                consumed += scrollBy(value - consumed)
+            }
+        }
+        val remaining = rootPagerTapDistance(
+            pager.getOffsetDistanceInPages(target),
+            pager.layoutInfo.pageSize,
+            pager.layoutInfo.pageSpacing,
+        )
+        if (remaining != null && remaining != 0f) {
+            scrollBy(remaining)
+        }
+    }
 }
 
 /**

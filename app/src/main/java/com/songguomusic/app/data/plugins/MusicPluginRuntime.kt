@@ -119,6 +119,7 @@ class MusicPluginRuntime @Inject constructor(
                             val token = (++sequence).toString()
                             val reply = CompletableDeferred<JsonElement>()
                             session.calls[token] = reply
+                            session.markActive()
                             try {
                                 val safeArgs = args.toString().escapeJsLineSeparators()
                                 session.view.evaluateJavascript(
@@ -128,6 +129,7 @@ class MusicPluginRuntime @Inject constructor(
                                 reply.await()
                             } finally {
                                 session.calls.remove(token)
+                                session.scheduleIdleCheck()
                             }
                         }
                     } catch (_: TimeoutCancellationException) {
@@ -172,6 +174,8 @@ class MusicPluginRuntime @Inject constructor(
         if (sessions[session.id] === session) sessions.remove(session.id)
         if (!session.active) return
         session.active = false
+        session.idleJob?.cancel()
+        session.idleJob = null
         session.ready.cancel()
         session.calls.values.forEach { it.cancel() }
         session.jobs.values.forEach { it.cancel() }
@@ -233,7 +237,35 @@ class MusicPluginRuntime @Inject constructor(
         val jobs = ConcurrentHashMap<String, Job>()
         val loginTokens = mutableSetOf<String>()
         @Volatile var active = true
+        var paused = false
+        var idleJob: Job? = null
         val view = WebView(context)
+
+        fun markActive() {
+            idleJob?.cancel()
+            idleJob = null
+            if (paused && active) {
+                paused = false
+                view.onResume()
+            }
+        }
+
+        fun scheduleIdleCheck() {
+            if (!active || calls.isNotEmpty() || jobs.isNotEmpty() || loginTokens.isNotEmpty()) return
+            idleJob?.cancel()
+            idleJob = scope.launch(Dispatchers.Main.immediate) {
+                kotlinx.coroutines.delay(15_000L)
+                if (!active || calls.isNotEmpty() || jobs.isNotEmpty() || loginTokens.isNotEmpty()) return@launch
+                if (!paused) {
+                    paused = true
+                    view.onPause()
+                }
+                kotlinx.coroutines.delay(165_000L)
+                if (active && calls.isEmpty() && jobs.isEmpty() && loginTokens.isEmpty()) {
+                    closeSession(this@Session)
+                }
+            }
+        }
 
         @Suppress("SetJavaScriptEnabled")
         fun start() {

@@ -17,7 +17,7 @@ class ListeningEventReducer(
 ) {
     private var recordingEnabled = initialRecordingEnabled
     private var lastAccepted: Accepted? = null
-    private val acceptedBoundaries = mutableSetOf<String>()
+    private val acceptedBoundaries = LinkedHashSet<String>()
     private var event: Event? = null
 
     /** Only confirmed, successfully persisted snapshots may be supplied by the caller. */
@@ -176,7 +176,16 @@ class ListeningEventReducer(
         }
 
         lastAccepted = Accepted(input.inputSequence, nextAnchor, input.state)
-        if (boundary != null) acceptedBoundaries += boundary.id
+        if (boundary != null) {
+            acceptedBoundaries += boundary.id
+            if (acceptedBoundaries.size > MAX_ACCEPTED_BOUNDARIES) {
+                val oldest = acceptedBoundaries.iterator()
+                if (oldest.hasNext()) {
+                    oldest.next()
+                    oldest.remove()
+                }
+            }
+        }
         val currentSnapshot = if (includeCurrentSnapshot) currentEvent else null
         return ListeningReduction(currentSnapshot, immutable(writes), emptyList())
     }
@@ -424,6 +433,7 @@ class ListeningEventReducer(
         const val WALL_CLOCK_TOLERANCE_MS = 2_000L
         const val EFFECTIVE_THRESHOLD_MS = 30_000L
         const val SHORT_LISTEN_THRESHOLD_MS = 45_000L
+        private const val MAX_ACCEPTED_BOUNDARIES = 256
 
         private fun trustedDuration(state: ListeningPlaybackState): Long? =
             state.completeDurationMs?.takeIf { it > 0 }

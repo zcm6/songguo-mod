@@ -57,61 +57,6 @@ class ListeningRecordRepository @Inject constructor(
         }
     }
 
-    suspend fun previewClearRange(from: LocalDate, to: LocalDate): ListeningClearPreview {
-        require(!from.isAfter(to)) { "结束日期不能早于开始日期" }
-        initializeAndImportLegacy()
-        return database.withTransaction { clearPreview(from, to) }
-    }
-
-    suspend fun clearRange(from: LocalDate, to: LocalDate): ListeningClearPreview {
-        require(!from.isAfter(to)) { "结束日期不能早于开始日期" }
-        initializeAndImportLegacy()
-        return database.withTransaction {
-            val preview = clearPreview(from, to)
-            dao.affectedEvents(from.toString(), to.toString()).forEach { row ->
-                val original = ListeningRecordCodec.decode(row.snapshotJson)
-                val retained = original.segments.filterNot { LocalDate.parse(it.date) in from..to }
-                dao.deleteSegments(row.eventId)
-                if (retained.isEmpty()) {
-                    dao.deleteEvent(row.eventId)
-                } else {
-                    val revision = Math.incrementExact(original.revision)
-                    val segments = retained.mapIndexed { index, segment -> segment.copy(ordinal = index, revision = revision) }
-                    val total = segments.fold(0L) { sum, segment -> Math.addExact(sum, segment.listenedMs) }
-                    val first = segments.first()
-                    val last = segments.last()
-                    val confirmation = ListeningTime(last.endedAtMonotonicMs, last.endedAtEpochMs, last.zoneId)
-                    val trimmed = original.copy(
-                        revision = revision,
-                        startedAt = ListeningTime(first.startedAtMonotonicMs, first.startedAtEpochMs, first.zoneId),
-                        lastConfirmedAt = confirmation,
-                        endedAt = if (original.status == ListeningEventStatus.ENDED) confirmation else null,
-                        confirmedListenedMs = total, firstActivityDate = first.date,
-                        isEffective = total >= original.thresholdMs,
-                        hasTrialPlayback = segments.any { it.isTrial }, segments = segments,
-                        // These intervals carry monotonic coordinates, not reliable date ownership.
-                        uncertainIntervals = emptyList(),
-                    )
-                    dao.putEvent(trimmed.toEntity(ListeningRecordCodec.decodeMetadata(row.metadataJson), row.recordedOrder))
-                    dao.putSegments(trimmed.toSegmentEntities())
-                }
-            }
-            dao.deleteLegacyRange(from.toString(), to.toString())
-            val state = requireNotNull(dao.state()).toState()
-            dao.putState(state.copy(mutationEpoch = Math.incrementExact(state.mutationEpoch)).toEntity())
-            preview
-        }
-    }
-
-    private suspend fun clearPreview(from: LocalDate, to: LocalDate): ListeningClearPreview {
-        val affected = dao.affectedEvents(from.toString(), to.toString())
-        val segments = affected.flatMap { ListeningRecordCodec.decode(it.snapshotJson).segments }
-            .filter { LocalDate.parse(it.date) in from..to }
-        val legacy = dao.legacyDays().filter { LocalDate.parse(it.date) in from..to }
-        val total = (segments.map { it.listenedMs } + legacy.map { it.listenedMs }).fold(0L, Math::addExact)
-        return ListeningClearPreview(from, to, affected.size, segments.size, legacy.size, total)
-    }
-
     suspend fun commit(
         write: ListeningWrite,
         metadata: ListeningTrackMetadata? = null,

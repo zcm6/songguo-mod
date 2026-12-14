@@ -36,6 +36,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -139,8 +140,16 @@ internal fun PlaylistTopBarMorph(
     val holdForMenu by remember { derivedStateOf {
         moreExpanded || shell.replaced()
     } }
-    val editable = remember { derivedStateOf { inputActive.value && !holdForMenu } }
-    LaunchedEffect(active, showSearch, holdForMenu) {
+    val searchHeader = LocalPlaylistHeaderCollapse.current
+    val waitForList = rememberUpdatedState(LocalPlaylistSearchLift.current)
+    val readyForInput by remember(searchHeader) { derivedStateOf {
+        val lift = searchHeader?.lift ?: 0f
+        // The playlist and the input share the same spring. Other search surfaces retain direct focus.
+        !waitForList.value || lift >= .97f
+    } }
+    val fieldVisible = remember { derivedStateOf { inputActive.value && !holdForMenu } }
+    val editable = remember(searchHeader) { derivedStateOf { fieldVisible.value && readyForInput } }
+    LaunchedEffect(active, showSearch, holdForMenu, readyForInput) {
         // Focus follows the real field once the menu returns its shared shell.
         if (active && editable.value && !pickerOwnsSource) {
             withFrameNanos { }
@@ -289,7 +298,7 @@ internal fun PlaylistTopBarMorph(
                                     this@drawWithContent.drawContent()
                                 }
                             }) {
-                                TopBarRetainedInput(editable, Modifier.fillMaxSize()
+                                TopBarRetainedInput(fieldVisible, Modifier.fillMaxSize()
                                     .graphicsLayer {
                                         // Keep final text metrics; move its origin with the one search
                                         // glyph, then clip before the fixed close button's lane.
@@ -384,7 +393,7 @@ internal fun PlaylistTopBarMorph(
                         }
                     }
                     if (showSearch) {
-                        TopBarInput({ editable.value }, Modifier.size(PageHeaderMetrics.TouchSize).align(Alignment.CenterEnd)) {
+                        TopBarInput({ fieldVisible.value }, Modifier.size(PageHeaderMetrics.TouchSize).align(Alignment.CenterEnd)) {
                             GlassIconButton(onClick = { if (inputActive.value) closeSearch() }, trackSource = false,
                                 modifier = Modifier.fillMaxSize().semantics { contentDescription = "关闭搜索" }) { }
                         }
@@ -430,12 +439,15 @@ private fun TravelingPlaylistTitle(
     val hidden by remember(header) {
         derivedStateOf { header.title.isBlank() || (header.titleProgress > 0f && currentSearchOwnsBar) }
     }
-    if (hidden) return
+    val lifting = LocalPlaylistSearchLift.current
+    val faded by remember(header) { derivedStateOf { header.lift >= .46f } }
+    val atRest by remember(header) { derivedStateOf { header.lift == 0f } }
+    if (faded || (hidden && !lifting && atRest)) return
     val titleStyle = playlistHeroTitleStyle()
     val settled by remember(header) { derivedStateOf { header.titleProgress >= 1f } }
     val motion = LocalSongMotion.current
     val currentMotion by rememberUpdatedState(motion)
-    val marquee = settled && motion.spatialMotionEnabled && LocalDecorativeMotionAllowed.current
+    val marquee = !searchOwnsBar && settled && motion.spatialMotionEnabled && LocalDecorativeMotionAllowed.current
     // The list still drives the vertical travel. Keep the horizontal spring in placement
     // via Animatable + snapshotFlow so scrolling never recomposes this Composable per pixel.
     val horizontalSpring = remember(header) { Animatable(header.titleProgress) }
@@ -451,7 +463,7 @@ private fun TravelingPlaylistTitle(
 
     Layout(content = {
         Text(header.title.replace('\n', ' ').replace('\r', ' '),
-            modifier = Modifier.semantics { heading() }.then(
+            modifier = (if (searchOwnsBar) Modifier.clearAndSetSemantics { } else Modifier.semantics { heading() }).then(
                 if (settled) Modifier.songMetadataMarquee(enabled = marquee).testTag("playlist_collapsed_title") else Modifier,
             ),
             style = titleStyle,
@@ -459,7 +471,10 @@ private fun TravelingPlaylistTitle(
             maxLines = 1,
             softWrap = false,
             overflow = if (marquee) TextOverflow.Clip else TextOverflow.Ellipsis)
-    }, modifier = modifier) { measurables, constraints ->
+    }, modifier = modifier.graphicsLayer {
+        alpha = if (header.searchLift != null) (1f - header.lift * 2.2f).coerceIn(0f, 1f)
+            else if (hidden) 0f else 1f
+    }) { measurables, constraints ->
         val position = header.titleProgress
         val width = constraints.maxWidth
         val height = constraints.maxHeight

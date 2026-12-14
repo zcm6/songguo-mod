@@ -3,16 +3,6 @@
  * See LICENSE-APACHE-2.0.txt and NOTICE.txt here. Only SONG chrome consumes this core.
  */
 
-/*
- * Fresh scoped adaptation of Glass Island Android demo 1.4.0, Apache-2.0.
- * See LICENSE-APACHE-2.0.txt and NOTICE.txt here. Only SONG chrome consumes this core.
- */
-
-/*
- * Fresh scoped adaptation of Glass Island Android demo 1.4.0, Apache-2.0.
- * See LICENSE-APACHE-2.0.txt and NOTICE.txt here. Only SONG chrome consumes this core.
- */
-
 package com.songguomusic.app.ui.components.chrome
 
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -29,7 +19,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.offset
 import androidx.compose.ui.util.lerp
 import kotlin.math.PI
-import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -55,53 +44,6 @@ internal fun songChromePlayerReturnFrame(
     ) else SongChromePlayerReturnFrame(
         alpha = 1f - p, offsetFraction = 0f, scaleX = 1f, scaleY = 1f,
     )
-}
-
-internal data class ChromeAnalysisPixels(val width: Int, val height: Int)
-internal data class ChromeHistoryTiming(val deltaSeconds: Float, val meanBlend: Float, val inkBlend: Float)
-
-/** CPU handles geometry/time only. Scene luminance and history stay on the GPU. */
-internal object ChromeHistoryPolicy {
-    const val MaxRows = 32
-    const val SettleFrames = 72
-    const val SettleNanos = 500_000_000L
-    const val SubmitIntervalNanos = 33_333_333L
-
-    fun analysisSize(widthPx: Float, heightPx: Float, high: Boolean): ChromeAnalysisPixels {
-        val ratio = if (widthPx.isFinite() && heightPx.isFinite() && widthPx > 0f && heightPx > 0f)
-            widthPx / heightPx else 1f
-        val base = when {
-            ratio >= 3f -> ChromeAnalysisPixels(32, 8)
-            ratio >= 1.7f -> ChromeAnalysisPixels(24, 12)
-            ratio >= 1.2f -> ChromeAnalysisPixels(20, 16)
-            ratio >= 1f / 1.2f -> ChromeAnalysisPixels(16, 16)
-            ratio >= 1f / 1.7f -> ChromeAnalysisPixels(16, 20)
-            ratio >= 1f / 3f -> ChromeAnalysisPixels(12, 24)
-            else -> ChromeAnalysisPixels(8, 32)
-        }
-        return if (high) ChromeAnalysisPixels((base.width * 1.5f).roundToInt(), (base.height * 1.5f).roundToInt()) else base
-    }
-
-    fun frameTiming(nowNanos: Long, previousNanos: Long): ChromeHistoryTiming {
-        val seconds = if (previousNanos <= 0L) 1.0 / 30.0
-            else ((nowNanos.toDouble() - previousNanos.toDouble()) * 1e-9).coerceIn(1.0 / 240.0, 1.0 / 15.0)
-        val blend = (1.0 - exp(-seconds / .120)).toFloat()
-        return ChromeHistoryTiming(seconds.toFloat(), blend, blend)
-    }
-
-    fun canSubmit(nowNanos: Long, previousNanos: Long, inFlight: Boolean): Boolean {
-        if (inFlight || nowNanos <= 0L || nowNanos < previousNanos) return false
-        return previousNanos <= 0L || nowNanos - previousNanos >= SubmitIntervalNanos
-    }
-
-    fun advanceSettle(remaining: Int, active: Boolean): Int =
-        if (active) SettleFrames else (remaining - 1).coerceIn(0, SettleFrames)
-
-    fun settleDeadline(nowNanos: Long): Long =
-        if (nowNanos > Long.MAX_VALUE - SettleNanos) Long.MAX_VALUE else nowNanos + SettleNanos
-
-    fun needsContinuation(nowNanos: Long, deadlineNanos: Long, remaining: Int): Boolean =
-        remaining > 0 && nowNanos >= 0L && nowNanos < deadlineNanos
 }
 
 internal fun songChromeMiniBottomPadding(collapse: Float): Dp =

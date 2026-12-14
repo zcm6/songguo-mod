@@ -2,6 +2,7 @@ package com.songguomusic.app.ui.screens.playlist
 
 import android.net.Uri
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.gestures.Orientation
@@ -46,6 +47,7 @@ import androidx.compose.ui.layout.layout
 import com.songguomusic.app.ui.screens.home.ListeningCardPalette
 import kotlin.math.roundToInt
 
+internal val LocalPlaylistSearchLift = compositionLocalOf { false }
 internal val LocalPlaylistWallHeaderSpace = compositionLocalOf { 0.dp }
 internal val LocalPlaylistHeaderCollapse = compositionLocalOf<PlaylistHeaderCollapseState?> { null }
 internal val LocalPlaylistTravelingTitle = compositionLocalOf { false }
@@ -65,8 +67,11 @@ internal fun Modifier.playlistWallHeaderCollapseSpace(header: PlaylistHeaderColl
 /** One scroll budget: wall first, measured title/source second, then the song list. */
 @Stable
 internal class PlaylistHeaderCollapseState {
-    var offsetPx by mutableFloatStateOf(0f)
-        private set
+    // The search presentation never writes the user's drag/fling position or its saved state.
+    private var browseOffsetPx by mutableFloatStateOf(0f)
+    var searchLift: State<Float>? = null
+    val lift: Float get() = searchLift?.value ?: 0f
+    val offsetPx: Float get() = browseOffsetPx + (totalRangePx - browseOffsetPx) * lift.coerceIn(0f, 1f)
     var measuredHeroPx by mutableFloatStateOf(0f)
         private set
     var wallRangePx by mutableFloatStateOf(0f)
@@ -83,16 +88,16 @@ internal class PlaylistHeaderCollapseState {
     }
     fun measureHero(height: Float) { if (height > 0f && measuredHeroPx != height) measuredHeroPx = height }
     fun configure(wall: Float, hero: Float, keepTitleCollapsed: Boolean = false) {
-        val wasCollapsed = keepTitleCollapsed && titleProgress == 1f
+        val wasCollapsed = keepTitleCollapsed && heroRangePx > 0f && browseOffsetPx >= totalRangePx
         wallRangePx = wall.coerceAtLeast(0f)
         heroRangePx = hero.coerceAtLeast(0f)
-        setOffset(if (wasCollapsed) totalRangePx else offsetPx)
+        setOffset(if (wasCollapsed) totalRangePx else browseOffsetPx)
     }
 
     fun copyForSearch() = PlaylistHeaderCollapseState().also { copy ->
         copy.measureHero(measuredHeroPx)
         copy.configure(wallRangePx, heroRangePx)
-        copy.setOffset(offsetPx)
+        copy.setOffset(browseOffsetPx)
         copy.title = title
     }
 
@@ -102,9 +107,10 @@ internal class PlaylistHeaderCollapseState {
         return if (lastDeltaY < 0f || (lastDeltaY == 0f && progress >= .5f)) totalRangePx else wallRangePx
     }
 
-    fun setOffset(value: Float) { offsetPx = value.coerceIn(0f, totalRangePx) }
+    fun setOffset(value: Float) { browseOffsetPx = value.coerceIn(0f, totalRangePx) }
     /** Return exactly the scroll consumed by the header; the remainder belongs to the list. */
     fun consume(deltaY: Float): Float {
+        if (lift != 0f) return 0f
         val previous = offsetPx
         setOffset(previous - deltaY)
         return previous - offsetPx
@@ -114,7 +120,7 @@ internal class PlaylistHeaderCollapseState {
         // Keep only this back-stack entry's UI state. Restore its measured ranges before
         // the offset so the first layout cannot clamp a collapsed header against zero.
         val Saver = listSaver<PlaylistHeaderCollapseState, Any>(
-            save = { listOf(it.offsetPx, it.measuredHeroPx, it.wallRangePx, it.heroRangePx, it.title) },
+            save = { listOf(it.browseOffsetPx, it.measuredHeroPx, it.wallRangePx, it.heroRangePx, it.title) },
             restore = { saved -> PlaylistHeaderCollapseState().apply {
                 measureHero(saved[1] as Float)
                 configure(saved[2] as Float, saved[3] as Float)
@@ -137,6 +143,7 @@ internal fun PlaylistDetailScene(
     localArtworkOnly: Boolean = false,
     onLocalArtworkChange: (Uri?) -> Unit = {},
     searching: Boolean = false,
+    liftForSearch: Boolean? = null,
     playlistArrival: Boolean = false,
     catalogArtworkArrival: Boolean = false,
     travelingTitleOnCollapse: Boolean = false,
@@ -154,6 +161,9 @@ internal fun PlaylistDetailScene(
     val state = if (searching) {
         rememberSaveable(saver = PlaylistHeaderCollapseState.Saver) { browseHeader.copyForSearch() }
     } else browseHeader
+    val searchLift = if (liftForSearch != null) animateFloatAsState(if (liftForSearch) 1f else 0f,
+        motion.capsuleSurface(liftForSearch), label = "playlistSearchLift") else null
+    state.searchLift = searchLift
     val backgroundLayer = key(backdropOwner) { rememberGraphicsLayer() }
     val background = remember(backgroundLayer) { CoverBackdrop(backgroundLayer, allowHalfFilterSampling = true).also { it.backgroundOnly = true } }
     var openingOwner by remember(playlistCoverEntry) { mutableStateOf(backdropOwner) }
@@ -223,7 +233,7 @@ internal fun PlaylistDetailScene(
             val wallRange = (halfHeightPx - topInsetPx - navigationPx - heroHeightPx - contentLiftPx).coerceAtLeast(0f)
             val wallHeight = with(density) { (halfHeightPx - heroHeightPx).coerceAtLeast(1f).toDp() }
             SideEffect { state.configure(wallRange, heroHeightPx, keepTitleCollapsed = titleTravels) }
-            val selecting by rememberUpdatedState(selectionActive)
+            val selecting by rememberUpdatedState(selectionActive || liftForSearch == true)
             val settlingEnabled by rememberUpdatedState(titleTravels)
             val settleMotion by rememberUpdatedState(motion)
             val scroll = remember(state) {
@@ -321,7 +331,7 @@ internal fun PlaylistDetailScene(
                 LocalDemoGlassRasterScale provides .75f,
                 LocalGlassDarkInk provides false, LocalPlaylistWallHeaderSpace provides wallRangeDp,
                 LocalPlaylistTravelingTitle provides titleTravels,
-                LocalPlaylistHeaderCollapse provides state) {
+                LocalPlaylistHeaderCollapse provides state, LocalPlaylistSearchLift provides (liftForSearch == true)) {
                 val foreground: @Composable () -> Unit = {
                     Column(Modifier.fillMaxSize().drawWithContent {
                         if (showPlaylistWall()) {
@@ -329,13 +339,14 @@ internal fun PlaylistDetailScene(
                             if (playlistArrival) foregroundDraw.markDrawn()
                         }
                     }.nestedScroll(scroll)
-                        .scrollable(directHeaderScroll, Orientation.Vertical, enabled = !selectionActive)
+                        .scrollable(directHeaderScroll, Orientation.Vertical, enabled = !selectionActive && liftForSearch != true)
                         .then(if (coverEntry == null) Modifier else Modifier.graphicsLayer {
                             alpha = coverEntry.foregroundAlpha()
                         }), content = content)
                 }
                 if (refresh == null) foreground()
-                else SongCollectionPagePullRefresh(refresh, Modifier.matchParentSize(), content = foreground)
+                else SongCollectionPagePullRefresh(if (liftForSearch == true) refresh.copy(enabled = false) else refresh,
+                    Modifier.matchParentSize(), content = foreground)
                 // Floating cards share this wall, but neither enter its producer nor
                 // participate in the page Column's measurement and nested scroll.
                 if (playlistArrival) Box(Modifier.matchParentSize().drawWithContent {

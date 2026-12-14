@@ -62,7 +62,7 @@ internal class NeteaseXeapiClient(
         val nextUpdateTime: Long,
     )
 
-    private val random = SecureRandom()
+    private val random by lazy { SecureRandom() }
     private val keyMutex = Mutex()
     private val appContext = context.applicationContext
     private val deviceId by lazy { buildDeviceId(appContext) }
@@ -323,20 +323,8 @@ internal class NeteaseXeapiClient(
             })
         }
 
-    private fun parseCookie(cookie: String): Map<String, String> = buildMap {
-        cookie.split(';').forEach { segment ->
-            val index = segment.indexOf('=')
-            if (index <= 0) return@forEach
-            val key = segment.substring(0, index).trim()
-            val rawValue = segment.substring(index + 1).trim()
-            val decoded = if ('%' in rawValue) {
-                runCatching { URLDecoder.decode(rawValue.replace("+", "%2B"), "UTF-8") }.getOrDefault(rawValue)
-            } else {
-                rawValue
-            }
-            put(key, decoded)
-        }
-    }
+    private fun parseCookie(cookie: String): Map<String, String> =
+        com.songguomusic.app.util.parseUrlDecodedCookieMap(cookie)
 
     private object Api33X25519 {
         @RequiresApi(Build.VERSION_CODES.TIRAMISU)

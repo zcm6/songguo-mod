@@ -24,7 +24,6 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -319,18 +318,23 @@ internal fun RootAccountSettingsCardHost(
 /** Paint outside the sampled material and its content, following the real account lobe. */
 @Composable
 private fun RootAccountCarrierHalo(state: RootAccountSettingsState, phase: FloatState, modifier: Modifier) {
-    val coordinates = remember { arrayOfNulls<LayoutCoordinates>(1) }
-    Box(modifier.onGloballyPositioned { coordinates[0] = it }.accountHaloPaint(phase) {
+    // Placement may arrive after the first draw, including after window reattachment.
+    // Observe the screen origin just as the shared glass carrier does.
+    var origin by remember { mutableStateOf<Offset?>(null) }
+    Box(modifier.onGloballyPositioned {
+        origin = it.localToScreen(Offset.Zero).takeIf { point ->
+            point != Offset.Unspecified && point.x.isFinite() && point.y.isFinite()
+        }
+    }.accountHaloPaint(phase) {
         if (!state.present || state.target != RootCardTarget.ACCOUNT || state.sourceAnchor?.visual?.replaced() != true)
             return@accountHaloPaint null
         val pose = state.pose ?: return@accountHaloPaint null
         val opacity = accountHaloCarrierOpacity(pose)
         if (opacity <= .001f) return@accountHaloPaint null
-        val origin = coordinates[0]?.takeIf { it.isAttached }?.localToScreen(Offset.Zero)
-            ?: return@accountHaloPaint null
+        val screenOrigin = origin ?: return@accountHaloPaint null
         val lobe = pose.accountFusion
         AccountHaloPaint(
-            center = (lobe?.sourceCenter ?: pose.bounds.center) - origin,
+            center = (lobe?.sourceCenter ?: pose.bounds.center) - screenOrigin,
             radius = lobe?.sourceRadius ?: pose.bounds.size.minDimension * .5f,
             opacity = opacity,
         )

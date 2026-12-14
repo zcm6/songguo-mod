@@ -3,13 +3,12 @@ package com.songguomusic.app.player
 import android.os.SystemClock
 import android.util.Log
 import androidx.media3.common.PlaybackException
-import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.prefs.AudioTransitionMode
-import com.songguomusic.app.data.prefs.AutoMixStyle
 import com.songguomusic.app.data.prefs.DEFAULT_CROSSFADE_DURATION_SECONDS
 import com.songguomusic.app.data.prefs.MAX_CROSSFADE_DURATION_SECONDS
 import com.songguomusic.app.data.prefs.MIN_CROSSFADE_DURATION_SECONDS
@@ -145,10 +144,7 @@ internal fun isSameAlbumConsecutiveTracks(
         currentArtist.equals(nextArtist, ignoreCase = true)
 }
 
-/**
- * Pure policy deciding whether an automatic track-to-track transition should perform
- * overlapping crossfade or Smart AutoMix.
- */
+/** Pure policy deciding whether an automatic track-to-track transition should overlap crossfade. */
 internal fun shouldCrossfadeTracks(
     mode: AudioTransitionMode,
     current: Song?,
@@ -159,17 +155,17 @@ internal fun shouldCrossfadeTracks(
     durationMs: Long,
     requestedSeconds: Int,
     sleepWaitingForTrackEnd: Boolean,
+    playlistKey: String? = null,
 ): Boolean {
     if (mode == AudioTransitionMode.OFF) return false
     if (sleepWaitingForTrackEnd || playMode == PlayMode.REPEAT_ONE) return false
     if (current == null || next == null || currentIndex == nextIndex) return false
-    if (mode == AudioTransitionMode.CROSSFADE && effectiveCrossfadeWindowMs(durationMs, requestedSeconds) <= 0L) {
-        return false
-    }
-    if (mode == AudioTransitionMode.AUTO_MIX && durationMs < AUDIO_FADE_MIN_TRACK_MS) {
-        return false
-    }
-    if (isSameAlbumConsecutiveTracks(current, next, playMode, currentIndex, nextIndex)) return false
+    if (effectiveCrossfadeWindowMs(durationMs, requestedSeconds) <= 0L) return false
+    // Being neighbours in a user playlist does not mean these are consecutive
+    // album tracks. Keep album playback and ordinary crossfade gapless as before.
+    val smartPlaylist = mode == AudioTransitionMode.SMART &&
+        (playlistKey?.startsWith("NETEASE:") == true || playlistKey?.startsWith("LOCAL:") == true)
+    if (!smartPlaylist && isSameAlbumConsecutiveTracks(current, next, playMode, currentIndex, nextIndex)) return false
     return true
 }
 
@@ -192,23 +188,17 @@ internal fun trackOutroFadeGain(
 internal interface PlaybackDeckBundle {
     val player: ExoPlayer
     val renderer: PreferredAudioRenderer
-    val smartMixProcessor: SmartMixAudioProcessor
 }
 
 /**
- * Media3 dual-deck A/B Crossfade, Smart AutoMix (EQ Bass Swap / Sweep Filter / Beat-Match / Loudness),
- * and smooth pause/resume envelope controller.
- *
- * - Zero-splice A/B transition: pre-arms the **incoming** track on a second full Media3 deck
+ * Media3 dual-deck A/B Crossfade and smooth pause/resume envelope controller:
+ * - Zero-splice A/B transition: pre-arms the **incoming** track on a second Media3 deck
  *   (`volume = 0f`, paused). When the overlap window begins, the **outgoing** track continues
  *   playing untouched on its existing AudioTrack while fading `1.0 -> 0.0`, while the pre-armed
  *   incoming deck is promoted to primary and fades `0.0 -> 1.0`. Once the outgoing track finishes
  *   fading out, it is immediately stopped and released (0 idle cost).
- * - In [AudioTransitionMode.AUTO_MIX], both decks additionally drive per-deck [SmartMixAudioProcessor]
- *   3-band EQ Bass Swap, optional HPF/LPF sweeps, loudness leveling, and smooth tempo lock/recovery,
- *   always resetting DSP & playback speed cleanly to neutral upon completion, cancel, seek, or mode change.
  * - Smooth pause/resume fade: both single-deck playback and mid-overlap blends gently fade out
- *   before pausing and gently fade in on play/resume whenever transitions are enabled (`CROSSFADE` or `AUTO_MIX`).
+ *   before pausing and gently swell in on play/resume whenever Crossfade is enabled.
  */
 @UnstableApi
 internal class PlaybackAudioFadeController(
@@ -234,15 +224,8 @@ internal class PlaybackAudioFadeController(
     var crossfadeDurationSeconds: Int = DEFAULT_CROSSFADE_DURATION_SECONDS
         private set
 
-    @Volatile
-    var autoMixStyle: AutoMixStyle = AutoMixStyle.BALANCED
-        private set
-
     val enabled: Boolean
         get() = transitionMode != AudioTransitionMode.OFF
-
-    val isSmartAutoMix: Boolean
-        get() = transitionMode == AudioTransitionMode.AUTO_MIX
 
     private var rampJob: Job? = null
     private var generation = 0L
@@ -301,16 +284,9 @@ internal class PlaybackAudioFadeController(
     private var preArmFailedKey: String? = null
 
     // Active dual-deck overlap state:
-    // outgoingPlayer = previous primary deck (still playing track A untouched while fading 1 -> 0).
-    // crossfadePrimary = newly promoted primary deck (playing track B while fading 0 -> 1).
     private var outgoingPlayer: ExoPlayer? = null
     private var overlapOwners: CrossfadeOwners? = null
     private var outgoingListener: Player.Listener? = null
-    private var outgoingSmartProcessor: SmartMixAudioProcessor? = null
-    private var incomingSmartProcessor: SmartMixAudioProcessor? = null
-    private var activeSmartPlan: SmartTransitionPlan? = null
-    private var lastAppliedOutSpeed: Float = 1f
-    private var lastAppliedInSpeed: Float = 1f
     private var crossfadeJob: Job? = null
     private var crossfadeDurationMs = 0L
     private var crossfadeProgress = 0f
@@ -330,9 +306,11 @@ internal class PlaybackAudioFadeController(
     val isOverlapCrossfadeActive: Boolean
         get() = crossfadeJob?.isActive == true || crossfadePaused || outgoingPlayer != null
 
-    /** True while a dual-deck crossfade is actively blending (not paused or fading out to pause). */
+    /** True while a dual-deck crossfade is actively running (keeps FGS alive). */
     val isActiveOverlapForForeground: Boolean
         get() = isOverlapCrossfadeActive && !crossfadePaused && !isFadingOutToPause
+
+    fun isOverlapPrimary(player: Player) = crossfadePrimary === player && isOverlapCrossfadeActive
 
     /** A paused overlap still owns its decks, but no longer has a loop to lift a new item from zero. */
     fun canContinueManualOverlap(player: Player?): Boolean =
@@ -354,30 +332,12 @@ internal class PlaybackAudioFadeController(
         if (resume) armResumeFadeIn(player, durationMs) else armFadeIn(player, durationMs)
     }
 
-    fun setTransitionMode(
-        newMode: AudioTransitionMode,
-        activePlayer: Player?,
-        activeProcessor: SmartMixAudioProcessor? = null,
-    ) {
+    fun setTransitionMode(newMode: AudioTransitionMode, activePlayer: Player?) {
         if (transitionMode == newMode) return
         transitionMode = newMode
         if (newMode == AudioTransitionMode.OFF) {
-            cancelAll(activePlayer, restoreVolume = true, activeProcessor = activeProcessor)
+            cancelAll(activePlayer, restoreVolume = true)
         } else {
-            // Switching between CROSSFADE and AUTO_MIX retires any stale pre-armed deck or active mix cleanly.
-            if (isOverlapCrossfadeActive) {
-                cancelOverlapAndPreArmed(activePlayer, restoreVolume = true, activeProcessor = activeProcessor)
-            } else {
-                releasePreArmedIncoming()
-                resetDeckSmartState(activePlayer, activeProcessor)
-            }
-        }
-    }
-
-    fun setAutoMixStyle(style: AutoMixStyle) {
-        if (autoMixStyle == style) return
-        autoMixStyle = style
-        if (!isOverlapCrossfadeActive) {
             releasePreArmedIncoming()
         }
     }
@@ -397,8 +357,7 @@ internal class PlaybackAudioFadeController(
 
     fun hasFailedPrepareFor(key: String): Boolean = preArmFailedKey == key
 
-    private fun CrossfadeOwners.isCurrent() =
-        authorities.isCurrent(outgoing) && authorities.isCurrent(incoming)
+    private fun CrossfadeOwners.isCurrent() = isCurrent(authorities)
 
     /** Also runs when the old queue has been replaced and no longer contains the outgoing row. */
     fun retireUnauthorizedDecks() {
@@ -412,6 +371,10 @@ internal class PlaybackAudioFadeController(
             primary?.pause()
         }
         cancelAll(primary, restoreVolume = true)
+    }
+
+    fun releasePreArmedFor(sources: Set<MusicSource>) {
+        if (preArmed?.owners?.involves(sources) == true) releasePreArmedIncoming()
     }
 
     fun isIncomingPreparedFor(key: String): Boolean = preArmed?.key == key
@@ -474,21 +437,13 @@ internal class PlaybackAudioFadeController(
         }
     }
 
-    /**
-     * Zero-splice A/B overlap crossfade or Smart AutoMix:
-     * - [outgoingPlayer] keeps playing Track A untouched on its existing AudioTrack while fading `1 -> 0`.
-     * - The pre-armed incoming deck (Track B, already READY) is promoted to primary and fades `0 -> 1`.
-     * - When [smartPlan] is supplied, applies real-time 3-band EQ Bass Swap, sweep filters, loudness
-     *   leveling, and smooth tempo lock/recovery across both decks.
-     */
+    /** Zero-splice A/B equal-power overlap crossfade. */
     fun beginOverlapCrossfade(
         key: String,
         owners: CrossfadeOwners,
         outgoing: ExoPlayer,
         overlapMs: Long,
         promoteIncoming: (PlaybackDeckBundle) -> Boolean,
-        outgoingProcessor: SmartMixAudioProcessor? = null,
-        smartPlan: SmartTransitionPlan? = null,
         onOverlapFinished: () -> Unit = {},
     ): Boolean {
         val holder = preArmed ?: return false
@@ -498,14 +453,12 @@ internal class PlaybackAudioFadeController(
         }
         if (!enabled || overlapMs < 500L || holder.key != key || !isIncomingReadyFor(key)) return false
 
-        // Detach pre-arm listener & take ownership of incoming deck without releasing it.
         holder.listener?.let { runCatching { holder.player.removeListener(it) } }
         holder.listener = null
         preArmed = null
         preArmFailedKey = null
 
         val incoming = holder.player
-        val incomingProcessor = holder.smartMixProcessor
 
         generation++
         rampJob?.cancel()
@@ -514,31 +467,12 @@ internal class PlaybackAudioFadeController(
         isFadingOutToPause = false
         outroAttenuated = false
 
-        val startOutVol = outgoing.volume.coerceIn(0f, 1f).takeIf { it > 0.05f } ?: 1f
+        val rawOutVol = (outgoing.volume / externalVolumeScale.coerceAtLeast(0.05f)).coerceIn(0f, 1f)
+        val startOutVol = rawOutVol.takeIf { it > 0.05f } ?: 1f
         incoming.volume = 0f
 
-        // Pre-apply initial Smart AutoMix DSP & beat-matched speed BEFORE starting playback so the
-        // very first audible sample enters cleanly bass-swapped, loudness-matched, and phase-locked.
-        var initialInSpeed = 1f
-        if (smartPlan != null) {
-            val frame0 = evaluateSmartMixFrame(smartPlan, 0f)
-            outgoingProcessor?.setDspState(frame0.outgoing.dsp)
-            incomingProcessor.setDspState(frame0.incoming.dsp)
-            initialInSpeed = applyDeckSpeed(incoming, frame0.incoming.playbackSpeed, previous = 1f)
-        } else {
-            outgoingProcessor?.resetToNeutral()
-            incomingProcessor.resetToNeutral()
-        }
-
-        // Register outgoing/incoming BEFORE promoteIncoming so isActiveOverlapForForeground stays
-        // continuously true across the MediaSession swap (never dropping FGS in background!).
         overlapOwners = owners
         outgoingPlayer = outgoing
-        outgoingSmartProcessor = outgoingProcessor
-        incomingSmartProcessor = incomingProcessor
-        activeSmartPlan = smartPlan
-        lastAppliedOutSpeed = 1f
-        lastAppliedInSpeed = initialInSpeed
         crossfadePrimary = incoming
         crossfadeDurationMs = overlapMs
         crossfadeProgress = 0f
@@ -555,17 +489,10 @@ internal class PlaybackAudioFadeController(
         if (!promoted) {
             overlapOwners = null
             outgoingPlayer = null
-            outgoingSmartProcessor = null
-            incomingSmartProcessor = null
-            activeSmartPlan = null
             crossfadePrimary = null
             crossfadeOnFinished = null
-            lastAppliedOutSpeed = 1f
-            lastAppliedInSpeed = 1f
             onOverlapStateChanged()
-            resetDeckSmartState(outgoing, outgoingProcessor)
             runCatching {
-                incomingProcessor.resetToNeutral()
                 incoming.stop()
                 incoming.release()
             }
@@ -589,52 +516,29 @@ internal class PlaybackAudioFadeController(
         outgoing.addListener(endWatcher)
 
         val token = ++generation
-        if (smartPlan != null) {
-            logOverlapStart(
-                "event=ab_automix_start strategy=${smartPlan.strategy} style=${smartPlan.style} " +
-                    "overlapMs=$overlapMs inCueMs=${smartPlan.inStartPositionMs} " +
-                    "speedIn=${smartPlan.incomingSpeedStart} harmonic=${smartPlan.harmonicScore} key=$key",
-            )
-        } else {
-            logOverlapStart("event=ab_crossfade_start overlapMs=$overlapMs key=$key")
-        }
+        // Never print raw signed URLs embedded in crossfade keys.
+        val safeKeyKind = key.substringBefore(':')
+        logOverlapStart("event=ab_crossfade_start overlapMs=$overlapMs kind=$safeKeyKind")
         launchOverlapLoop(token, incoming, startOutVol)
         onOverlapStateChanged()
         return true
     }
 
-    /**
-     * Manual track-switch dual-deck overlapping crossfade (or snappy Smart AutoMix EQ swap):
-     * - [outgoing] continues playing the previous song untouched while smoothly fading `1 -> 0`
-     *   over [fadeOutMs].
-     * - [incoming] starts silent (`0f`) and smoothly swells `0 -> 1` over [fadeInMs] the instant
-     *   the new song starts playing, creating a true overlapping transition on manual Next/Prev/tap.
-     * - If the user switches again mid-overlap, any older outgoing deck is immediately released so
-     *   at most two decks exist concurrently.
-     */
+    /** Manual track-switch dual-deck overlapping equal-power crossfade. */
     fun beginManualOverlapCrossfade(
         outgoing: ExoPlayer,
         incoming: ExoPlayer,
         owners: CrossfadeOwners,
         fadeOutMs: Long = manualCrossfadeWindowMs(crossfadeDurationSeconds),
         fadeInMs: Long = (fadeOutMs * 0.85f).toLong().coerceAtLeast(900L),
-        outgoingProcessor: SmartMixAudioProcessor? = null,
-        incomingProcessor: SmartMixAudioProcessor? = null,
-        smartPlan: SmartTransitionPlan? = null,
         onOverlapFinished: () -> Unit = {},
     ) {
-        // Release any earlier outgoing/pre-armed deck first (keeps deck count strictly <= 2).
-        // Do NOT invoke priorFinished here: a new overlap is starting immediately, so re-enabling
-        // hardware audio offload on `incoming` right now would collide with `outgoing`.
         crossfadeJob?.cancel()
         crossfadeJob = null
         crossfadePaused = false
         crossfadeProgress = 0f
         crossfadePrimary = null
         crossfadeOnFinished = null
-        activeSmartPlan = null
-        incomingSmartProcessor?.resetToNeutral()
-        incomingSmartProcessor = null
         releaseOutgoingDeckOnly()
         releasePreArmedIncoming()
 
@@ -649,22 +553,8 @@ internal class PlaybackAudioFadeController(
         val startOutVol = rawOutVol.takeIf { it > 0.04f } ?: 1f
         writePrimaryVolume(incoming, 0f)
 
-        if (smartPlan != null) {
-            val frame0 = evaluateSmartMixFrame(smartPlan, 0f)
-            outgoingProcessor?.setDspState(frame0.outgoing.dsp)
-            incomingProcessor?.setDspState(frame0.incoming.dsp)
-        } else {
-            outgoingProcessor?.resetToNeutral()
-            incomingProcessor?.resetToNeutral()
-        }
-
         overlapOwners = owners
         outgoingPlayer = outgoing
-        outgoingSmartProcessor = outgoingProcessor
-        incomingSmartProcessor = incomingProcessor
-        activeSmartPlan = smartPlan
-        lastAppliedOutSpeed = 1f
-        lastAppliedInSpeed = 1f
         crossfadePrimary = incoming
         crossfadeDurationMs = fadeOutMs.coerceAtLeast(600L)
         crossfadeProgress = 0f
@@ -692,7 +582,7 @@ internal class PlaybackAudioFadeController(
         val inDurationMs = fadeInMs.coerceAtLeast(600L)
         val outStartTime = nowMs()
         var inStartTime: Long? = if (incoming.isPlaying) outStartTime else null
-        logOverlapStart("event=manual_crossfade_start outMs=$outDurationMs inMs=$inDurationMs smart=${smartPlan != null}")
+        logOverlapStart("event=manual_crossfade_start outMs=$outDurationMs inMs=$inDurationMs")
 
         crossfadeJob = scope.launch {
             try {
@@ -706,10 +596,6 @@ internal class PlaybackAudioFadeController(
                     if (outDeck != null) {
                         if (outProgress >= 1f || outDeck.playbackState == Player.STATE_ENDED) {
                             releaseOutgoingDeckOnly()
-                        } else if (smartPlan != null) {
-                            val outFrame = evaluateSmartMixFrame(smartPlan, outProgress).outgoing
-                            writeOutgoingVolume(outDeck, startOutVol * outFrame.volume)
-                            outgoingSmartProcessor?.setDspState(outFrame.dsp)
                         } else {
                             writeOutgoingVolume(outDeck, startOutVol * equalPowerFadeOutGain(outProgress))
                         }
@@ -723,13 +609,7 @@ internal class PlaybackAudioFadeController(
                     if (startedAt != null) {
                         val inElapsed = (now - startedAt).coerceAtLeast(0L)
                         val inProgress = (inElapsed.toFloat() / inDurationMs.toFloat()).coerceIn(0f, 1f)
-                        if (smartPlan != null) {
-                            val inFrame = evaluateSmartMixFrame(smartPlan, inProgress).incoming
-                            writePrimaryVolume(incoming, inFrame.volume)
-                            incomingSmartProcessor?.setDspState(inFrame.dsp)
-                        } else {
-                            writePrimaryVolume(incoming, equalPowerFadeInGain(inProgress))
-                        }
+                        writePrimaryVolume(incoming, equalPowerFadeInGain(inProgress))
                         inDone = inProgress >= 1f
                     } else {
                         writePrimaryVolume(incoming, 0f)
@@ -738,8 +618,6 @@ internal class PlaybackAudioFadeController(
                     val outDone = outgoingPlayer == null && outProgress >= 1f
                     if (outDone) {
                         if (inDone) break
-                        // Outgoing has finished fading out; if incoming is still fetching/preparing,
-                        // hand off its eventual fade-in to `armFadeIn` so this loop never stalls.
                         if (startedAt == null) {
                             val cb = crossfadeOnFinished
                             crossfadeJob = null
@@ -747,9 +625,6 @@ internal class PlaybackAudioFadeController(
                             overlapOwners = null
                             crossfadeOnFinished = null
                             crossfadeProgress = 0f
-                            activeSmartPlan = null
-                            resetDeckSmartState(incoming, incomingSmartProcessor)
-                            incomingSmartProcessor = null
                             if (incoming.playWhenReady) {
                                 pendingFadeIn = PendingFadeIn(incoming, inDurationMs, 0f, false)
                                 if (incoming.isPlaying) {
@@ -804,24 +679,16 @@ internal class PlaybackAudioFadeController(
         val initialProgress = crossfadeProgress.coerceIn(0f, 1f)
         val startTime = nowMs()
         var incomingStarted = incoming.isPlaying || initialProgress > 0f
-        // Resume has already restored both gains at initialProgress. Only a delayed first start
-        // needs its fade rescaled to the remainder of the overlap.
         var incomingStartProgress = 0f
         while (token == generation) {
             val elapsed = (nowMs() - startTime).coerceAtLeast(0L)
             val progress = (initialProgress + elapsed.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
             crossfadeProgress = progress
 
-            val plan = activeSmartPlan
             val outDeck = outgoingPlayer
             if (outDeck != null) {
                 if (outDeck.playbackState == Player.STATE_ENDED) {
                     releaseOutgoingDeckOnly()
-                } else if (plan != null) {
-                    val outFrame = evaluateSmartMixFrame(plan, progress).outgoing
-                    writeOutgoingVolume(outDeck, startOutVol * outFrame.volume)
-                    outgoingSmartProcessor?.setDspState(outFrame.dsp)
-                    lastAppliedOutSpeed = applyDeckSpeed(outDeck, outFrame.playbackSpeed, lastAppliedOutSpeed)
                 } else {
                     writeOutgoingVolume(outDeck, startOutVol * equalPowerFadeOutGain(progress))
                 }
@@ -837,14 +704,7 @@ internal class PlaybackAudioFadeController(
                 val span = (1f - incomingStartProgress).coerceAtLeast(0.15f)
                 ((progress - incomingStartProgress) / span).coerceIn(0f, 1f)
             }
-            if (plan != null) {
-                val inFrame = evaluateSmartMixFrame(plan, inProgress).incoming
-                writePrimaryVolume(incoming, inFrame.volume)
-                incomingSmartProcessor?.setDspState(inFrame.dsp)
-                lastAppliedInSpeed = applyDeckSpeed(incoming, inFrame.playbackSpeed, lastAppliedInSpeed)
-            } else {
-                writePrimaryVolume(incoming, equalPowerFadeInGain(inProgress))
-            }
+            writePrimaryVolume(incoming, equalPowerFadeInGain(inProgress))
 
             if (progress >= 1f) break
             delay(AUDIO_FADE_STEP_MS)
@@ -862,7 +722,6 @@ internal class PlaybackAudioFadeController(
         if (!isOverlapCrossfadeActive) return false
         val outDeck = outgoingPlayer
         if (outDeck == null) {
-            // Outgoing already ended; let regular single-deck smooth pause handle primaryPlayer.
             finishOverlapCrossfade()
             return false
         }
@@ -929,7 +788,7 @@ internal class PlaybackAudioFadeController(
     /** A denied grant must never fall through into a second, single-deck play attempt. */
     fun resumePausedTransition(primaryPlayer: Player, focus: SharedAudioFocusManager): ResumeResult {
         if (!crossfadePaused && !isFadingOutToPause) return ResumeResult.SINGLE_DECK
-        if (!focus.acquireFocus()) {
+        if (!focus.acquireFocus(forceRequest = true)) {
             if (isFadingOutToPause) {
                 primaryPlayer.pause()
                 cancelAll(primaryPlayer)
@@ -945,8 +804,6 @@ internal class PlaybackAudioFadeController(
         val midCrossfadePausing = isFadingOutToPause && (outDeck != null || crossfadePrimary === primaryPlayer)
         if (!crossfadePaused && !midCrossfadePausing) return false
         if (outDeck == null || !enabled || crossfadeProgress >= 0.98f || crossfadePrimary !== primaryPlayer) {
-            // A late resume can race the last pause frames. Retire their writer before the
-            // single-deck resume, including when Media3 is still playing and won't emit a start.
             cancelAll(primaryPlayer, restoreVolume = false)
             if (primaryPlayer.isPlaying) {
                 onPlaybackStarted(primaryPlayer)
@@ -1005,7 +862,6 @@ internal class PlaybackAudioFadeController(
     private fun finishOverlapCrossfade() {
         overlapOwners = null
         val primary = crossfadePrimary
-        val primaryProcessor = incomingSmartProcessor
         val finishedCallback = crossfadeOnFinished
         crossfadeJob?.cancel()
         crossfadeJob = null
@@ -1014,12 +870,7 @@ internal class PlaybackAudioFadeController(
         crossfadeProgress = 0f
         crossfadePrimary = null
         crossfadeOnFinished = null
-        activeSmartPlan = null
-        incomingSmartProcessor = null
-        lastAppliedOutSpeed = 1f
-        lastAppliedInSpeed = 1f
         runCatching { writePrimaryVolume(primary, 1f) }
-        resetDeckSmartState(primary, primaryProcessor)
         releaseOutgoingDeckOnly()
         onOverlapStateChanged()
         finishedCallback?.invoke()
@@ -1028,12 +879,8 @@ internal class PlaybackAudioFadeController(
     private fun releaseOutgoingDeckOnly() {
         val deck = outgoingPlayer
         val listener = outgoingListener
-        val outProc = outgoingSmartProcessor
         outgoingPlayer = null
         outgoingListener = null
-        outgoingSmartProcessor = null
-        lastAppliedOutSpeed = 1f
-        outProc?.resetToNeutral()
         if (deck != null) {
             runCatching {
                 if (listener != null) deck.removeListener(listener)
@@ -1049,7 +896,6 @@ internal class PlaybackAudioFadeController(
         preArmed = null
         if (holder != null) {
             runCatching {
-                holder.smartMixProcessor.resetToNeutral()
                 holder.listener?.let { holder.player.removeListener(it) }
                 holder.player.volume = 0f
             }
@@ -1058,41 +904,12 @@ internal class PlaybackAudioFadeController(
         }
     }
 
-    private fun applyDeckSpeed(player: Player, speed: Float, previous: Float): Float {
-        val clamped = speed.coerceIn(0.90f, 1.10f)
-        val snapToUnity = abs(clamped - 1f) < 0.008f
-        val target = if (snapToUnity) 1f else clamped
-        if (abs(target - previous) < 0.012f && !(snapToUnity && previous != 1f)) return previous
-        runCatching {
-            player.playbackParameters = if (snapToUnity) {
-                PlaybackParameters.DEFAULT
-            } else {
-                PlaybackParameters(target, 1f)
-            }
-        }
-        return target
-    }
-
-    private fun resetDeckSmartState(player: Player?, processor: SmartMixAudioProcessor?) {
-        processor?.resetToNeutral()
-        if (player != null) {
-            runCatching {
-                if (abs(player.playbackParameters.speed - 1f) > 0.001f) {
-                    player.playbackParameters = PlaybackParameters.DEFAULT
-                }
-            }
-        }
-    }
-
     /** Arms a zero-volume start so track introductions glide smoothly in instead of snapping abruptly. */
     fun armFadeIn(player: Player?, durationMs: Long) {
         armFadeInInternal(player, durationMs, startGain = 0f, useResumeCurve = false)
     }
 
-    /**
-     * Arms a short, non-zero play/resume swell ([AUDIO_FADE_RESUME_START_GAIN] -> `1.0` over
-     * [durationMs]) so pressing Play sounds immediate while still softening the initial attack.
-     */
+    /** Arms a short, non-zero play/resume swell ([AUDIO_FADE_RESUME_START_GAIN] -> `1.0`). */
     fun armResumeFadeIn(player: Player?, durationMs: Long = AUDIO_FADE_RESUME_MS) {
         armFadeInInternal(player, durationMs, startGain = AUDIO_FADE_RESUME_START_GAIN, useResumeCurve = true)
     }
@@ -1103,36 +920,52 @@ internal class PlaybackAudioFadeController(
         startGain: Float,
         useResumeCurve: Boolean,
     ) {
+        if (player == null) return
         if (isOverlapCrossfadeActive) return
+        if (!enabled || durationMs <= 0L) {
+            cancelAll(player, restoreVolume = true)
+            return
+        }
         generation++
         rampJob?.cancel()
         rampJob = null
         isFadingOutToPause = false
         outroAttenuated = false
-        if (!enabled || durationMs <= 0L) {
-            pendingFadeIn = null
+        val safeStart = startGain.coerceIn(0f, 1f)
+        pendingFadeIn = PendingFadeIn(player, durationMs, safeStart, useResumeCurve)
+        writePrimaryVolume(player, safeStart)
+    }
+
+    /** Consumes only a matching pending fade-in when [player] is already reporting `isPlaying == true`. */
+    fun startPendingFadeIfPlaying(player: Player) {
+        if (isOverlapCrossfadeActive) return
+        val armed = pendingFadeIn?.takeIf { it.player === player } ?: return
+        if (!player.isPlaying) return
+        pendingFadeIn = null
+        if (!enabled) {
             writePrimaryVolume(player, 1f)
             return
         }
-        val clampedStart = startGain.coerceIn(0f, 1f)
-        pendingFadeIn = player?.let { PendingFadeIn(it, durationMs, clampedStart, useResumeCurve) }
-        writePrimaryVolume(player, clampedStart)
+        val scale = externalVolumeScale.coerceAtLeast(0.05f)
+        val currentLogical = (player.volume / scale).coerceIn(0f, 1f)
+        val from = if (armed.useResumeCurve) maxOf(currentLogical, armed.startGain) else currentLogical
+        if (armed.useResumeCurve) writePrimaryVolume(player, from)
+        startRamp(
+            player,
+            from = from,
+            to = 1f,
+            durationMs = armed.durationMs,
+            fadeIn = true,
+            useResumeCurve = armed.useResumeCurve,
+        )
     }
 
-    /** A seek or repeated play() can leave isPlaying true without another listener callback. */
-    fun startPendingFadeIfPlaying(player: Player) {
-        if (pendingFadeIn?.player !== player || isFadingOutToPause || isOverlapCrossfadeActive || !player.isPlaying) return
-        onPlaybackStarted(player)
-    }
-
-    /** Starts the armed fade-in (or smoothly recovers attenuated volume) as soon as audio actually plays. */
+    /** Triggered once ExoPlayer reports `isPlaying == true`: ramps any armed fade-in smoothly to `1.0`. */
     fun onPlaybackStarted(player: Player) {
-        if (isFadingOutToPause || isOverlapCrossfadeActive) return
-        val armed = pendingFadeIn
-        if (armed != null && armed.player !== player) return
-        pendingFadeIn = null
+        if (isOverlapCrossfadeActive) return
+        val armed = pendingFadeIn?.takeIf { it.player === player }
+        if (armed != null) pendingFadeIn = null
         if (!enabled) {
-            outroAttenuated = false
             writePrimaryVolume(player, 1f)
             return
         }
@@ -1174,12 +1007,12 @@ internal class PlaybackAudioFadeController(
         if (player == null || !enabled || isFadingOutToPause) return
         if (outroAttenuated) outroAttenuated = false
         if (player.isPlaying) {
-            player.volume = 0.35f
-            startRamp(player, from = 0.35f, to = 1f, durationMs = AUDIO_FADE_SEEK_IN_MS, fadeIn = true)
+            writePrimaryVolume(player, 0.45f)
+            startRamp(player, from = 0.45f, to = 1f, durationMs = AUDIO_FADE_SEEK_IN_MS, fadeIn = true, useResumeCurve = true)
         }
     }
 
-    /** Smoothly fades out over [durationMs] before invoking [onComplete] (e.g., gentle 240 ms pause). */
+    /** Smoothly fades out over [durationMs] before invoking [onComplete]. */
     fun fadeOutAndThen(
         player: Player?,
         durationMs: Long,
@@ -1198,7 +1031,7 @@ internal class PlaybackAudioFadeController(
         ) {
             cancelAll(player, restoreVolume = !forPause)
             onComplete()
-            if (forPause) player?.volume = 1f
+            if (forPause) writePrimaryVolume(player, 1f)
             return
         }
         val token = ++generation
@@ -1206,20 +1039,22 @@ internal class PlaybackAudioFadeController(
         pendingFadeIn = null
         outroAttenuated = false
         isFadingOutToPause = forPause
+        val scale = externalVolumeScale.coerceAtLeast(0.05f)
+        val startLogical = (currentVol / scale).coerceIn(0f, 1f)
         val startTime = nowMs()
         rampJob = scope.launch {
             try {
                 while (token == generation) {
                     val elapsed = (nowMs() - startTime).coerceAtLeast(0L)
                     val progress = (elapsed.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                    player.volume = currentVol * perceptualFadeOutGain(progress)
+                    writePrimaryVolume(player, startLogical * perceptualFadeOutGain(progress))
                     if (progress >= 1f) break
                     delay(AUDIO_FADE_STEP_MS)
                 }
                 if (token == generation) {
                     isFadingOutToPause = false
                     onComplete()
-                    if (forPause) player.volume = 1f
+                    if (forPause) writePrimaryVolume(player, 1f)
                 }
             } finally {
                 if (token == generation) {
@@ -1230,10 +1065,7 @@ internal class PlaybackAudioFadeController(
         }
     }
 
-    /**
-     * Fades out the currently playing outgoing stream asynchronously while an online URL resolves,
-     * overlapping the fade with network latency.
-     */
+    /** Fades out the currently playing outgoing stream asynchronously while an online URL resolves. */
     fun fadeOutOutgoingAsync(
         player: Player?,
         durationMs: Long = AUDIO_FADE_MANUAL_SWITCH_OUT_MS,
@@ -1243,10 +1075,7 @@ internal class PlaybackAudioFadeController(
         fadeOutAndThen(player, durationMs, forPause = false, onComplete = onSilent)
     }
 
-    /**
-     * Fallback outro envelope ONLY when dual-deck overlap could not engage (e.g., uncached online
-     * next track). Returns `true` when inside the final outro window.
-     */
+    /** Fallback outro envelope when dual-deck overlap could not engage. */
     fun updateFallbackOutroEnvelope(
         player: Player,
         positionMs: Long,
@@ -1269,8 +1098,6 @@ internal class PlaybackAudioFadeController(
             writePrimaryVolume(player, trackOutroFadeGain(positionMs, durationMs, AUDIO_FADE_FALLBACK_OUTRO_MS))
             return true
         }
-        // Also heal tracks whose real audio outruns a slightly under-reported container duration
-        // (e.g. VBR MP3 where positionMs > durationMs + 400ms while still playing).
         if (outroAttenuated && (remainingMs > AUDIO_FADE_FALLBACK_OUTRO_MS + 200L || positionMs > durationMs + 400L)) {
             outroAttenuated = false
             val scale = externalVolumeScale.coerceAtLeast(0.05f)
@@ -1282,25 +1109,17 @@ internal class PlaybackAudioFadeController(
     private fun cancelOverlapAndPreArmed(
         player: Player?,
         restoreVolume: Boolean,
-        activeProcessor: SmartMixAudioProcessor? = null,
     ) {
         overlapOwners = null
         val finishedCallback = crossfadeOnFinished
-        val inProc = incomingSmartProcessor ?: activeProcessor
         crossfadeJob?.cancel()
         crossfadeJob = null
         crossfadePaused = false
         crossfadeProgress = 0f
         crossfadePrimary = null
         crossfadeOnFinished = null
-        activeSmartPlan = null
-        incomingSmartProcessor = null
-        lastAppliedOutSpeed = 1f
-        lastAppliedInSpeed = 1f
         releaseOutgoingDeckOnly()
         releasePreArmedIncoming()
-        resetDeckSmartState(player, inProc)
-        activeProcessor?.resetToNeutral()
         if (restoreVolume) {
             runCatching { writePrimaryVolume(player, 1f) }
         }
@@ -1312,7 +1131,6 @@ internal class PlaybackAudioFadeController(
     fun cancelAll(
         player: Player?,
         restoreVolume: Boolean = true,
-        activeProcessor: SmartMixAudioProcessor? = null,
     ) {
         generation++
         rampJob?.cancel()
@@ -1321,7 +1139,7 @@ internal class PlaybackAudioFadeController(
         isFadingOutToPause = false
         outroAttenuated = false
         preArmFailedKey = null
-        cancelOverlapAndPreArmed(player, restoreVolume, activeProcessor)
+        cancelOverlapAndPreArmed(player, restoreVolume)
     }
 
     private fun startRamp(

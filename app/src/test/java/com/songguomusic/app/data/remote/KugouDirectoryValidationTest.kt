@@ -117,4 +117,94 @@ class KugouDirectoryValidationTest {
         assertEquals(12, albums[0].songCount)
         assertEquals(10, albums[1].songCount)
     }
+
+    @Test fun kugouCatalogAndSongPaginationSurvivePartialPagesAndExceed3000Tracks() = runBlocking {
+        // Catalog page 1 has 49 rows (< pageSize=50) while server reports total=70 -> must fetch page 2!
+        fun catalogPage(startId: Int, count: Int, total: Int) = buildJsonObject {
+            put("data", buildJsonObject {
+                put("total", total)
+                put("info", buildJsonArray {
+                    for (i in 0 until count) {
+                        add(buildJsonObject {
+                            put("listid", startId + i)
+                            put("name", "PL ${startId + i}")
+                            put("type", 0)
+                            put("source", 1)
+                            put("list_create_userid", 0)
+                        })
+                    }
+                })
+            })
+        }
+        val visited = mutableListOf<Int>()
+        val catalog = loadAllKugouCatalogPages(pageSize = 50) { page ->
+            visited += page
+            when (page) {
+                1 -> catalogPage(1, 49, total = 70)
+                2 -> catalogPage(51, 20, total = 70)
+                else -> error("Unexpected catalog page $page")
+            }
+        }
+        assertEquals(listOf(1, 2), visited)
+        assertEquals(69, catalog.size)
+
+        // Song pagination: partial intermediate page (299/300) when total=662 must continue.
+        assertTrue(
+            shouldContinueKugouSongPagination(
+                cursorEnd = 300,
+                pageNum = 1,
+                pageSize = 300,
+                pageRowsSize = 299,
+                total = 662,
+                previousPageKeys = emptyList(),
+                currentPageKeys = listOf("a", "b"),
+            ),
+        )
+        // Playlists exceeding the old 3,000-track cap must continue past page 10.
+        assertTrue(
+            shouldContinueKugouSongPagination(
+                cursorEnd = 3_300,
+                pageNum = 11,
+                pageSize = 300,
+                pageRowsSize = 300,
+                total = 4_500,
+                previousPageKeys = listOf("p10"),
+                currentPageKeys = listOf("p11"),
+            ),
+        )
+        // Stop cleanly once cursorEnd reaches total, or on repeated identical page, or empty page.
+        assertFalse(
+            shouldContinueKugouSongPagination(
+                cursorEnd = 4_500,
+                pageNum = 15,
+                pageSize = 300,
+                pageRowsSize = 300,
+                total = 4_500,
+                previousPageKeys = listOf("p14"),
+                currentPageKeys = listOf("p15"),
+            ),
+        )
+        assertFalse(
+            shouldContinueKugouSongPagination(
+                cursorEnd = 600,
+                pageNum = 2,
+                pageSize = 300,
+                pageRowsSize = 300,
+                total = 1_200,
+                previousPageKeys = listOf("same1", "same2"),
+                currentPageKeys = listOf("same1", "same2"),
+            ),
+        )
+        assertFalse(
+            shouldContinueKugouSongPagination(
+                cursorEnd = 600,
+                pageNum = 2,
+                pageSize = 300,
+                pageRowsSize = 0,
+                total = 1_200,
+                previousPageKeys = listOf("a"),
+                currentPageKeys = emptyList(),
+            ),
+        )
+    }
 }

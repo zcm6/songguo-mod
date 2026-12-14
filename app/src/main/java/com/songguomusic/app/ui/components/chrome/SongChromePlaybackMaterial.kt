@@ -58,7 +58,6 @@ private class ChromeMappedSource(
     private val source: CoverBackdrop,
     private val external: State<Long>,
     private val observeTransform: (() -> Unit)?,
-    private val clock: ChromeSceneClock?,
     private val sceneRevision: State<Long>?,
     private val archiveRimSampling: RootArchiveSelectedRim? = null,
     reuseReadyMapping: Boolean = false,
@@ -105,8 +104,6 @@ private class ChromeMappedSource(
             }
         }
 
-    private var seenRecord = Long.MIN_VALUE
-    private var seenMotion = Long.MIN_VALUE
     override val isCoordinatesDependent = true
     override fun isReady(coordinates: LayoutCoordinates?): Boolean = readyMapping(coordinates) != null
 
@@ -196,11 +193,6 @@ private class ChromeMappedSource(
         }
         val record = source.contentSignal
         val motion = sceneRevision?.value ?: 0L
-        if (seenRecord != record || seenMotion != motion) {
-            seenRecord = record
-            seenMotion = motion
-            clock?.notifyContentChanged()
-        }
         val apron = if (apronPadding.isFinite() && apronPadding >= 0f) kotlin.math.ceil(apronPadding) else 0f
         archiveRimSampling?.noteGlassSample(
             role,
@@ -237,13 +229,6 @@ private class ChromeMappedSource(
         if (affine == null) {
             archiveRimSampling?.noteGlassSample(role, coordinates, Rect.Zero)
             return
-        }
-        val record = source.contentSignal
-        val motion = sceneRevision?.value ?: 0L
-        if (seenRecord != record || seenMotion != motion) {
-            seenRecord = record
-            seenMotion = motion
-            clock?.notifyContentChanged()
         }
         // Backdrop allocates a consumer-sized buffer with this exact filter padding.
         // Keep unrelated page overflow out of its command stream while retaining the
@@ -357,7 +342,6 @@ private class ChromeMixedBackdrop(
 private class ChromeMaterialEnvironment(
     val source: Backdrop?, val quality: SongChromeQuality, val dark: Boolean,
     val reducedMotion: Boolean,
-    val appearancePolicy: ChromeAppearancePolicy,
 )
 private val LocalChromeMaterial = staticCompositionLocalOf<ChromeMaterialEnvironment?> { null }
 internal val LocalSongChromeDark = compositionLocalOf { true }
@@ -368,7 +352,6 @@ internal data class SongChromeNavigationMaterial(
     val quality: SongChromeQuality,
     val dark: Boolean,
     val reducedMotion: Boolean,
-    val appearancePolicy: ChromeAppearancePolicy,
 )
 
 @Composable
@@ -377,7 +360,7 @@ internal fun rememberSongChromeNavigationMaterial(): SongChromeNavigationMateria
     return remember(environment) {
         if (Build.VERSION.SDK_INT < 31) null else environment?.source?.let { source ->
             SongChromeNavigationMaterial(source, environment.quality, environment.dark,
-                environment.reducedMotion, environment.appearancePolicy)
+                environment.reducedMotion)
         }
     }
 }
@@ -389,27 +372,11 @@ internal fun ProvideSongChromePlaybackMaterial(
     quality: SongChromeQuality = SongChromeQuality.Balanced,
     dark: Boolean,
     reducedMotion: Boolean,
-    appearancePolicy: ChromeAppearancePolicy = ChromeAppearancePolicy.FixedAppearance,
     backdropHandoff: ChromeBackdropHandoff? = null,
     archiveRimSampling: RootArchiveSelectedRim? = null,
     reuseReadyMapping: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val inheritedClock = LocalChromeSceneClock.current
-    // SONG retains explicit SongText/SoftLiquid colors. Independently switching only
-    // their material's light/dark polarity made a grey coat appear during transitions.
-    // Fixed foreground uses live optics with one appearance; real adaptive-ink callers
-    // may opt in to the retained shared analysis implementation.
-    val adaptive = appearancePolicy == ChromeAppearancePolicy.AdaptiveChrome
-    val ownedClock = remember(adaptive, inheritedClock) { if (adaptive && inheritedClock == null) ChromeSceneClock() else null }
-    val clock = if (adaptive) inheritedClock ?: ownedClock else null
-    DisposableEffect(ownedClock) { onDispose { ownedClock?.close() } }
-    LaunchedEffect(clock, inheritedClock) {
-        if (inheritedClock != null || clock == null) return@LaunchedEffect
-        for (ignored in clock.contentChanges) {
-            while (clock.needsSettleFrames) withFrameNanos { clock.advanceFrame(it, false) }
-        }
-    }
     val external = rememberDemoExternalDrawSignal(source)
     val observer = LocalGlassTransformObserver.current
     val sceneRevision = LocalChromeSceneRevision.current
@@ -422,26 +389,26 @@ internal fun ProvideSongChromePlaybackMaterial(
             else -> null
         }
     }
-    val canReuseMapping = reuseReadyMapping && !adaptive && backdropHandoff == null && archiveSampling == null
-    val primary = remember(source, external, observer, clock, sceneRevision, archiveSampling, canReuseMapping) {
-        source?.let { ChromeMappedSource(it, external, observer, clock, sceneRevision, archiveSampling?.observation, canReuseMapping) }
+    val canReuseMapping = reuseReadyMapping && backdropHandoff == null && archiveSampling == null
+    val primary = remember(source, external, observer, sceneRevision, archiveSampling, canReuseMapping) {
+        source?.let { ChromeMappedSource(it, external, observer, sceneRevision, archiveSampling?.observation, canReuseMapping) }
     }
     val handoff = backdropHandoff?.takeUnless { it.resting === source }
     val mapped = if (primary != null && handoff != null) {
         val restingSignal = rememberDemoExternalDrawSignal(handoff.resting)
-        remember(primary, handoff, restingSignal, observer, clock, sceneRevision) {
-            ChromeMixedBackdrop(ChromeMappedSource(handoff.resting, restingSignal, observer, clock, sceneRevision),
+        remember(primary, handoff, restingSignal, observer, sceneRevision) {
+            ChromeMixedBackdrop(ChromeMappedSource(handoff.resting, restingSignal, observer, sceneRevision),
                 primary, handoff.expandedWeight)
         }
     } else primary
-    DisposableEffect(mapped, adaptive) {
-        if (mapped != null && !adaptive) ChromeRuntimeDiagnostics.attachFixedForeground(mapped)
+    DisposableEffect(mapped) {
+        if (mapped != null) ChromeRuntimeDiagnostics.attachFixedForeground(mapped)
         onDispose { if (mapped != null) ChromeRuntimeDiagnostics.detachFixedForeground(mapped) }
     }
-    val environment = remember(mapped, quality, dark, reducedMotion, appearancePolicy) {
-        ChromeMaterialEnvironment(mapped, quality, dark, reducedMotion, appearancePolicy)
+    val environment = remember(mapped, quality, dark, reducedMotion) {
+        ChromeMaterialEnvironment(mapped, quality, dark, reducedMotion)
     }
-    CompositionLocalProvider(LocalChromeSceneClock provides clock, LocalChromeMaterial provides environment,
+    CompositionLocalProvider(LocalChromeMaterial provides environment,
         LocalArchiveChromeSampling provides archiveSampling, LocalSongChromeDark provides dark,
         content = content)
 }
@@ -465,15 +432,9 @@ internal fun Modifier.songChromePlaybackMaterial(
     val environment = LocalChromeMaterial.current
     val source = environment?.source
     if (Build.VERSION.SDK_INT < 31 || environment == null || source == null) return@composed this
-    val appearance = if (environment.appearancePolicy == ChromeAppearancePolicy.AdaptiveChrome)
-        rememberChromeAppearance(source, environment.quality, environment.dark, policy = environment.appearancePolicy)
-        else null
     val direction = LocalLayoutDirection.current
     val corners = remember(shape, direction, opticalCorners) { opticalCorners ?: chromeCorners(shape, direction) }
-    val clock = LocalChromeSceneClock.current
-    val geometry = remember(clock) {
-        GlassGeometryObservation { _, _ -> clock?.notifyContentChanged() }
-    }
+    val geometry = remember { GlassGeometryObservation { _, _ -> } }
     this.observeGlassGeometry(geometry)
         .drawWithContent {
             val basis = geometry.basis
@@ -482,10 +443,9 @@ internal fun Modifier.songChromePlaybackMaterial(
                 if (ready == null) drawContent() else ready.drawWhenReady(geometry.coordinates) { drawContent() }
             }
         }
-        .then(if (appearance != null) Modifier.chromeAppearance(appearance) else Modifier)
         .chromeReferenceGlass(source.forArchiveRimConsumer(archiveConsumer), environment.quality, environment.dark,
             if (opticalSize == null) corners else RoundedCornerShape(0.dp),
-            ChromeMaterialRole.Playback, thickness = thickness, adaptiveAppearance = appearance,
+            ChromeMaterialRole.Playback, thickness = thickness,
             morphProgress = morphProgress,
             opticalSize = opticalSize, opticalShape = opticalSize?.let { { corners } },
             surfaceShape = if (opticalSize == null) shape else null,
@@ -493,11 +453,7 @@ internal fun Modifier.songChromePlaybackMaterial(
             rimSoftening = rimSoftening,
             detailDiffusionProgress = detailDiffusionProgress,
             refractionScale = refractionScale,
-            refractionScaleAtPose = refractionScaleAtPose,
-            appearancePolicy = environment.appearancePolicy,
-            // The retained, user-selected foreground does not follow adaptive ink.
-            // Keep chromatic transmission; do not impose a broad grey contrast coat.
-            protectForeground = environment.appearancePolicy == ChromeAppearancePolicy.AdaptiveChrome)
+            refractionScaleAtPose = refractionScaleAtPose)
 }
 
 private fun chromeCorners(shape: Shape, direction: LayoutDirection): CornerBasedShape {

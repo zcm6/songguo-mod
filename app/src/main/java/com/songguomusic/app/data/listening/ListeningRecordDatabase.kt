@@ -96,16 +96,10 @@ interface ListeningRecordDao {
     suspend fun putSegments(segments: List<ListeningSegmentEntity>)
     @Query("DELETE FROM listening_segments WHERE eventId = :eventId")
     suspend fun deleteSegments(eventId: String)
-    @Query("DELETE FROM listening_events WHERE eventId = :eventId")
-    suspend fun deleteEvent(eventId: String)
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun putLegacy(days: List<ListeningLegacyDayEntity>)
     @Query("SELECT * FROM listening_legacy_days ORDER BY date DESC")
     suspend fun legacyDays(): List<ListeningLegacyDayEntity>
-    @Query("DELETE FROM listening_legacy_days WHERE date BETWEEN :from AND :to")
-    suspend fun deleteLegacyRange(from: String, to: String)
-    @Query("SELECT DISTINCT e.* FROM listening_events e INNER JOIN listening_segments s ON e.eventId=s.eventId WHERE s.date BETWEEN :from AND :to ORDER BY e.recordedOrder ASC")
-    suspend fun affectedEvents(from: String, to: String): List<ListeningEventEntity>
 
     @Query("""WITH sources AS (
         SELECT $LISTENING_EVENT_SOURCE_SQL AS source FROM listening_events e

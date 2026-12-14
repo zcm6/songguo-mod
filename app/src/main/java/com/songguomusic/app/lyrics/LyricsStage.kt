@@ -475,7 +475,9 @@ private fun LyricsFlow(
                 }
                 // Reserve the emphasized text's bounds in both states. Only drawing changes,
                 // so line wrapping, browsing anchors and the playback controls cannot jump.
-                val focus = LyricRowFocus(relativeIndex, manualBrowse, followIsLive)
+                // Clamp distance outside -2..2 so off-focus rows never restart transitions on every tick.
+                val focusDistance = if (relativeIndex == Int.MAX_VALUE) 3 else relativeIndex.coerceIn(-3, 3)
+                val focus = LyricRowFocus(focusDistance, manualBrowse, followIsLive)
                 val emphasis = updateTransition(focus, label = "lyricEmphasis")
                 val lyricScale = emphasis.animateFloat(
                     transitionSpec = { typeMotion }, label = "currentLyricSize",

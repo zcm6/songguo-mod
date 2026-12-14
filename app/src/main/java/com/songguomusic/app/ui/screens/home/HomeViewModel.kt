@@ -189,6 +189,7 @@ class HomeViewModel @Inject constructor(
     private val recommendationLayoutRepository: RecommendationLayoutRepository,
     private val pluginAppRepository: PluginAppRepository,
     mineLayoutRepository: MineLayoutRepository,
+    private val mainActivityStartState: com.songguomusic.app.MainActivityStartState,
 ) : ViewModel() {
 
     private val allSongs = MutableStateFlow<List<Song>?>(null)
@@ -242,6 +243,7 @@ class HomeViewModel @Inject constructor(
     private val neteaseDailyCheck = neteaseHomeResume.flatMapLatest { resume ->
         flow {
             while (true) {
+                mainActivityStartState.started.first { it }
                 val now = Instant.now()
                 emit(NeteaseRecommendationRefresh.dailyWindowDate(now) to resume)
                 delay(NeteaseRecommendationRefresh.millisUntilNextDailyWindow(now))
@@ -264,6 +266,11 @@ class HomeViewModel @Inject constructor(
             }
             .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
+    /** Ignore periodic positionMs ticks so Home cards do not rebuild/recompose every 15s/60s. */
+    private val lastSessionStructure = lastSession.distinctUntilChanged { a, b ->
+        a?.copy(positionMs = 0L) == b?.copy(positionMs = 0L)
+    }
+
     private val recentSessions: StateFlow<List<RecentSession>?> =
         playbackSessionRepository.recentSessions
             .onEach { recent ->
@@ -274,7 +281,7 @@ class HomeViewModel @Inject constructor(
 
     /** Playlist cards keep their own artwork while the queue's current track moves. */
     internal val recentPlayback: StateFlow<List<HomeRecentPlayback>> =
-        combine(allSongs, recentSessions, lastSession,
+        combine(allSongs, recentSessions, lastSessionStructure,
             neteaseAccountRepository.playlistCatalog, platformAccountRepository.playlistCatalog) { all, sessions, current, _, _ ->
             val needsLegacy = sessions.orEmpty().any { s -> needsLocalHistorySongs(s.songIds, s.songs, s.index, s.playlistKey) }
             if (!canPublishRecentProjection(sessions != null, needsLegacy, all != null)) return@combine null
@@ -304,7 +311,7 @@ class HomeViewModel @Inject constructor(
             entries.filter { recentSessionBelongsToCurrentAccount(it.session, playerController::recentAccountOwner) }
         }
             .onEach { contentLoaded(HomeContentPart.RECENT) }
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
     private fun cachedRecentPlaylistCover(key: String): String? {
         val id = key.substringAfter(':', "").takeIf(String::isNotBlank) ?: return null
@@ -441,7 +448,7 @@ class HomeViewModel @Inject constructor(
         viewModelScope.launch {
             // Only consult existing catalog caches. Restoring artwork never fetches tracks or
             // changes the active queue, and does not delay Home's first content projection.
-            combine(lastSession, recentSessions) { current, recents ->
+            combine(lastSessionStructure, recentSessions) { current, recents ->
                 buildSet {
                     current?.playlistKey?.let { key ->
                         MusicSource.entries.firstOrNull { it.name == key.substringBefore(':') }?.let(::add)
@@ -463,6 +470,7 @@ class HomeViewModel @Inject constructor(
         viewModelScope.launch {
             while (isActive) {
                 delay(DailyRecommendationRefresh.millisUntilNextWindow())
+                mainActivityStartState.started.first { it }
                 recommendationWindow.value = DailyRecommendationRefresh.currentWindowDate()
             }
         }
@@ -470,7 +478,7 @@ class HomeViewModel @Inject constructor(
             // Recent online/local queues already contain the song snapshots needed by Home.
             // Only legacy records without the representative song require a MediaStore query.
             // Initial null/empty states are not treated as missing records.
-            combine(lastSession, recentSessions) { session, recent ->
+            combine(lastSessionStructure, recentSessions) { session, recent ->
                 session?.let {
                     needsLocalHistorySongs(it.songIds, it.songs, it.index, it.playlistKey)
                 } == true || recent.orEmpty().any {
@@ -800,6 +808,13 @@ class HomeViewModel @Inject constructor(
         val target = session.songs.getOrNull(session.index)
         val requestedOwner = target?.let(playerController::recentAccountOwner)
         val pluginAccountRevision = playerController.recentAccountRevision.value.takeIf { target?.source == MusicSource.PLUGIN }
+        val latestSession = lastSession.value
+        val effectivePositionMs = if (latestSession != null &&
+            latestSession.playlistKey == session.playlistKey &&
+            latestSession.source == session.source &&
+            latestSession.index == session.index &&
+            latestSession.songIds == session.songIds
+        ) latestSession.positionMs else session.positionMs
         return restoreRecentPlayback(session, ::loadLocalHistorySongs, { remoteMusicRepository.resolvePlayback(it) },
             stillCurrent = { requestCurrent() && browsingSource.value == source && playerController.isHistoryPlaybackGuardCurrent(guard) &&
                 (pluginAccountRevision == null || playerController.recentAccountRevision.value == pluginAccountRevision) &&
@@ -809,10 +824,10 @@ class HomeViewModel @Inject constructor(
             val label = session.source.ifBlank { "播放队列" }
             if (playable != null) {
                 playerController.playOnlineQueue(queue.songs, queue.index, playable, source = label,
-                    startPositionMs = session.positionMs, playlistKey = session.playlistKey,
+                    startPositionMs = effectivePositionMs, playlistKey = session.playlistKey,
                     playlistArtworkUrl = session.playlistArtworkUrl, restoringSavedQueue = true)
             } else {
-                playerController.playQueue(queue.songs, queue.index, source = label, startPositionMs = session.positionMs,
+                playerController.playQueue(queue.songs, queue.index, source = label, startPositionMs = effectivePositionMs,
                     playlistKey = session.playlistKey, playlistArtworkUrl = session.playlistArtworkUrl, restoringSavedQueue = true)
             }
         }

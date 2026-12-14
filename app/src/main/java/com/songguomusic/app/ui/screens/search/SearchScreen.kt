@@ -198,9 +198,11 @@ import com.songguomusic.app.ui.components.SongVipBadge
 import com.songguomusic.app.ui.components.requiresVipBadge
 import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.LocalSurfaceOwner
+import com.songguomusic.app.ui.motion.armSurfaceVisualOnTouch
 import com.songguomusic.app.ui.motion.recordSurfaceVisual
 import com.songguomusic.app.ui.motion.rememberSurfaceVisual
 import com.songguomusic.app.ui.motion.searchCardOpeningSpring
+import com.songguomusic.app.ui.motion.referenceCardSourceIconAlpha
 import com.songguomusic.app.ui.motion.surfaceControlSource
 import com.songguomusic.app.ui.screens.catalog.CatalogSongCommentsMenuItem
 import com.songguomusic.app.ui.screens.catalog.CatalogSongMenuItems
@@ -333,19 +335,19 @@ class SearchViewModel @Inject constructor(
     val playingOnlineId: StateFlow<String?> = mutablePlayingOnlineId
     val notice: StateFlow<String?> = mutableNotice
     val history: StateFlow<List<String>> = searchHistoryRepository.history
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
     private val rememberedSource: StateFlow<MusicSource> = searchHistoryRepository.selectedSource
-        .stateIn(viewModelScope, SharingStarted.Eagerly, MusicSource.NETEASE)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), MusicSource.NETEASE)
     private val neteaseUserId = accountRepository.session.map { it?.profile?.userId }.distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
     private val qqSession = platformAccountRepository.session(MusicSource.QQ)
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
     private val kugouSession = platformAccountRepository.session(MusicSource.KUGOU)
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
     private val qishuiSession = platformAccountRepository.session(MusicSource.QISHUI)
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
     private val bodianSession = platformAccountRepository.session(MusicSource.BODIAN)
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
     private val builtInSources: StateFlow<List<MusicSource>> = combine(
         settingsRepository.onlyLoggedInSearchSources,
         neteaseUserId.map { it != null },
@@ -368,7 +370,7 @@ class SearchViewModel @Inject constructor(
             addAll(platformLoggedIn)
         }
         resolveSearchSourceOptions(onlyLoggedIn, loggedInSources)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, searchSourceOptions.filter { it != MusicSource.PLUGIN })
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), searchSourceOptions.filter { it != MusicSource.PLUGIN })
     private val pluginsForSearch = combine(
         pluginStore.plugins, settingsRepository.onlyLoggedInSearchSources,
         musicPlugins.accountChanges.onStart { emit("") },
@@ -380,16 +382,16 @@ class SearchViewModel @Inject constructor(
                     musicPlugins.isSignedIn(plugin.manifest.id))
         }.mapTo(mutableSetOf()) { it.manifest.id }
         SearchPluginOptions(installed, searchable)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, SearchPluginOptions())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), SearchPluginOptions())
     private val searchAvailability = combine(builtInSources, pluginsForSearch) { sources, options ->
         SearchAvailability(visibleSearchSourceOptions(sources, options.searchable.isNotEmpty()), options)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, SearchAvailability())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), SearchAvailability())
     internal val sourceScope = combine(
         browsingSelection, rememberedSource, searchAvailability, activePluginSource,
     ) { selection, remembered, availability, plugin ->
         resolveSearchSourceScope(selection, remembered, availability.sources,
             availability.plugins.installed, availability.plugins.searchable, plugin)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, SearchSourceScope(MusicSource.NETEASE))
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), SearchSourceScope(MusicSource.NETEASE))
     val availableSources: StateFlow<List<MusicSource>> = searchAvailability.map { it.sources }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), SearchAvailability().sources)
     private val selectedSource = sourceScope.map { it.source }.distinctUntilChanged()
@@ -496,15 +498,19 @@ class SearchViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            qqSession.collect { session ->
-                val action = playlistTarget.value as? QqSearchPlaylistAction ?: return@collect
-                if (!action.account.stillMatches(session.searchFavoriteAccount())) dismissPlaylistPicker()
+            playlistTarget.map { it as? QqSearchPlaylistAction }.distinctUntilChanged().collectLatest { action ->
+                if (action == null) return@collectLatest
+                qqSession.collect { session ->
+                    if (!action.account.stillMatches(session.searchFavoriteAccount())) dismissPlaylistPicker()
+                }
             }
         }
         viewModelScope.launch {
-            qishuiSession.collect { session ->
-                val action = playlistTarget.value as? QishuiSearchPlaylistAction ?: return@collect
-                if (!action.account.stillMatches(session.searchFavoriteAccount())) dismissPlaylistPicker()
+            playlistTarget.map { it as? QishuiSearchPlaylistAction }.distinctUntilChanged().collectLatest { action ->
+                if (action == null) return@collectLatest
+                qishuiSession.collect { session ->
+                    if (!action.account.stillMatches(session.searchFavoriteAccount())) dismissPlaylistPicker()
+                }
             }
         }
         viewModelScope.launch {
@@ -1586,19 +1592,26 @@ internal fun SearchGlassOverlay(
     val panelMotion = rememberGlassPanelMotion(sourceKey = sourceKey,
         openingSpec = if (sourceKey != null) ::searchCardOpeningSpring else null)
     val shellDensity = LocalDensity.current
-    val searchExpansion = if (sourceKey != null) remember(panelMotion, shellDensity.density) {
+    // On Android 12+ both endpoints sample the same live playback glass. Keep one moving
+    // rim and transfer only the ink. Older devices still need their distinct source material.
+    val sharedGlass = android.os.Build.VERSION.SDK_INT >= 31
+    val searchExpansion = if (sourceKey != null) remember(panelMotion, shellDensity.density, sharedGlass) {
         ButtonGlassExpansion(
             progress = { panelMotion.visualProgress }, anchor = { panelMotion.anchor },
             markDrawn = { panelMotion.drawStart.markDrawn() },
             radius = with(shellDensity) { SearchCardCornerRadius.toPx() }, density = shellDensity.density,
             profile = ButtonGlassExpansionProfile.PLAYBACK_BAR, expandedElevationDp = 12f,
             velocity = { panelMotion.visualVelocity }, returnHandoff = panelMotion.sourceReturnHandoff,
-            preserveSourceCorners = true, blendCompleteSource = true,
+            preserveSourceCorners = true, blendCompleteSource = !sharedGlass,
             elasticSearchOutline = true, alignCarrierToOutline = true,
         )
     } else null
-    SideEffect { if (searchExpansion != null) panelMotion.referenceCardMotion = true }
-    var inputBodyPlaced by remember { mutableStateOf(false) }
+    SideEffect {
+        if (searchExpansion != null) {
+            panelMotion.referenceCardMotion = true
+            panelMotion.elasticButtonMotion = true
+        }
+    }
     val closing = panelMotion.closing
     val ordinaryRetiring = searchExpansion != null && panelMotion.closing && panelMotion.canReopen
     val currentOnDismiss by rememberUpdatedState(onDismiss)
@@ -1664,11 +1677,9 @@ internal fun SearchGlassOverlay(
             keyboard?.show()
         }
     }
-    LaunchedEffect(reopenRequest, inputBodyPlaced) {
-        // Parent restores this same field before this effect runs. Keep its query and
-        // the panel's current progress/velocity; reopen cancels the old completion.
-        if (reopenRequest > 0 && !currentReturningToBrowse && !panelMotion.closing &&
-            (searchExpansion == null || inputBodyPlaced)) {
+    LaunchedEffect(reopenRequest) {
+        // The same input remains placed through the return, including its scroll position.
+        if (reopenRequest > 0 && !currentReturningToBrowse && !panelMotion.closing) {
             focusRequester.requestFocus()
             keyboard?.show()
         }
@@ -1760,12 +1771,17 @@ internal fun SearchGlassOverlay(
                 Column(Modifier.fillMaxWidth().then(
                     searchExpansion?.contentModifier(revealContent = false, preserveContentOrigin = true,
                         refractContent = false) ?: Modifier)) {
-                SearchRetiringBody(
-                    enabled = searchExpansion != null,
-                    retiring = { panelMotion.closing && panelMotion.canReopen },
-                    onPlacementChanged = { placed -> if (inputBodyPlaced != placed) inputBodyPlaced = placed },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
+                // An unplaced text field drops its nested display lists, so a single recording
+                // can go blank before the source label arrives. Keep the small field live and
+                // hand its hit region back immediately, independently of the frozen results.
+                val fieldInkLayer = if (sharedGlass && searchExpansion != null) Modifier.graphicsLayer {
+                    val progress = searchExpansion.visualProgress()
+                    val visual = panelMotion.anchor?.visual
+                    alpha = if (visual?.hasRecordedPixels == true && visual.foreground?.hasRecordedPixels == true)
+                        1f - referenceCardSourceIconAlpha(progress) else 1f
+                } else Modifier
+                Box(Modifier.fillMaxWidth().then(fieldInkLayer).then(if (searchExpansion != null)
+                    Modifier.paintOnlyRetiringScene { panelMotion.closing && panelMotion.canReopen } else Modifier)) {
                 if (returningToBrowse && searchExpansion == null) {
                     // Keep the retiring results card in exactly its former layout slot.
                     // The persistent Root lens now owns this field's browsing content/input.
@@ -2008,7 +2024,6 @@ private class SearchBodyRecording(val layer: GraphicsLayer) {
 private fun SearchRetiringBody(
     enabled: Boolean,
     retiring: () -> Boolean,
-    onPlacementChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
@@ -2019,7 +2034,6 @@ private fun SearchRetiringBody(
     val layer = rememberGraphicsLayer()
     val recording = remember(layer) { SearchBodyRecording(layer) }
     val currentRetiring by rememberUpdatedState(retiring)
-    val currentPlacementChanged by rememberUpdatedState(onPlacementChanged)
     Layout(modifier = modifier.drawWithContent {
         val isRetiring = currentRetiring()
         if (!isRetiring) {
@@ -2058,7 +2072,6 @@ private fun SearchRetiringBody(
         layout(constraints.constrainWidth(extent.width), constraints.constrainHeight(extent.height)) {
             val placeInput = live || !recording.capturedForRetire
             if (placeInput) body.place(0, 0)
-            currentPlacementChanged(live)
         }
     }
 }
@@ -2379,6 +2392,7 @@ private fun SearchArtistRow(artist: CatalogArtist, showDivider: Boolean, onClick
             Column(Modifier.weight(1f).padding(start = SearchResultRowMetrics.ArtworkGap, end = 8.dp)) {
                 Text(
                     artist.name,
+                    modifier = Modifier.fillMaxWidth().songMetadataMarquee(iterations = Int.MAX_VALUE),
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -2435,8 +2449,14 @@ private fun SearchCollectionRow(
             ArtworkImage(uri = artworkUri, modifier = Modifier.size(SearchResultRowMetrics.ArtworkSize), cornerRadius = 10.dp,
                 fallbackSeed = itemKey)
             Column(Modifier.weight(1f).padding(start = SearchResultRowMetrics.ArtworkGap, end = 8.dp)) {
-                Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    title,
+                    modifier = Modifier.fillMaxWidth().songMetadataMarquee(iterations = Int.MAX_VALUE),
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp))
             }
@@ -2766,11 +2786,16 @@ private fun SearchSongRow(
             if (hasMenu) {
                 Box {
                     val menuKey = "search-song-actions:${LocalSurfaceOwner.current}:${song.platformRowKey()}"
-                    val source = rememberSurfaceVisual()
-                    val glyph = rememberSurfaceVisual()
-                    SideEffect { source.foreground = glyph }
+                    val source = rememberSurfaceVisual(recordOnDemand = true)
+                    val glyph = rememberSurfaceVisual(recordOnDemand = true)
+                    SideEffect {
+                        source.foreground = glyph
+                        glyph.recordingOwner = source
+                        if (menuExpanded) source.captureArmed = true
+                    }
                     IconButton(onClick = { if (canOpenMenu()) menuExpanded = true }, enabled = !busy && canOpenMenu(),
                         trackSource = false, modifier = Modifier.size(36.dp)
+                            .armSurfaceVisualOnTouch(source)
                             .surfaceControlSource(source, listOf(menuKey), cornerRadius = 18.dp, embeddedIcon = true)) {
                         Box(Modifier.fillMaxSize().recordSurfaceVisual(glyph), contentAlignment = Alignment.Center) {
                             SongRowMoreGlyph(source, contentDescription = "${song.title}更多操作")

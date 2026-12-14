@@ -120,9 +120,10 @@ import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.prefs.AnimationSpeed
 import com.songguomusic.app.data.prefs.AudioDecoderPreference
 import com.songguomusic.app.data.prefs.AudioTransitionMode
-import com.songguomusic.app.data.prefs.AutoMixStyle
 import com.songguomusic.app.data.prefs.DEFAULT_CROSSFADE_DURATION_SECONDS
+import com.songguomusic.app.data.prefs.DEFAULT_FUSION_CACHE_LIMIT_MB
 import com.songguomusic.app.data.prefs.DisplayRefreshRatePreference
+import com.songguomusic.app.data.prefs.FUSION_CACHE_LIMITS_MB
 import com.songguomusic.app.data.prefs.MAX_CROSSFADE_DURATION_SECONDS
 import com.songguomusic.app.data.prefs.MIN_CROSSFADE_DURATION_SECONDS
 import com.songguomusic.app.displayMaxRefreshRateHz
@@ -241,12 +242,11 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { settingsRepository.setCrossfadeDurationSeconds(seconds) }
     }
 
-    internal val autoMixStyle: StateFlow<AutoMixStyle?> = settingsRepository.autoMixStyle
-        .map<AutoMixStyle, AutoMixStyle?> { it }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
+    internal val fusionCacheLimitMb = settingsRepository.fusionCacheLimitMb
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), DEFAULT_FUSION_CACHE_LIMIT_MB)
 
-    internal fun setAutoMixStyle(style: AutoMixStyle) {
-        viewModelScope.launch { settingsRepository.setAutoMixStyle(style) }
+    fun setFusionCacheLimitMb(limitMb: Int) {
+        viewModelScope.launch { settingsRepository.setFusionCacheLimitMb(limitMb) }
     }
 
     val audioFadeEnabled: StateFlow<Boolean> = settingsRepository.audioFadeEnabled
@@ -578,7 +578,7 @@ internal fun SettingsScreen(
                     val transitionDescription = when (selectedTransition) {
                         AudioTransitionMode.OFF -> null
                         AudioTransitionMode.CROSSFADE -> "切歌重叠，暂停与播放渐强渐弱"
-                        AudioTransitionMode.AUTO_MIX -> "智能衔接与对拍，暂停与播放渐强渐弱"
+                        AudioTransitionMode.SMART -> "本地和网易云开播后提前准备下一首的混音，其他情况沿用交叉"
                     }
                     PlaybackChoiceSetting(
                         title = "音乐过渡",
@@ -593,40 +593,36 @@ internal fun SettingsScreen(
                     )
                 }
                 val currentTransition by viewModel.audioTransitionMode.collectAsStateWithLifecycle()
-                when (currentTransition ?: AudioTransitionMode.CROSSFADE) {
-                    AudioTransitionMode.CROSSFADE -> {
-                        settingsSection(selectedCategory, "audio-crossfade-duration", 12.dp) {
-                            val crossfadeSec by viewModel.crossfadeDurationSeconds.collectAsStateWithLifecycle()
-                            PlaybackChoiceSetting(
-                                title = "交叉时长",
-                                tag = "settings_audio_crossfade_duration",
-                                value = crossfadeSec,
-                                options = (MIN_CROSSFADE_DURATION_SECONDS..MAX_CROSSFADE_DURATION_SECONDS).toList(),
-                                label = { "${it} 秒" },
-                                optionId = Int::toString,
-                                enabled = detailEnabled,
-                                onSelect = viewModel::setCrossfadeDurationSeconds,
-                            )
-                        }
+                if ((currentTransition ?: AudioTransitionMode.CROSSFADE) == AudioTransitionMode.CROSSFADE) {
+                    settingsSection(selectedCategory, "audio-crossfade-duration", 12.dp) {
+                        val crossfadeSec by viewModel.crossfadeDurationSeconds.collectAsStateWithLifecycle()
+                        PlaybackChoiceSetting(
+                            title = "交叉时长",
+                            tag = "settings_audio_crossfade_duration",
+                            value = crossfadeSec,
+                            options = (MIN_CROSSFADE_DURATION_SECONDS..MAX_CROSSFADE_DURATION_SECONDS).toList(),
+                            label = { "${it} 秒" },
+                            optionId = Int::toString,
+                            enabled = detailEnabled,
+                            onSelect = viewModel::setCrossfadeDurationSeconds,
+                        )
                     }
-                    AudioTransitionMode.AUTO_MIX -> {
-                        settingsSection(selectedCategory, "audio-automix-style", 12.dp) {
-                            val autoMixStyle by viewModel.autoMixStyle.collectAsStateWithLifecycle()
-                            val selectedStyle = autoMixStyle ?: AutoMixStyle.BALANCED
-                            PlaybackChoiceSetting(
-                                title = "过渡风格",
-                                tag = "settings_audio_automix_style",
-                                value = selectedStyle,
-                                options = AutoMixStyle.entries,
-                                label = { it.label },
-                                optionId = { it.storedValue },
-                                description = selectedStyle.description,
-                                enabled = autoMixStyle != null && detailEnabled,
-                                onSelect = viewModel::setAutoMixStyle,
-                            )
-                        }
+                } else if (currentTransition == AudioTransitionMode.SMART) {
+                    settingsSection(selectedCategory, "fusion-cache-limit", 12.dp) {
+                        val limitMb by viewModel.fusionCacheLimitMb.collectAsStateWithLifecycle()
+                        PlaybackChoiceSetting(
+                            title = "混音缓存上限",
+                            tag = "settings_fusion_cache_limit",
+                            value = limitMb,
+                            options = FUSION_CACHE_LIMITS_MB,
+                            label = { if (it == 0) "关闭" else "$it MB" },
+                            optionId = Int::toString,
+                            description = "只缓存交接片段。关闭后清除缓存，仍可智能混音",
+                            enabled = detailEnabled,
+                            menuWidthDp = 136.dp,
+                            onSelect = viewModel::setFusionCacheLimitMb,
+                        )
                     }
-                    AudioTransitionMode.OFF -> Unit
                 }
                 settingsSection(selectedCategory, "audio-decoder", 12.dp) {
                     val mode by viewModel.audioDecoderPreference.collectAsStateWithLifecycle()
@@ -743,7 +739,7 @@ internal fun SettingsScreen(
                     ListeningCalendarSourceSection(sources, palette, viewModel::setListeningCalendarSourceIncluded)
                 }
             }
-            settingsSection(selectedCategory, "data-backup", 24.dp) {
+            settingsSection(selectedCategory, "data-backup", 0.dp) {
                 dataBackupContent()
             }
             settingsSection(selectedCategory, "version-update", 12.dp) {
@@ -786,7 +782,7 @@ internal fun SettingsScreen(
         } else {
             LiquidGlassDialogFrame(
                 title = category?.title ?: "设置", song = null, glassColor = playbackGlassColor,
-                onDismiss = onDismiss, showBackdropReplay = false,
+                onDismiss = onDismiss,
                 dismissEnabled = true,
                 inputHandoff = inputHandoff,
                 entryHandoff = entryHandoff,
@@ -857,19 +853,33 @@ private fun SettingsTopLevelFrame(
                         val cardBackdrop = remember(cardBackdropLayer) {
                             CoverBackdrop(cardBackdropLayer, allowHalfFilterSampling = true)
                         }
-                        val captureUpdatesSurface = expansion.category == SettingsCategory.UPDATES
+                        var lastBackdropCategory by remember { mutableStateOf<SettingsCategory?>(null) }
+                        SideEffect {
+                            if (expansion.category != null) lastBackdropCategory = expansion.category
+                        }
+                        val backdropCategory = expansion.category
+                            ?: lastBackdropCategory?.takeIf { expansion.progress > 0.001f }
+                        val captureCardSurface = backdropCategory in setOf(
+                            SettingsCategory.DEDICATED_SOURCE_DOWNLOAD,
+                            SettingsCategory.UPDATES,
+                            SettingsCategory.BACKUP,
+                            SettingsCategory.APPEARANCE,
+                            SettingsCategory.PLAYBACK,
+                            SettingsCategory.LISTENING,
+                            SettingsCategory.PLUGINS,
+                        )
                         SettingsReferenceGlassBackground(
                             cardShape,
                             Modifier.matchParentSize()
                                 .settingsCategoryGlassRebound(expansion)
                                 .captureGlassBackdrop(
                                     backdrop = cardBackdrop,
-                                    skipCapture = { !captureUpdatesSurface },
+                                    skipCapture = { !captureCardSurface },
                                 ),
                             preferOpticalOutline = true,
                         )
                         CompositionLocalProvider(
-                            LocalSettingsCardBackdrop provides cardBackdrop.takeIf { captureUpdatesSurface },
+                            LocalSettingsCardBackdrop provides cardBackdrop.takeIf { captureCardSurface },
                         ) {
                             Box(Modifier.fillMaxWidth().clip(cardShape)) { content() }
                         }
@@ -1065,10 +1075,15 @@ internal fun PlaybackSettingSwitch(
 ) {
     val shape = RoundedCornerShape(22.dp)
     val interaction = remember { MutableInteractionSource() }
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val toggleWithFeedback: (Boolean) -> Unit = { next ->
+        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+        onChange(next)
+    }
     Row(
         Modifier.fillMaxWidth().settingsDetailSurface(shape)
             .testTag(tag).toggleable(value = checked, interactionSource = interaction,
-                indication = null, enabled = enabled, role = Role.Switch, onValueChange = onChange)
+                indication = null, enabled = enabled, role = Role.Switch, onValueChange = toggleWithFeedback)
             .padding(horizontal = 18.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1081,14 +1096,13 @@ internal fun PlaybackSettingSwitch(
             }
         }
         Spacer(Modifier.width(10.dp))
-        Switch(checked = checked, enabled = enabled, onCheckedChange = null, interactionSource = interaction,
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = null,
+            interactionSource = interaction,
             settingsStyle = true,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color(0xFFFFFCF7), checkedTrackColor = palette.accent,
-                checkedBorderColor = palette.todayOutline,
-                uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .74f),
-                uncheckedTrackColor = palette.comparisonTrack,
-                uncheckedBorderColor = palette.accentMuted.copy(alpha = .72f),
-            ))
+            onDragToggle = toggleWithFeedback,
+        )
     }
 }

@@ -37,11 +37,13 @@ internal val Context.dataStore: DataStore<Preferences> by preferencesDataStore(n
 internal const val LYRICS_OFFSET_LIMIT_MS = 5_000L
 internal const val MIN_LYRICS_FONT_SIZE_SP = 18f
 internal const val MAX_LYRICS_FONT_SIZE_SP = 30f
-internal const val DEFAULT_NEIGHBOR_PREFETCH_COUNT = 3
+internal const val DEFAULT_NEIGHBOR_PREFETCH_COUNT = 1
 internal const val MAX_NEIGHBOR_PREFETCH_COUNT = 5
 internal const val DEFAULT_CROSSFADE_DURATION_SECONDS = 4
 internal const val MIN_CROSSFADE_DURATION_SECONDS = 1
 internal const val MAX_CROSSFADE_DURATION_SECONDS = 12
+internal const val DEFAULT_FUSION_CACHE_LIMIT_MB = 128
+internal val FUSION_CACHE_LIMITS_MB = listOf(0, 32, 64, 128, 256, 512)
 internal const val ONBOARDING_SKIP_ALL_TOKEN = "*"
 
 internal fun decodeSeenOnboardingScenes(stored: String?): Set<String> =
@@ -63,7 +65,7 @@ internal enum class AudioDecoderPreference(val storedValue: String, val label: S
 internal enum class AudioTransitionMode(val storedValue: String, val label: String) {
     OFF("off", "关闭"),
     CROSSFADE("crossfade", "交叉"),
-    AUTO_MIX("auto_mix", "智能");
+    SMART("smart", "智能");
 
     companion object {
         fun fromStored(value: String?, legacyFadeEnabled: Boolean? = null): AudioTransitionMode =
@@ -72,24 +74,9 @@ internal enum class AudioTransitionMode(val storedValue: String, val label: Stri
     }
 }
 
-internal enum class AutoMixStyle(
-    val storedValue: String,
-    val label: String,
-    val description: String,
-) {
-    NATURAL("natural", "自然", "保留前尾奏意境，柔和衔接"),
-    BALANCED("balanced", "均衡", "兼顾对拍、低频互换与防人声重叠"),
-    DYNAMIC("dynamic", "动感", "收紧前尾奏，强化节奏与扫频");
-
-    companion object {
-        fun fromStored(value: String?): AutoMixStyle =
-            entries.firstOrNull { it.storedValue == value } ?: BALANCED
-    }
-}
-
 internal enum class DisplayRefreshRatePreference(val storedValue: String, val label: String) {
-    FOLLOW_DISPLAY("follow_display", "动态帧率"),
-    LOCKED_HIGH("locked_high", "全程高帧"),
+    FOLLOW_DISPLAY("follow_display", "动态"),
+    LOCKED_HIGH("locked_high", "全高"),
     POWER_SAVING_60("power_saving_60", "节能");
 
     companion object {
@@ -137,7 +124,7 @@ class SettingsRepository internal constructor(
         val AUDIO_FADE_ENABLED = booleanPreferencesKey("audio_fade_enabled_v1")
         val AUDIO_TRANSITION_MODE = stringPreferencesKey("audio_transition_mode_v1")
         val AUDIO_CROSSFADE_DURATION_SEC = intPreferencesKey("audio_crossfade_duration_sec_v1")
-        val AUDIO_AUTO_MIX_STYLE = stringPreferencesKey("audio_auto_mix_style_v1")
+        val FUSION_CACHE_LIMIT_MB = intPreferencesKey("fusion_cache_limit_mb_v1")
         val NEIGHBOR_PREFETCH_COUNT = intPreferencesKey("neighbor_prefetch_count_v1")
         val IMMERSIVE_SHELF_OPEN = booleanPreferencesKey("immersive_shelf_open")
         val SHOW_LYRICS_TRANSLATION = booleanPreferencesKey("show_lyrics_translation")
@@ -172,7 +159,7 @@ class SettingsRepository internal constructor(
             resumeAfterInterruption = it[Keys.RESUME_AFTER_INTERRUPTION] ?: true,
             allowConcurrentPlayback = it[Keys.ALLOW_CONCURRENT_PLAYBACK] ?: false,
         )
-    }
+    }.distinctUntilChanged()
 
     val neighborPrefetchCount: Flow<Int> = store.data.map { preferences ->
         ((preferences.asMap()[Keys.NEIGHBOR_PREFETCH_COUNT] as? Int) ?: DEFAULT_NEIGHBOR_PREFETCH_COUNT)
@@ -257,14 +244,17 @@ class SettingsRepository internal constructor(
         }
     }
 
-    internal val autoMixStyle: Flow<AutoMixStyle> = store.data.map { preferences ->
-        AutoMixStyle.fromStored(preferences.asMap()[Keys.AUDIO_AUTO_MIX_STYLE] as? String)
+    /** 0 仅关闭交接片段缓存，智能过渡仍可实时准备。 */
+    val fusionCacheLimitMb: Flow<Int> = store.data.map { preferences ->
+        (preferences.asMap()[Keys.FUSION_CACHE_LIMIT_MB] as? Int)
+            ?.takeIf { it in FUSION_CACHE_LIMITS_MB } ?: DEFAULT_FUSION_CACHE_LIMIT_MB
     }.catch { error ->
-        if (error is java.io.IOException) emit(AutoMixStyle.BALANCED) else throw error
+        if (error is java.io.IOException) emit(DEFAULT_FUSION_CACHE_LIMIT_MB) else throw error
     }.distinctUntilChanged()
 
-    internal suspend fun setAutoMixStyle(style: AutoMixStyle) {
-        store.edit { it[Keys.AUDIO_AUTO_MIX_STYLE] = style.storedValue }
+    suspend fun setFusionCacheLimitMb(limitMb: Int) {
+        if (limitMb !in FUSION_CACHE_LIMITS_MB) return
+        store.edit { it[Keys.FUSION_CACHE_LIMIT_MB] = limitMb }
     }
 
     val audioFadeEnabled: Flow<Boolean> = audioTransitionMode
@@ -380,7 +370,7 @@ class SettingsRepository internal constructor(
     /** A private filename, never an external URI grant or a playback artwork identity. */
     val homeBackgroundImageName: Flow<String?> = store.data.map { preferences ->
         preferences.asMap()[Keys.HOME_BACKGROUND_IMAGE] as? String
-    }
+    }.distinctUntilChanged()
 
     /** Source, rendered crop and framing are read/written as one preference snapshot. */
     val homeBackgroundSelection: Flow<BackgroundImageSelection> = store.data.map { preferences ->
@@ -393,16 +383,7 @@ class SettingsRepository internal constructor(
                 BackgroundCropRect(it[0], it[1], it[2], it[3]).takeIf(BackgroundCropRect::valid)
             },
         )
-    }
-
-    suspend fun setHomeBackgroundImageName(name: String?) {
-        store.edit { preferences ->
-            if (name == null) preferences.remove(Keys.HOME_BACKGROUND_IMAGE)
-            else preferences[Keys.HOME_BACKGROUND_IMAGE] = name
-            preferences.remove(Keys.HOME_BACKGROUND_SOURCE)
-            preferences.remove(Keys.HOME_BACKGROUND_CROP)
-        }
-    }
+    }.distinctUntilChanged()
 
     suspend fun setHomeBackgroundSelection(imageName: String?, sourceName: String?, crop: BackgroundCropRect?) {
         require(crop == null || crop.valid())
@@ -417,24 +398,21 @@ class SettingsRepository internal constructor(
     }
 
     /** Missing/invalid data stays untouched; only the valid legacy glass document migrates once. */
-    val glassTuningDocument: Flow<GlassTuningDocument> = store.data.map { preferences ->
-        val stored = preferences.asMap()[Keys.GLASS_TUNING_DOCUMENT] as? String
-        val read = GlassConfigJson.decodeStoredWithMigration(stored)
-        if (read.requiresMigrationWrite) {
-            val migrated = GlassConfigJson.encode(read.document)
-            store.edit { current ->
-                // Preserve any explicit user edit which arrived after this snapshot was read.
-                if (current[Keys.GLASS_TUNING_DOCUMENT] == stored) current[Keys.GLASS_TUNING_DOCUMENT] = migrated
+    val glassTuningDocument: Flow<GlassTuningDocument> = store.data
+        .map { preferences -> preferences.asMap()[Keys.GLASS_TUNING_DOCUMENT] as? String }
+        .distinctUntilChanged()
+        .map { stored ->
+            val read = GlassConfigJson.decodeStoredWithMigration(stored)
+            if (read.requiresMigrationWrite) {
+                val migrated = GlassConfigJson.encode(read.document)
+                store.edit { current ->
+                    // Preserve any explicit user edit which arrived after this snapshot was read.
+                    if (current[Keys.GLASS_TUNING_DOCUMENT] == stored) current[Keys.GLASS_TUNING_DOCUMENT] = migrated
+                }
             }
+            read.document
         }
-        read.document
-    }
-
-    suspend fun setGlassTuningDocument(document: GlassTuningDocument) {
-        // Explicit imports retain their values, including original Demo presets, across restarts.
-        val encoded = GlassConfigJson.encode(document.copy(schemaVersion = 2))
-        store.edit { it[Keys.GLASS_TUNING_DOCUMENT] = encoded }
-    }
+        .distinctUntilChanged()
 
     suspend fun setPrivatePlaybackAccountEnabled(enabled: Boolean) {
         store.edit { it[Keys.PRIVATE_PLAYBACK_ACCOUNT] = enabled }
@@ -448,7 +426,7 @@ class SettingsRepository internal constructor(
         store.edit { it[Keys.ALLOW_CONCURRENT_PLAYBACK] = enabled }
     }
 
-    val immersiveShelfOpen: Flow<Boolean> = store.data.map { it[Keys.IMMERSIVE_SHELF_OPEN] ?: true }
+    val immersiveShelfOpen: Flow<Boolean> = store.data.map { it[Keys.IMMERSIVE_SHELF_OPEN] ?: true }.distinctUntilChanged()
 
     suspend fun setImmersiveShelfOpen(open: Boolean) {
         store.edit { it[Keys.IMMERSIVE_SHELF_OPEN] = open }
@@ -456,6 +434,7 @@ class SettingsRepository internal constructor(
 
     val lastUpdateCheckMs: Flow<Long> = store.data
         .map { it[Keys.LAST_UPDATE_CHECK_MS] ?: 0L }
+        .distinctUntilChanged()
 
     suspend fun setLastUpdateCheckMs(timeMs: Long) {
         store.edit { it[Keys.LAST_UPDATE_CHECK_MS] = timeMs }
@@ -470,10 +449,12 @@ class SettingsRepository internal constructor(
     /** 开启后，搜索源选择器只保留已登录的平台；本地音乐不依赖账号，始终可用。 */
     val onlyLoggedInSearchSources: Flow<Boolean> = store.data
         .map { it[Keys.ONLY_LOGGED_IN_SEARCH_SOURCES] ?: false }
+        .distinctUntilChanged()
 
     /** 只改变藏馆展示和计次；不足 45 秒的原始聆听记录始终保留。 */
     val archiveIncludeShortPreviews: Flow<Boolean> = store.data
         .map { it[Keys.ARCHIVE_INCLUDE_SHORT_PREVIEWS] ?: false }
+        .distinctUntilChanged()
 
     suspend fun setArchiveIncludeShortPreviews(enabled: Boolean) {
         store.edit { preferences ->
@@ -516,7 +497,7 @@ class SettingsRepository internal constructor(
             is String -> PlayerMenuMaterialMode.fromStored(stored)
             else -> PlayerMenuMaterialMode.BASIC
         }
-    }
+    }.distinctUntilChanged()
 
     /** 歌词繁体转简体始终启用；旧版本保存的关闭状态不再生效。 */
     val simplifyLyrics: Flow<Boolean> = flowOf(true)
@@ -524,6 +505,7 @@ class SettingsRepository internal constructor(
     /** 歌词页是否展示 Provider 已经随歌词缓存的翻译；切换时不重新请求网络。 */
     val showLyricsTranslation: Flow<Boolean> = store.data
         .map { it[Keys.SHOW_LYRICS_TRANSLATION] ?: true }
+        .distinctUntilChanged()
 
     /** 只影响歌词时间轴，不改变音频播放位置。 */
     val lyricsOffsetMs: Flow<Long> = store.data
@@ -531,16 +513,19 @@ class SettingsRepository internal constructor(
             (it[Keys.LYRICS_OFFSET_MS] ?: 0L)
                 .coerceIn(-LYRICS_OFFSET_LIMIT_MS, LYRICS_OFFSET_LIMIT_MS)
         }
+        .distinctUntilChanged()
 
     val lyricsFontSizeSp: Flow<Float> = store.data
         .map {
             (it[Keys.LYRICS_FONT_SIZE_SP] ?: 26f)
                 .coerceIn(MIN_LYRICS_FONT_SIZE_SP, MAX_LYRICS_FONT_SIZE_SP)
         }
+        .distinctUntilChanged()
 
     /** 播放模式由播放器层解析，旧值或未知值会在播放器层安全回退。 */
     val playModeName: Flow<String> = store.data
         .map { it[Keys.PLAY_MODE] ?: "LIST_LOOP" }
+        .distinctUntilChanged()
 
     /** 各在线平台各自记忆音质偏好，避免切换音源时互相覆盖。 */
     val playbackQualityPreferences: Flow<Map<MusicSource, PlaybackQuality>> = store.data
@@ -568,9 +553,11 @@ class SettingsRepository internal constructor(
                 ),
             )
         }
+        .distinctUntilChanged()
 
     fun playbackQuality(source: MusicSource): Flow<PlaybackQuality> = playbackQualityPreferences
         .map { preferences -> preferences[source] ?: defaultPlaybackQuality(source) }
+        .distinctUntilChanged()
 
     suspend fun setShowLyricsTranslation(enabled: Boolean) {
         store.edit { it[Keys.SHOW_LYRICS_TRANSLATION] = enabled }

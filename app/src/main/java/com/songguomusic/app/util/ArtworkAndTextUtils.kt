@@ -6,7 +6,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
 import coil3.Extras
-import com.github.houbb.opencc4j.util.ZhConverterUtil
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.net.URI
 import java.net.URISyntaxException
 import java.util.Locale
@@ -35,9 +36,10 @@ internal class ArtworkRequestGate {
 
 /** Only the last successfully extracted stage tint, never placeholder or animation frames. */
 internal class LastArtworkTint(context: Context) {
-    private val preferences = context.applicationContext.getSharedPreferences(
-        "last_artwork_tint", Context.MODE_PRIVATE,
-    )
+    private val appContext = context.applicationContext
+    private val preferences by lazy {
+        appContext.getSharedPreferences("last_artwork_tint", Context.MODE_PRIVATE)
+    }
 
     fun read(): Int? = if (preferences.contains("argb")) {
         preferences.getInt("argb", 0).takeIf { (it ushr 24) == 255 }
@@ -52,31 +54,112 @@ internal class LastArtworkTint(context: Context) {
 }
 
 /**
- * 繁简转换的安全封装：
- * opencc4j 在部分环境（资源加载受限）可能初始化失败，此时原样返回，绝不崩溃。
+ * 轻量内置繁简转换（基于 OpenCC TSCharacters / TSPhrases 词表，零第三方依赖）：
+ * 仅在首次遇到歌词转换时懒加载 ~38KB 词表，简体/外文文本零分配直通返回。
  */
 object ZhConv {
+    private const val DICT_RESOURCE = "zh_ts_dict.txt"
+    private const val TABLE_MASK = 8191 // 8192 slots for ~4017 BMP chars (~49% load factor)
 
-    private val available: Boolean by lazy {
-        try {
-            ZhConverterUtil.toSimple("測試")
-            true
-        } catch (_: Throwable) {
-            false
+    private class Dictionary(
+        val charKeys: CharArray,
+        val charValues: Array<String?>,
+        val phrasesByFirst: Map<Char, List<Pair<String, String>>>,
+    ) {
+        fun lookupChar(ch: Char): String? {
+            var slot = (ch.code * 0x9E37) and TABLE_MASK
+            while (true) {
+                val key = charKeys[slot]
+                if (key == '\u0000') return null
+                if (key == ch) return charValues[slot]
+                slot = (slot + 1) and TABLE_MASK
+            }
         }
+    }
+
+    private val dictionary: Dictionary? by lazy { loadDictionary() }
+
+    private fun loadDictionary(): Dictionary? = try {
+        val stream = ZhConv::class.java.classLoader?.getResourceAsStream(DICT_RESOURCE)
+            ?: return null
+        val keys = CharArray(TABLE_MASK + 1)
+        val values = arrayOfNulls<String>(TABLE_MASK + 1)
+        val phrases = HashMap<Char, MutableList<Pair<String, String>>>(192)
+        stream.use { input ->
+            BufferedReader(InputStreamReader(input, Charsets.UTF_8)).useLines { lines ->
+                for (raw in lines) {
+                    val tab = raw.indexOf('\t')
+                    if (tab <= 0 || tab >= raw.lastIndex) continue
+                    val src = raw.substring(0, tab)
+                    val dst = raw.substring(tab + 1)
+                    if (src.length == 1) {
+                        val ch = src[0]
+                        if (ch == '\u0000') continue
+                        var slot = (ch.code * 0x9E37) and TABLE_MASK
+                        while (keys[slot] != '\u0000' && keys[slot] != ch) {
+                            slot = (slot + 1) and TABLE_MASK
+                        }
+                        if (keys[slot] == '\u0000') {
+                            keys[slot] = ch
+                            values[slot] = dst
+                        }
+                    } else {
+                        phrases.getOrPut(src[0]) { ArrayList(4) }.add(src to dst)
+                    }
+                }
+            }
+        }
+        phrases.values.forEach { list -> list.sortByDescending { it.first.length } }
+        Dictionary(keys, values, phrases)
+    } catch (_: Throwable) {
+        null
     }
 
     fun toSimple(text: String): String {
-        if (!available) return text
-        return try {
-            ZhConverterUtil.toSimple(text)
-        } catch (_: Throwable) {
-            text
+        if (text.isEmpty()) return text
+        val dict = dictionary ?: return text
+        var out: StringBuilder? = null
+        var i = 0
+        val len = text.length
+        while (i < len) {
+            val ch = text[i]
+            var matchedSrcLen = 0
+            var matchedDst: String? = null
+            val candidates = dict.phrasesByFirst[ch]
+            if (candidates != null) {
+                for (j in candidates.indices) {
+                    val pair = candidates[j]
+                    val src = pair.first
+                    if (i + src.length <= len && text.startsWith(src, i)) {
+                        matchedSrcLen = src.length
+                        matchedDst = pair.second
+                        break
+                    }
+                }
+            }
+            if (matchedSrcLen > 0) {
+                val dst = matchedDst!!
+                if (out == null && !text.regionMatches(i, dst, 0, dst.length) || out == null && dst.length != matchedSrcLen) {
+                    out = StringBuilder(len).apply { append(text, 0, i) }
+                }
+                out?.append(dst)
+                i += matchedSrcLen
+                continue
+            }
+            val mapped = dict.lookupChar(ch)
+            if (mapped != null) {
+                if (out == null) {
+                    out = StringBuilder(len).apply { append(text, 0, i) }
+                }
+                out.append(mapped)
+            } else {
+                out?.append(ch)
+            }
+            i++
         }
+        return out?.toString() ?: text
     }
 }
-
-internal const val ArtworkDisplaySourceUriParameter = "song.display.sourceUri"
 
 private val squareArtworkParam = Regex("param=([0-9]+)y([0-9]+)")
 
@@ -171,8 +254,6 @@ internal class KeyedRequestLanes<K : Any> {
 
     private val guard = Any()
     private val lanes = mutableMapOf<K, Lane>()
-
-    val activeKeyCount: Int get() = synchronized(guard) { lanes.size }
 
     // Only older, in-flight operations need to observe an invalidation.
     fun invalidate(key: K) {

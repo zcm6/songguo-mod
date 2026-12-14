@@ -146,6 +146,7 @@ class PlatformPlaylistViewModel @Inject constructor(
 ) : ViewModel() {
     private val source = MusicSource.valueOf(checkNotNull(savedStateHandle["source"]))
     private val playlistId: String = checkNotNull(savedStateHandle["playlistId"])
+    internal val playback = PlaylistPlaybackBinding(playerController, "${source.name}:$playlistId")
     internal val publicPlaylist = savedStateHandle.get<Boolean>("fromPlaylistSearch") == true &&
         source in setOf(MusicSource.QQ, MusicSource.QISHUI, MusicSource.BODIAN)
     private val privateQishuiPlaylist = source == MusicSource.QISHUI && !publicPlaylist
@@ -449,7 +450,7 @@ class PlatformPlaylistViewModel @Inject constructor(
                     val rows = songs.value
                     if (rows.getOrNull(index)?.platformRowKey() != rowKey) return@launch
                     if (playerController.playQqQueueSelection(rows, index, playlist.value?.name ?: source.displayName,
-                            playlistKey = "${source.name}:$playlistId", playlistArtworkUrl = playlist.value?.artworkUrl, shuffle = shuffle)) {
+                            playlistKey = playback.key, playlistArtworkUrl = playlist.value?.artworkUrl, shuffle = shuffle)) {
                         notice.value = null
                         onStarted()
                     }
@@ -473,7 +474,7 @@ class PlatformPlaylistViewModel @Inject constructor(
                     startIndex = index,
                     playableCurrent = playable,
                     source = sourceLabel,
-                    playlistKey = "${source.name}:$playlistId",
+                    playlistKey = playback.key,
                     playlistArtworkUrl = playlist.value?.artworkUrl,
                     shuffle = shuffle,
                 )
@@ -975,9 +976,12 @@ fun PlatformPlaylistScreen(
         ?.joinToString("\n") else loadError
     val resolvingIndexState = viewModel.resolvingIndex.collectAsStateWithLifecycle()
     val favoritePlaylist = playlist?.favorite == true
-    val isSongFavorite by key(viewModel, account, favoritePlaylist) {
+    val isSongFavoriteState = key(viewModel, account, favoritePlaylist) {
         remember { viewModel.favoriteLookup(account?.owner, favoritePlaylist) }
             .collectAsStateWithLifecycle(initialValue = { _: Song -> null })
+    }
+    val stableIsSongFavorite = remember(isSongFavoriteState) {
+        { song: Song -> isSongFavoriteState.value(song) }
     }
     val anyResolving by remember(resolvingIndexState) { derivedStateOf { resolvingIndexState.value != null } }
     val writablePlaylists by viewModel.writablePlaylists.collectAsStateWithLifecycle()
@@ -1036,7 +1040,7 @@ fun PlatformPlaylistScreen(
     val accountCanRefresh = viewModel.canRefreshAccount(account)
     val refreshEnabled = accountCanRefresh && (refreshing || !loading && !selection.active && !operationBusy)
     val playAll = com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin {
-        if (viewModel.pageAccount.value === account) viewModel.playAll(onStarted = onOpenCollectionPlayer)
+        if (viewModel.pageAccount.value === account) viewModel.playAll(onStarted = {})
     }
     val shuffle = com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin {
         if (viewModel.pageAccount.value === account) viewModel.playAll(shuffle = true, onStarted = onOpenCollectionPlayer)
@@ -1074,6 +1078,7 @@ fun PlatformPlaylistScreen(
     }
 
     RemotePlaylistDetailScaffold(
+        playback = viewModel.playback,
         hero = hero,
         songs = songs,
         visibleSongs = visibleSongs,
@@ -1160,7 +1165,7 @@ fun PlatformPlaylistScreen(
         },
         loadError = emptyTrackMessage,
         onRetryLoad = viewModel::refresh,
-        isSongFavorite = isSongFavorite,
+        isSongFavorite = stableIsSongFavorite,
         isSongBusy = remember(resolvingIndexState, batchBusyState) {
             { originalIndex: Int, _: Song -> batchBusyState.value || resolvingIndexState.value == originalIndex }
         },
@@ -1171,7 +1176,7 @@ fun PlatformPlaylistScreen(
             }
         },
         onPlayNextSong = { song -> if (viewModel.pageAccount.value === account) viewModel.playNext(song) },
-        onToggleFavoriteSong = { song -> viewModel.toggleFavorite(song, account, isSongFavorite(song)) },
+        onToggleFavoriteSong = { song -> viewModel.toggleFavorite(song, account, isSongFavoriteState.value(song)) },
         onAddSongToPlaylist = { song -> openPicker(listOf(song), batch = false) },
         onRemoveSongFromCurrent = { song -> viewModel.remove(song, account) },
         onReadMissingQqPrice = if (hero?.source == MusicSource.QQ && account?.owner != null) {

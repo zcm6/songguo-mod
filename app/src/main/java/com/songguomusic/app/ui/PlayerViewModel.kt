@@ -26,6 +26,7 @@ import com.songguomusic.app.util.loadArtworkStageTint
 import com.songguomusic.app.util.LastArtworkTint
 import androidx.compose.ui.graphics.toArgb
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.onStart
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -245,8 +246,10 @@ class PlayerViewModel @Inject constructor(
         // Missing metadata / a failed request must not flash the fallback hue between tracks.
         .filter { it.isNotEmpty() }
         .onEach { colors -> withContext(Dispatchers.IO) { lastArtworkTint.save(colors.first().toArgb()) } }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L),
-            lastArtworkTint.read()?.let { listOf(Color(it)) } ?: emptyList())
+        .onStart {
+            withContext(Dispatchers.IO) { lastArtworkTint.read() }?.let { emit(listOf(Color(it))) }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
     fun togglePlay() = controller.togglePlay()
     internal fun toggleMiniPlayback() = controller.toggleMiniPlayback()

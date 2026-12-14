@@ -26,6 +26,9 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInWindow
 import com.songguomusic.app.ui.components.CoverBackdrop
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** Shared by the host and popup windows, without consuming a click or starting navigation. */
 internal class SurfaceSource {
@@ -221,20 +224,32 @@ internal fun rememberSurfaceOpener(expanded: Boolean,
 
 /** A live, visible opener; unlike a pointer history this disappears with its actual UI. */
 @Composable
-internal fun Modifier.surfaceReturnTarget(key: String, enabled: Boolean = true, cornerRadius: Dp = 24.dp,
-    artworkOnly: Boolean = false, artworkUri: Uri? = null): Modifier {
+internal fun Modifier.surfaceReturnTarget(
+    key: String,
+    enabled: Boolean = true,
+    cornerRadius: Dp = 24.dp,
+    artworkOnly: Boolean = false,
+    artworkUri: Uri? = null,
+    recordOnDemand: Boolean = true,
+    recordingOwner: SurfaceVisual? = null,
+    visualOverride: SurfaceVisual? = null,
+): Modifier {
     val source = LocalSurfaceSource.current
     val token = remember { Any() }
     val coordinates = remember { arrayOfNulls<LayoutCoordinates>(1) }
     val radius = with(LocalDensity.current) { cornerRadius.toPx() }
-    val visual = rememberSurfaceVisual()
-    DisposableEffect(source, key, enabled, artworkOnly, artworkUri) {
+    val visual = visualOverride ?: rememberSurfaceVisual(recordOnDemand = recordOnDemand)
+    SideEffect { visual.recordingOwner = recordingOwner }
+    DisposableEffect(source, key, enabled, artworkOnly, artworkUri, visual) {
         if (enabled) source.registerAnchorTarget(token, key) {
+            if (visual.recordOnDemand && !visual.captureArmed) visual.captureArmed = true
             coordinates[0]?.visibleSurfaceAnchor(radius, artworkOnly)?.copy(visual = visual, artworkUri = artworkUri)
         }
         onDispose { source.unregisterReturnTarget(token) }
     }
-    return onGloballyPositioned { coordinates[0] = it }.recordSurfaceVisual(visual)
+    return onGloballyPositioned { coordinates[0] = it }
+        .then(if (recordOnDemand && recordingOwner == null && visualOverride == null) Modifier.armSurfaceVisualOnTouch(visual) else Modifier)
+        .recordSurfaceVisual(visual)
 }
 
 @Composable
@@ -244,7 +259,8 @@ internal fun Modifier.trackSurfaceSource(captureBounds: Boolean = false, cornerR
     val coordinates = remember { arrayOfNulls<LayoutCoordinates>(1) }
     val radius = with(LocalDensity.current) { cornerRadius.toPx() }
     val inset = with(LocalDensity.current) { verticalSurfaceInset.toPx() }
-    val visual = if (captureBounds) rememberSurfaceVisual() else null
+    val visual = if (captureBounds) rememberSurfaceVisual(recordOnDemand = true) else null
+    val disarmScope = if (visual != null) rememberCoroutineScope() else null
 
     fun anchor(coordinates: LayoutCoordinates): SurfaceAnchor? {
         val measured = coordinates.visibleSurfaceAnchor(radius, artworkOnly) ?: return null
@@ -259,11 +275,17 @@ internal fun Modifier.trackSurfaceSource(captureBounds: Boolean = false, cornerR
     }
     return onGloballyPositioned { coordinates[0] = it }.then(
         if (visual == null) Modifier else Modifier.recordSurfaceVisual(visual)
-    ).pointerInput(source, captureBounds, radius, artworkOnly, inset) {
+    ).pointerInput(source, captureBounds, radius, artworkOnly, inset, visual) {
+        var disarmJob: Job? = null
         awaitPointerEventScope {
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
+                val pressedNow = event.changes.any { it.pressed }
                 event.changes.firstOrNull { it.pressed && !it.previousPressed }?.let { change ->
+                    if (visual != null) {
+                        disarmJob?.cancel()
+                        visual.captureArmed = true
+                    }
                     coordinates[0]?.takeIf { it.isAttached }?.let { opener ->
                         val position = change.position
                         if (captureBounds) anchor(opener)?.let { origin ->
@@ -272,6 +294,13 @@ internal fun Modifier.trackSurfaceSource(captureBounds: Boolean = false, cornerR
                             opener.takeIf { it.isAttached && it.boundsInWindow().let { b -> b.width * b.height >= it.size.width * it.size.height * .2f } }
                                 ?.localToScreen(position)
                         }
+                    }
+                }
+                if (visual != null && visual.captureArmed && !pressedNow) {
+                    disarmJob?.cancel()
+                    disarmJob = disarmScope?.launch {
+                        delay(500L)
+                        visual.captureArmed = false
                     }
                 }
             }

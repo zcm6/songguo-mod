@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Sculpted Soft Liquid 3D squircle badge with transparent cut-out backup restore glyph (arrow lifting from archive tray). -->
+    <path
+        android:fillType="evenOdd"
+        android:pathData="M8.5,2.6H15.5C18.76,2.6 21.4,5.24 21.4,8.5V15.5C21.4,18.76 18.76,21.4 15.5,21.4H8.5C5.24,21.4 2.6,18.76 2.6,15.5V8.5C2.6,5.24 5.24,2.6 8.5,2.6ZM12.84,6.08C12.38,5.61 11.62,5.61 11.16,6.08L7.98,9.35C7.53,9.81 7.54,10.55 8,11C8.46,11.45 9.2,11.44 9.65,10.98L10.85,9.75V13.2C10.85,13.84 11.36,14.35 12,14.35C12.64,14.35 13.15,13.84 13.15,13.2V9.75L14.35,10.98C14.8,11.44 15.54,11.45 16,11C16.46,10.55 16.47,9.81 16.02,9.35L12.84,6.08ZM7.75,13.5C8.27,13.5 8.7,13.93 8.7,14.45V16.2C8.7,16.48 8.92,16.7 9.2,16.7H14.8C15.08,16.7 15.3,16.48 15.3,16.2V14.45C15.3,13.93 15.73,13.5 16.25,13.5C16.77,13.5 17.2,13.93 17.2,14.45V16.4C17.2,17.62 16.22,18.6 15,18.6H9C7.78,18.6 6.8,17.62 6.8,16.4V14.45C6.8,13.93 7.23,13.5 7.75,13.5Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="4"
+                android:startY="3"
+                android:endX="20"
+                android:endY="22"
+                android:startColor="#FFFFFFFF"
+                android:centerColor="#FFF6F1E6"
+                android:endColor="#FFB9A99B" />
+        </aapt:attr>
+    </path>
+    <path
+        android:pathData="M5.2,9.2C5.4,6.3 7.2,4.5 10.6,4.2"
+        android:fillColor="#00000000"
+        android:strokeWidth="0.7"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="5"
+                android:startY="4.5"
+                android:endX="10.8"
+                android:endY="8.8"
+                android:startColor="#D9FFFFFF"
+                android:endColor="#00FFFFFF" />
+        </aapt:attr>
+    </path>
+</vector>

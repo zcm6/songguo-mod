@@ -46,11 +46,6 @@ data class PlaylistSongEntity(
     val addedAt: Long,
 )
 
-data class PlaylistSongCount(
-    val playlistId: Long,
-    val songCount: Int,
-)
-
 @Entity(tableName = "recent_plays", indices = [Index("playedAt")])
 data class RecentPlayEntity(
     @PrimaryKey val songId: Long,
@@ -92,9 +87,6 @@ interface PlaylistDao {
     @Query("SELECT * FROM playlist_songs")
     fun observeAllSongs(): Flow<List<PlaylistSongEntity>>
 
-    @Query("SELECT playlistId, COUNT(*) AS songCount FROM playlist_songs GROUP BY playlistId")
-    fun observeSongCounts(): Flow<List<PlaylistSongCount>>
-
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun addSong(entry: PlaylistSongEntity)
 
@@ -106,9 +98,6 @@ interface PlaylistDao {
 interface RecentDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entry: RecentPlayEntity)
-
-    @Query("SELECT * FROM recent_plays ORDER BY playedAt DESC LIMIT 30")
-    fun observeRecent(): Flow<List<RecentPlayEntity>>
 }
 
 @Database(

@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -118,6 +119,18 @@ class MusicArchiveViewModel @Inject constructor(
     private var curveReadJob: Job? = null
     private var curveGeneration = 0L
     private var curveReadScope: ArchiveCurveReadScope? = null
+    private val pageActive = MutableStateFlow(true)
+    private val activeForeground: StateFlow<Boolean> = combine(mainActivityStartState.started, pageActive) { started, active ->
+        started && active
+    }.distinctUntilChanged().stateIn(
+        viewModelScope,
+        kotlinx.coroutines.flow.SharingStarted.Eagerly,
+        mainActivityStartState.started.value && pageActive.value,
+    )
+
+    fun setPageActive(active: Boolean) {
+        pageActive.value = active
+    }
 
     init {
         observeCollection()
@@ -152,7 +165,7 @@ class MusicArchiveViewModel @Inject constructor(
                 refreshJob?.cancel()
                 if (schedule == ArchiveRefreshSchedule.RecordsChanged) {
                     refreshJob = launch {
-                        awaitArchiveRecordRefresh(mainActivityStartState.started)
+                        awaitArchiveRecordRefresh(activeForeground)
                         refresh()
                         refreshCurve(quiet = true)
                     }
@@ -168,6 +181,7 @@ class MusicArchiveViewModel @Inject constructor(
                 val nowMs = System.currentTimeMillis()
                 val nextMidnightMs = LocalDate.now(zone).plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
                 delay((nextMidnightMs - nowMs).coerceAtLeast(1_000L))
+                activeForeground.first { it }
                 val today = LocalDate.now(zone)
                 if (today != mutableState.value.today) {
                     mutableState.update { it.copy(today = today) }

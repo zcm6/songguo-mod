@@ -316,7 +316,7 @@ class ImmersiveViewModel @Inject constructor(
         platformAnalysisScope(MusicSource.KUGOU), platformAnalysisScope(MusicSource.QQ),
         platformAnalysisScope(MusicSource.QISHUI), platformAnalysisScope(MusicSource.BODIAN)) { n, k, q, s, b ->
         analysisAuthorityTracker.update(listOf(n, k, q, s, b))
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(30_000L),
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L),
         com.songguomusic.app.visual.emily.EmilyAnalysisAuthority(
             com.songguomusic.app.visual.emily.EmilyAnalysisAuthority.nextEpoch(), emptySet()))
     /** A confirmed song/clock can outlive the timeline and remain valid while its URL is resolving. */
@@ -362,9 +362,9 @@ class ImmersiveViewModel @Inject constructor(
                     }
                 }
             }
-        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(30_000L), null)
-    val translation = settings.showLyricsTranslation.stateIn(viewModelScope, SharingStarted.WhileSubscribed(60_000L), true)
-    val lyricOffset = settings.lyricsOffsetMs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(60_000L), 0L)
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
+    val translation = settings.showLyricsTranslation.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
+    val lyricOffset = settings.lyricsOffsetMs.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), 0L)
     private val accounts = combine(netease.session, platforms.session(MusicSource.KUGOU),
         platforms.session(MusicSource.QQ), platforms.session(MusicSource.QISHUI),
         platforms.session(MusicSource.BODIAN)) { n, k, q, s, b ->
@@ -401,14 +401,14 @@ class ImmersiveViewModel @Inject constructor(
             localId = FAVORITES_PLAYLIST_ID, source = MusicSource.LOCAL)) + lists.map {
             ImmersivePlaylist("local:${it.id}", it.name, subtitle(it.id, "本地歌单"), localId = it.id, source = MusicSource.LOCAL)
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(30_000L), emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
     private val remoteCatalog = MutableStateFlow<Map<MusicSource, CachedStageCatalog>>(emptyMap())
     private val pluginCatalog = MutableStateFlow<CachedPluginCatalog?>(null)
     private val storedCatalog = combine(accounts, localCatalog, remoteCatalog) { users, localLists, remote ->
         localLists + StageOnlineSources.flatMap { source ->
             remote[source]?.takeIf { it.account == users[source] }?.playlists.orEmpty()
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(30_000L), emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
     val catalog = combine(storedCatalog, pluginCatalog, browsingSelection, plugins.activeSource, mineLayout.playlistOrder) {
             lists, cachedPlugin, selected, livePlugin, order ->
         val visible = when {
@@ -429,9 +429,10 @@ class ImmersiveViewModel @Inject constructor(
     private var detailGeneration = 0L
 
     init {
-        // Restore confirmed repository snapshots while Home is visible. Network refresh stays
-        // tied to the visible shelf; account changes invalidate retained data immediately.
+        // Restore confirmed repository snapshots only once Immersive has been entered,
+        // avoiding unnecessary multi-platform disk reads on Home cold startup.
         viewModelScope.launch {
+            stageVisited.first { it }
             accounts.collectLatest { users ->
                 catalogRestored.value = false
                 remoteCatalog.update { cache -> cache.filter { (source, entry) -> entry.account == users[source] } }
@@ -457,7 +458,7 @@ class ImmersiveViewModel @Inject constructor(
         viewModelScope.launch {
             // The retained background still uses its original real energy response.
             // Emily's independent PCM lease feeds its own unchanged WebAudio DSP.
-            combine(foreground, stageVisited, playing) { visible, visited, running -> visible && visited && running }
+            combine(active, foreground, stageVisited, playing) { a, visible, visited, running -> a && visible && visited && running }
                 .distinctUntilChanged().collect { player.spectrumProcessor.setAnalysisEnabled(it) }
         }
         viewModelScope.launch {
@@ -636,9 +637,9 @@ class ImmersiveViewModel @Inject constructor(
         updateAnalysis()
     }
     private fun updateAnalysis() {
-        // Keep the small PCM observer warm across foreground navigation, never the GPU
-        // loop. Pausing, backgrounding, or disposing the session still stops observation.
-        player.spectrumProcessor.setAnalysisEnabled(foreground.value && stageVisited.value && playing.value)
+        // Only run the PCM observer when Immersive is actively visible and playing;
+        // covering with NowPlaying pauses PCM analysis so DSP offload and normal clock cadence resume.
+        player.spectrumProcessor.setAnalysisEnabled(active.value && foreground.value && stageVisited.value && playing.value)
     }
     fun setShelfOpen(value: Boolean) {
         shelf.value = value

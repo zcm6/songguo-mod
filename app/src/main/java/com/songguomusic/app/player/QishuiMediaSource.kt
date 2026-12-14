@@ -63,5 +63,6 @@ internal fun authorizedQishuiMediaSource(
     val extractors = ExtractorsFactory { arrayOf(AuthorizedAacExtractor()) }
     return ProgressiveMediaSource.Factory(upstream, extractors)
         .setDrmSessionManagerProvider { manager }
+        .setLoadErrorHandlingPolicy(SongLoadErrorHandlingPolicy())
         .createMediaSource(item)
 }

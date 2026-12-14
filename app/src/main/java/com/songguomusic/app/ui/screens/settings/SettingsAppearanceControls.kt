@@ -91,13 +91,15 @@ internal fun rememberAnimationSpeedSettingContent(
     val sourceKey = remember { "settings-animation-speed:" + java.util.UUID.randomUUID() }
     return {
         val ink = MaterialTheme.colorScheme.onSurface
+        val valueStyle = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum")
         Row(
             Modifier.fillMaxWidth().testTag("settings_animation_speed")
-                .padding(horizontal = 18.dp, vertical = 4.dp),
+                .heightIn(min = 52.dp)
+                .padding(start = 18.dp, end = 10.dp, top = 2.dp, bottom = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text("动画速率", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.SemiBold)
+                fontWeight = FontWeight.Medium)
             Box {
                 val visual = rememberSurfaceVisual()
                 SideEffect { visual.foreground = visual }
@@ -121,11 +123,11 @@ internal fun rememberAnimationSpeedSettingContent(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(speed.label, Modifier.testTag("settings_animation_speed_value"),
-                        style = MaterialTheme.typography.bodyMedium, color = ink)
-                    // Share the song-row menu's compact, glyph-only source.
+                        style = valueStyle, color = ink, maxLines = 1, softWrap = false)
+                    // Align trailing chevron and value edge with PlaybackChoiceSetting rows above.
                     Box(
-                        Modifier.size(48.dp)
-                            .surfaceControlSource(visual, listOf(sourceKey), 24.dp, embeddedIcon = true)
+                        Modifier.size(36.dp)
+                            .surfaceControlSource(visual, listOf(sourceKey), 18.dp, embeddedIcon = true)
                             .onGloballyPositioned { anchorTop = with(density) { it.positionInWindow().y.toDp() } },
                         contentAlignment = Alignment.Center,
                     ) {

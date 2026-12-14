@@ -61,6 +61,9 @@ import com.songguomusic.app.ui.glass.LocalGlassComponent
 import com.songguomusic.app.ui.glass.LocalGlassConfiguration
 import com.songguomusic.app.ui.motion.surfaceReturnTarget
 import com.songguomusic.app.ui.theme.SongText as Text
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.io.IOException
 import java.time.LocalDate
@@ -238,23 +241,26 @@ internal fun rememberHomeListeningDays(
     val changeSource = LocalRootListeningCoverReader.current ?: viewModel
     val result = remember(viewModel) { mutableStateOf(HomeListeningDays()) }
     val cache = remember(viewModel) { HomeListeningMonthCache() }
-    LaunchedEffect(viewModel, changeSource, today, readCurve, active) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(viewModel, changeSource, today, readCurve, active, lifecycle) {
         if (!active) return@LaunchedEffect
-        val firstMonth = earliestBrowsableJournalMonth(today)
-        val lastMonth = YearMonth.from(today)
-        val requestedMonths = snapshotFlow {
-            val selection = YearMonth.from(selectedDate.value)
-            val viewport = if (readCurve) curveMonth.value ?: selection else selection
-            if (readCurve) listOf(selection, viewport, viewport.minusMonths(1), viewport.plusMonths(1))
-                .distinct().filter { it in firstMonth..lastMonth }
-            else listOf(selection)
-        }
-        combine(changeSource.changes, requestedMonths) { change, months -> change to months }
-            .collectLatest { (change, months) ->
-                cache.refresh(months, today, change,
-                    read = { first, last -> viewModel.calendarDays(first, last, today, change.filter) },
-                    publish = { result.value = it })
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            val firstMonth = earliestBrowsableJournalMonth(today)
+            val lastMonth = YearMonth.from(today)
+            val requestedMonths = snapshotFlow {
+                val selection = YearMonth.from(selectedDate.value)
+                val viewport = if (readCurve) curveMonth.value ?: selection else selection
+                if (readCurve) listOf(selection, viewport, viewport.minusMonths(1), viewport.plusMonths(1))
+                    .distinct().filter { it in firstMonth..lastMonth }
+                else listOf(selection)
             }
+            combine(changeSource.changes, requestedMonths) { change, months -> change to months }
+                .collectLatest { (change, months) ->
+                    cache.refresh(months, today, change,
+                        read = { first, last -> viewModel.calendarDays(first, last, today, change.filter) },
+                        publish = { result.value = it })
+                }
+        }
     }
     return result
 }
@@ -303,11 +309,14 @@ internal fun HomeListeningWall(
     var filter by remember(changeSource) { mutableStateOf<ListeningWallFilter?>(null) }
     var revision by remember { mutableIntStateOf(0) }
     var coverChange by remember(changeSource, active) { mutableStateOf<ListeningWallChange?>(null) }
-    LaunchedEffect(changeSource, active) {
-        if (active) changeSource.changes.collect {
-            filter = it.filter
-            revision++
-            coverChange = it
+    val wallLifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(changeSource, active, wallLifecycle) {
+        if (active) wallLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            changeSource.changes.collect {
+                filter = it.filter
+                revision++
+                coverChange = it
+            }
         }
     }
     val currentFilter = filter
@@ -315,8 +324,10 @@ internal fun HomeListeningWall(
     var skipDayReplayPrompt by remember(viewModel) { mutableStateOf(false) }
     val handlesReplay = onRequestDayReplay == null
     val replayOpener = if (handlesReplay) HomeWallReplayOpener else ArchiveWallReplayOpener
-    LaunchedEffect(viewModel, active, handlesReplay) {
-        if (active && handlesReplay) viewModel.skipDayReplayPrompt.collect { skipDayReplayPrompt = it }
+    LaunchedEffect(viewModel, active, handlesReplay, wallLifecycle) {
+        if (active && handlesReplay) wallLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            viewModel.skipDayReplayPrompt.collect { skipDayReplayPrompt = it }
+        }
     }
     val currentCoverChange = coverChange
     val coverReads = remember(viewModel, changeSource, currentFilter) { HomeListeningCoverReads() }
@@ -374,7 +385,7 @@ internal fun HomeListeningWall(
         }
     } else remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(28.dp)
-    val animatedPalette = animateListeningCardPalette(palette)
+    val animatedPalette = animateListeningCardPalette(palette, animate = active)
     val openArchive = { onOpenDate(date) }
     val glassSurface = Modifier.tintedGlassCard(
         tintedGlassSurfaceColors(animatedPalette.backgroundColors), animatedPalette.accent,

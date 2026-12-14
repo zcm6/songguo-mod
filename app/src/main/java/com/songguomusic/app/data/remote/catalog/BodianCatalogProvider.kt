@@ -19,6 +19,7 @@ import com.songguomusic.app.data.remote.bodianInt
 import com.songguomusic.app.data.remote.bodianObj
 import com.songguomusic.app.data.remote.bodianText
 import com.songguomusic.app.data.remote.bodianTrackId
+import com.songguomusic.app.data.remote.fetchAllBodianPlaylistSongs
 import com.songguomusic.app.data.remote.isPositiveDigits
 import com.songguomusic.app.data.remote.parseBodianAlbum
 import com.songguomusic.app.data.remote.parseBodianArtist
@@ -160,11 +161,13 @@ class BodianCatalogProvider @Inject internal constructor(
         for (sourceType in candidates) {
             try {
                 val resp = api.get("service/playlist/info/${parsedId.rawId}", mapOf("source" to sourceType.toString()))
-                if (resp.bodianText("name", "title").isNotBlank()) {
+                if (resp.bodianText("name", "title").isBlank()) continue
+                val count = resp.bodianInt("musicCount", "musicCnt", "musicnum", "musicNum", "songCount", "total") ?: 0
+                if (info == null || count > 0) {
                     info = resp
                     matchedSource = sourceType
-                    break
                 }
+                if (count > 0) break
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: BodianApiException) {
@@ -172,28 +175,17 @@ class BodianCatalogProvider @Inject internal constructor(
             }
         }
         val resolvedInfo = info ?: throw CatalogLoadException("波点歌单不存在或暂不可查看")
-        val songs = buildList {
-            for (pn in 1..10) {
-                val page = try {
-                    api.get(
-                        path = "service/playlist/${parsedId.rawId}/musicList",
-                        params = mapOf("pn" to pn.toString(), "rn" to "100", "source" to matchedSource.toString()),
-                    )
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    if (pn == 1) throw error else break
-                }
-                val batch = page.bodianArray("list", "musicList").mapNotNull(::parseBodianSong)
-                if (batch.isEmpty()) break
-                addAll(batch)
-                val total = page.bodianInt("total") ?: 0
-                if ((total > 0 && size >= total) || batch.size < 100 || size >= 500) break
-            }
-        }
+        val loaded = fetchAllBodianPlaylistSongs(
+            api = api,
+            rawId = parsedId.rawId,
+            sourceOrder = candidates,
+            preferredSource = matchedSource,
+            auth = null,
+        )
+        val songs = loaded.songs
         val playlist = parseBodianPlaylist(
             wire = resolvedInfo,
-            forcedSource = if (parsedId.sourceType > 0) parsedId.sourceType else matchedSource,
+            forcedSource = if (parsedId.sourceType > 0) parsedId.sourceType else loaded.effectiveSource,
             publicCatalog = true,
         )?.copy(id = id, trackCount = songs.size)
             ?: throw CatalogLoadException("波点歌单信息解析失败")

@@ -137,6 +137,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.lifecycle.repeatOnLifecycle
 import com.songguomusic.app.R
 import com.songguomusic.app.data.model.MusicSource
@@ -188,6 +189,7 @@ import com.songguomusic.app.ui.components.LocalGlassBackgroundBackdrop
 import com.songguomusic.app.ui.components.LocalPopupCoverBackdrop
 import com.songguomusic.app.ui.motion.LocalPlayerCoverPresentation
 import com.songguomusic.app.ui.motion.immersiveFullControlsAlpha
+import com.songguomusic.app.ui.motion.armSurfaceVisualOnTouch
 import com.songguomusic.app.ui.motion.rememberSurfaceVisual
 import com.songguomusic.app.ui.motion.referenceCardSmoothPhase
 import com.songguomusic.app.ui.motion.surfaceControlSource
@@ -480,12 +482,15 @@ fun NowPlayingScreen(
         0.68f
     }
     val windowFocused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    val lyricsLifecycle = LocalLifecycleOwner.current.lifecycle
+    val lyricsLifecycleState by lyricsLifecycle.currentStateAsState()
     val hasWordTimedLyrics = remember(lyrics) {
         lyrics?.lines?.any { it.words.isNotEmpty() } == true
     }
-    val readLyricFrames = showLyrics && isPlaying && windowFocused && !showCommentsSheet &&
+    val readLyricFrames = showLyrics && isPlaying && windowFocused &&
+        lyricsLifecycleState.isAtLeast(Lifecycle.State.RESUMED) &&
+        !showCommentsSheet && !showTimerSheet && addTarget == null &&
         hasWordTimedLyrics
-    val lyricsLifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(viewModel, readLyricFrames) {
         if (readLyricFrames) {
             viewModel.acquireWordTimedLyricsClock()
@@ -527,19 +532,13 @@ fun NowPlayingScreen(
     val lyricPositionMs = remember(lyricPositionExactMs) {
         { lyricPositionExactMs().toLong() }
     }
-    val currentLyricIndex by remember(lyrics, lyricPositionMs) {
+    val currentLyricIndexState = remember(lyrics, lyricPositionMs) {
         derivedStateOf(structuralEqualityPolicy()) {
             lyrics?.indexAt(lyricPositionMs()) ?: -1
         }
     }
-    val activeLyric = lyrics?.lines?.getOrNull(currentLyricIndex)?.text?.takeIf(String::isNotBlank)
-    val compactLyricText = when {
-        song == null -> ""
-        lyricsLoading -> stringResource(R.string.lyrics_loading)
-        activeLyric != null -> activeLyric
-        lyrics == null -> stringResource(R.string.no_lyrics)
-        else -> "…"
-    }
+    val lyricsLoadingLabel = stringResource(R.string.lyrics_loading)
+    val noLyricsLabel = stringResource(R.string.no_lyrics)
 
     val coverPresentation = LocalPlayerCoverPresentation.current
     val playerPopupBackdrop = LocalPopupCoverBackdrop.current
@@ -605,15 +604,15 @@ fun NowPlayingScreen(
             .onSizeChanged { playerRootHeightPx = it.height }
             .onGloballyPositioned { playerCoordinates[0] = it },
     ) {
-        val artworkSettledOffscreen = upperStage == PlayerUpperStage.ARTWORK &&
-            !upperStageTransition.isRunning &&
-            coverPresentation?.active?.value != true &&
-            homeBackgroundProgress.value <= 0.001f
         Box(
             Modifier
                 .fillMaxSize()
                 .drawWithContent {
                     // Flatten static multi-layer artwork + mirrors + scrims into one GPU texture while settled.
+                    val artworkSettledOffscreen = upperStage == PlayerUpperStage.ARTWORK &&
+                        !upperStageTransition.isRunning &&
+                        coverPresentation?.active?.value != true &&
+                        homeBackgroundProgress.value <= 0.001f
                     val layer = commentsBodyBackdrop?.layer
                     if (layer != null && !layer.isReleased) {
                         val w = size.width
@@ -918,7 +917,7 @@ fun NowPlayingScreen(
                             LyricsStage(
                                 song = song,
                                 document = lyrics,
-                                currentIndex = currentLyricIndex,
+                                currentIndex = currentLyricIndexState.value,
                                 modifier = Modifier.fillMaxSize(),
                                 loading = lyricsLoading,
                                 settingsEnabled = showLyrics,
@@ -946,6 +945,12 @@ fun NowPlayingScreen(
                     else -> {
                         Column(modifier = Modifier.fillMaxSize()) {
                             Spacer(Modifier.weight(1f))
+                            val compactLyricText = when {
+                                song == null -> ""
+                                lyricsLoading -> lyricsLoadingLabel
+                                else -> lyrics?.lines?.getOrNull(currentLyricIndexState.value)?.text?.takeIf(String::isNotBlank)
+                                    ?: if (lyrics == null) noLyricsLabel else "…"
+                            }
                             SongInformationRow(
                                 song = song,
                                 currentLyric = compactLyricText,
@@ -1384,8 +1389,8 @@ internal fun SongInformationRow(
                     }
                 }
                 if (showInlineActions && song?.supportsSongComments() == true) {
-                    val commentVisual = rememberSurfaceVisual(commentGlyph = true)
-                    IconButton(onClick = onOpenComments, modifier = Modifier.size(48.dp), trackSource = false) {
+                    val commentVisual = rememberSurfaceVisual(commentGlyph = true, recordOnDemand = true)
+                    IconButton(onClick = onOpenComments, modifier = Modifier.size(48.dp).armSurfaceVisualOnTouch(commentVisual), trackSource = false) {
                         Box(Modifier.size(PlayerControlGlyphSize).alignToPlayerEndEdge()) {
                             val glyphModifier = Modifier.surfaceControlSource(
                                 commentVisual,
@@ -1598,7 +1603,7 @@ private fun BottomPlayerToolbar(
                         color = toolbarInk.copy(alpha = 0.76f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false).testTag("player_toolbar_queue_title"),
+                        modifier = Modifier.weight(1f, fill = false).songMetadataMarquee().testTag("player_toolbar_queue_title"),
                     )
                 }
             }
@@ -1635,8 +1640,11 @@ internal fun PlayerMoreAction(
         val moreReturnKey = remember(owner, compact, startAligned, openPlayerAction) {
             owner?.let { "player-more:$it:$compact:$startAligned:$openPlayerAction" }
         }
-        val moreVisual = if (moreReturnKey != null) rememberSurfaceVisual() else null
-        SideEffect { moreVisual?.foreground = moreVisual }
+        val moreVisual = if (moreReturnKey != null) rememberSurfaceVisual(recordOnDemand = true) else null
+        SideEffect {
+            moreVisual?.foreground = moreVisual
+            if (menuOpen) moreVisual?.captureArmed = true
+        }
         val glyphSize = if (compact) 22.dp else PlayerControlGlyphSize
         val slotSize = if (compact) 36.dp else PlayerEdgeActionSlotSize
         val timerKey = "sleep-timer"
@@ -1650,8 +1658,10 @@ internal fun PlayerMoreAction(
             IconButton(
                 onClick = { onMenuChange(true) },
                 trackSource = moreVisual == null,
-                modifier = Modifier.fillMaxSize().then(if (compact && moreVisual != null && moreReturnKey != null)
-                    Modifier.surfaceControlSource(moreVisual, listOf(moreReturnKey), 24.dp, embeddedIcon = true) else Modifier),
+                modifier = Modifier.fillMaxSize()
+                    .then(if (moreVisual != null) Modifier.armSurfaceVisualOnTouch(moreVisual) else Modifier)
+                    .then(if (compact && moreVisual != null && moreReturnKey != null)
+                        Modifier.surfaceControlSource(moreVisual, listOf(moreReturnKey), 24.dp, embeddedIcon = true) else Modifier),
             ) {
                 val modifier = Modifier.size(glyphSize)
                     .then(if (compact) Modifier else if (startAligned) Modifier.alignToPlayerStartEdge() else Modifier.alignToPlayerEndEdge())
@@ -1759,7 +1769,7 @@ internal fun PlayerMoreAction(
 
 @Composable
 private fun LiveNowPlayingSeekArea(position: State<Long>, durationMs: Long, onSeek: (Long) -> Unit) {
-    SeekArea(positionMs = position.value, durationMs = durationMs, onSeek = onSeek)
+    SeekArea(positionProvider = { position.value }, durationMs = durationMs, onSeek = onSeek)
 }
 
 @Composable
@@ -1769,39 +1779,52 @@ internal fun SeekArea(
     onSeek: (Long) -> Unit,
     compact: Boolean = false,
 ) {
+    val latestPosition by rememberUpdatedState(positionMs)
+    SeekArea(positionProvider = { latestPosition }, durationMs = durationMs, onSeek = onSeek, compact = compact)
+}
+
+@Composable
+private fun SeekArea(
+    positionProvider: () -> Long,
+    durationMs: Long,
+    onSeek: (Long) -> Unit,
+    compact: Boolean = false,
+) {
     val timeInk = demoGlassForegroundColor(Color.White)
     var isDragging by remember { mutableStateOf(false) }
     var dragValue by remember { mutableFloatStateOf(0f) }
     val durationKnown = durationMs > 0L
     val maxValue = durationMs.coerceAtLeast(1L).toFloat()
-    // The nonzero slider denominator is only a numerical guard. During a source
-    // rebuild, an unknown duration must never turn the retained position into 100%.
-    val shown = if (isDragging && durationKnown) dragValue.coerceIn(0f, maxValue)
-        else if (durationKnown) positionMs.toFloat().coerceIn(0f, maxValue)
-        else positionMs.coerceAtLeast(0L).toFloat()
-    val progressValue = if (durationKnown) shown else 0f
-    val remainingMs = if (durationKnown) (durationMs - shown.toLong()).coerceAtLeast(0L) else 0L
+    val latestPositionProvider by rememberUpdatedState(positionProvider)
+    val shownProvider = remember(durationKnown, maxValue) {
+        {
+            if (isDragging && durationKnown) dragValue.coerceIn(0f, maxValue)
+            else if (durationKnown) latestPositionProvider().toFloat().coerceIn(0f, maxValue)
+            else latestPositionProvider().coerceAtLeast(0L).toFloat()
+        }
+    }
+    val progressValueProvider = remember(durationKnown, shownProvider) {
+        { if (durationKnown) shownProvider() else 0f }
+    }
     val timeColor = timeInk.copy(alpha = if (isDragging) 0.84f else 0.64f)
     val timeStyle = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum")
 
     if (compact) {
         Row(Modifier.fillMaxWidth().height(24.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(formatTime(shown.toLong()), color = timeColor, fontSize = 10.sp, maxLines = 1,
-                style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"))
-            AppleMusicProgressBar(progressValue, maxValue, isDragging,
+            SeekElapsedLabel(shownProvider, timeColor, fontSize = 10.sp)
+            AppleMusicProgressBar(progressValueProvider, maxValue, isDragging,
                 onDragStart = { if (durationKnown) isDragging = true }, onValueChange = { if (durationKnown) dragValue = it },
                 onCommit = { if (durationKnown) onSeek(dragValue.toLong()); isDragging = false },
                 onCancel = { isDragging = false },
                 modifier = Modifier.weight(1f).padding(horizontal = 8.dp))
-            Text("-${formatTime(remainingMs)}", color = timeColor, fontSize = 10.sp, maxLines = 1,
-                style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"))
+            SeekRemainingLabel(shownProvider, durationMs, durationKnown, timeColor, fontSize = 10.sp)
         }
         return
     }
 
     Column {
         AppleMusicProgressBar(
-            value = progressValue,
+            valueProvider = progressValueProvider,
             max = maxValue,
             isDragging = isDragging,
             onDragStart = { if (durationKnown) isDragging = true },
@@ -1814,25 +1837,57 @@ internal fun SeekArea(
             modifier = Modifier.fillMaxWidth(),
         )
         Row(Modifier.fillMaxWidth()) {
-            Text(
-                text = formatTime(shown.toLong()),
-                style = timeStyle,
-                color = timeColor,
-            )
+            SeekElapsedLabel(shownProvider, timeColor, style = timeStyle)
             Spacer(Modifier.weight(1f))
-            Text(
-                text = "-${formatTime(remainingMs)}",
-                style = timeStyle,
-                color = timeColor,
-            )
+            SeekRemainingLabel(shownProvider, durationMs, durationKnown, timeColor, style = timeStyle)
         }
     }
+}
+
+@Composable
+private fun SeekElapsedLabel(
+    shownProvider: () -> Float,
+    color: Color,
+    style: androidx.compose.ui.text.TextStyle = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+    fontSize: androidx.compose.ui.unit.TextUnit = androidx.compose.ui.unit.TextUnit.Unspecified,
+) {
+    val shownSec by remember(shownProvider) { derivedStateOf { (shownProvider().toLong().coerceAtLeast(0L)) / 1000L } }
+    Text(
+        text = formatTime(shownSec * 1000L),
+        style = style,
+        color = color,
+        fontSize = fontSize,
+        maxLines = 1,
+    )
+}
+
+@Composable
+private fun SeekRemainingLabel(
+    shownProvider: () -> Float,
+    durationMs: Long,
+    durationKnown: Boolean,
+    color: Color,
+    style: androidx.compose.ui.text.TextStyle = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+    fontSize: androidx.compose.ui.unit.TextUnit = androidx.compose.ui.unit.TextUnit.Unspecified,
+) {
+    val remSec by remember(shownProvider, durationMs, durationKnown) {
+        derivedStateOf {
+            if (!durationKnown) 0L else ((durationMs - shownProvider().toLong()).coerceAtLeast(0L)) / 1000L
+        }
+    }
+    Text(
+        text = "-${formatTime(remSec * 1000L)}",
+        style = style,
+        color = color,
+        fontSize = fontSize,
+        maxLines = 1,
+    )
 }
 
 /** Contact lifts the handle; the existing drag detector owns progress and commits. */
 @Composable
 private fun AppleMusicProgressBar(
-    value: Float,
+    valueProvider: () -> Float,
     max: Float,
     isDragging: Boolean,
     onDragStart: () -> Unit,
@@ -1846,7 +1901,7 @@ private fun AppleMusicProgressBar(
     val materialMode = LocalLiquidGlassMaterialMode.current
     val haptic = LocalHapticFeedback.current
     val safeMax = max.coerceAtLeast(1f)
-    val fraction = (value / safeMax).coerceIn(0f, 1f)
+    val latestValueProvider by rememberUpdatedState(valueProvider)
     val motion = LocalSongMotion.current
     var isTouched by remember { mutableStateOf(false) }
     val lifted = isTouched || isDragging
@@ -1905,7 +1960,7 @@ private fun AppleMusicProgressBar(
             .onSizeChanged { slotWidth = it.width }
             .semantics {
                 contentDescription = "播放进度"
-                progressBarRangeInfo = androidx.compose.ui.semantics.ProgressBarRangeInfo(value.coerceIn(0f, safeMax), 0f..safeMax)
+                progressBarRangeInfo = androidx.compose.ui.semantics.ProgressBarRangeInfo(latestValueProvider().coerceIn(0f, safeMax), 0f..safeMax)
                 setProgress { next -> startDrag(); changeValue(next.coerceIn(0f, safeMax)); commit(); true }
             }
             .pointerInput(safeMax) {
@@ -2018,6 +2073,7 @@ private fun AppleMusicProgressBar(
         val progressBrushCache = remember { PlaybackProgressBrushCache() }
         val fallbackLensCache = remember { SeekHandleLensBrushCache() }
         Canvas(Modifier.fillMaxWidth().height(28.dp)) {
+            val fraction = (latestValueProvider() / safeMax).coerceIn(0f, 1f)
             val lift = handle.value.coerceIn(0f, 1.15f)
             val trackHeight = (5f + 3.5f * lift.coerceIn(0f, 1f)).dp.toPx()
             drawPlaybackProgress(fraction, progressHue, trackHeight, foregroundInk = progressInk, cache = progressBrushCache)
@@ -2124,6 +2180,7 @@ private fun AppleMusicProgressBar(
                                 val sx = (0.38f + 0.62f * lift) * (1f + velStretch - edgeSquish)
                                 val sy = (0.34f + 0.66f * lift) / kotlin.math.sqrt(1f + velStretch) * (1f + edgeSquish * 0.65f)
                                 val effectiveHalf = (baseLensWidthPx * sx * 0.5f).coerceAtMost(slotWidth * 0.5f)
+                                val fraction = (latestValueProvider() / safeMax).coerceIn(0f, 1f)
                                 val centerX = (slotWidth * fraction).coerceIn(
                                     effectiveHalf,
                                     (slotWidth - effectiveHalf).coerceAtLeast(effectiveHalf),

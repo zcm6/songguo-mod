@@ -358,7 +358,8 @@ internal fun <T, K : Any> ReorderableLazyColumn(
                         ChildOverscrollLazyScope(this, childOverscrollFactory)
                     with(itemScope) {
                         header()
-                        itemsIndexed(shownItems, key = { index, _ -> shownKeys[index] }) { index, item ->
+                        itemsIndexed(shownItems, key = { index, _ -> shownKeys[index] },
+                            contentType = { _, _ -> "reorderable_item" }) { index, item ->
                             val held = showLift && session?.let { shownKeys[index] == it.keys[it.from] } == true
                             Box(Modifier.fillMaxWidth().animateItem(
                                 fadeInSpec = null,

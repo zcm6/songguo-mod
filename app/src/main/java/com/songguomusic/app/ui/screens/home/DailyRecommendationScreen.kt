@@ -4,6 +4,8 @@ import com.songguomusic.app.ui.components.AppNoticeCenter
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterExitState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -14,6 +16,10 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.windowInsetsPadding
+import com.songguomusic.app.ui.components.CoverBackdrop
+import com.songguomusic.app.ui.components.chrome.ChromeBackdropHandoff
+import com.songguomusic.app.ui.components.LocalGlassDarkInk
 import com.songguomusic.app.ui.components.LocalGlassBackgroundBackdrop
 import com.songguomusic.app.ui.components.LocalCoverBackdrop
 import com.songguomusic.app.ui.components.LocalPopupCoverBackdrop
@@ -33,13 +39,16 @@ import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import com.songguomusic.app.ui.theme.SongText as Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -80,6 +89,8 @@ import com.songguomusic.app.data.remote.RemotePlaylist
 import com.songguomusic.app.data.remote.hasFreshNeteaseQualityCatalog
 import com.songguomusic.app.data.remote.withNeteaseAvailabilityFrom
 import com.songguomusic.app.player.PlayerController
+import com.songguomusic.app.player.playbackResolutionFailureNotice
+import com.songguomusic.app.player.queuePlaybackUnavailableReason
 import com.songguomusic.app.player.resolvedQueueSong
 import com.songguomusic.app.player.collectionPlaybackStartIndex
 import com.songguomusic.app.ui.components.AccountPlaylistSongRow
@@ -135,10 +146,40 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 enum class NeteaseRecommendationCollection(val title: String) {
     DAILY("每日推荐"),
     RADAR("私人雷达"),
+}
+
+private val dailyRecommendationSources = setOf(
+    MusicSource.NETEASE, MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN,
+)
+
+private const val DailyPageEnterMs = 220
+private const val DailyPageExitMs = 160
+private class DailyHeaderSource(val backdrop: CoverBackdrop, val alpha: State<Float>)
+
+internal fun supportsDailyShelf(source: MusicSource, collection: NeteaseRecommendationCollection) =
+    collection == NeteaseRecommendationCollection.DAILY && source in dailyRecommendationSources
+
+internal fun recommendationPlayerScope(source: MusicSource, collection: NeteaseRecommendationCollection) =
+    if (source == MusicSource.NETEASE) "recommendation:${source.name}:${collection.name}"
+    else "recommendation:${source.name}"
+
+// Same policy as AccountPlaylistSongRow. QQ and Qishui verify the active account at playback.
+internal fun Song.dailyUnavailableReason() = platformData["unplayable_reason"]
+    ?.takeUnless { source == MusicSource.QQ || source == MusicSource.QISHUI }
+
+/** Only for a replaced list or an interrupted landing. A normal tap owns its own spring. */
+internal fun restoredDailyShelfPosition(songs: List<Song>, position: Float, inspected: String?): Float {
+    val bounded = clampDailyCoverShelfPosition(position, songs.size)
+    if (inspected == null) return bounded
+    val selected = bounded.roundToInt()
+    if (songs.getOrNull(selected)?.stableKey == inspected) return selected.toFloat()
+    val index = songs.indexOfFirst { it.stableKey == inspected }
+    return if (index >= 0) index.toFloat() else bounded
 }
 
 /** Freeze real songs and their owner before a picker or a sequential account mutation. */
@@ -164,8 +205,7 @@ class DailyRecommendationViewModel @Inject constructor(
     val collection: NeteaseRecommendationCollection = if (source == MusicSource.NETEASE) runCatching {
         NeteaseRecommendationCollection.valueOf(savedStateHandle.get<String>("collection").orEmpty())
     }.getOrDefault(NeteaseRecommendationCollection.DAILY) else NeteaseRecommendationCollection.DAILY
-    val supportsBatchActions: Boolean = source == MusicSource.NETEASE ||
-        source == MusicSource.QQ || source == MusicSource.KUGOU || source == MusicSource.QISHUI || source == MusicSource.BODIAN
+    val supportsBatchActions: Boolean = source in dailyRecommendationSources
     private val initialNeteaseAccountId: String? = if (source == MusicSource.NETEASE) {
         neteaseAccountRepository.peekActiveAccountId()
     } else null
@@ -330,12 +370,18 @@ class DailyRecommendationViewModel @Inject constructor(
     fun playAll(displayed: List<Song>, displayedOwner: String?, onStarted: () -> Unit) {
         val count = if (source == MusicSource.QQ) displayed.size else songs.value.size
         val index = collectionPlaybackStartIndex(count, playerController.playMode.value) ?: return
-        play(index, displayed, displayedOwner, onStarted)
+        play(index, displayed, displayedOwner, onStarted = onStarted)
     }
 
-    fun play(index: Int, displayed: List<Song>, displayedOwner: String?, onStarted: () -> Unit) {
+    fun play(index: Int, displayed: List<Song>, displayedOwner: String?,
+        fromCd: Boolean = false, onStarted: () -> Unit) {
+        if (fromCd && (displayedOwner != accountId.value || displayed.getOrNull(index)?.stableKey !=
+                songs.value.getOrNull(index)?.stableKey)) {
+            AppNoticeCenter.post("每日推荐已更新，请重新点选歌曲", failure = true)
+            return
+        }
         if (source != MusicSource.QQ) {
-            playResolved(index, false, onStarted)
+            playResolved(index, fromCd, onStarted)
             return
         }
         val selected = displayed.getOrNull(index) ?: return
@@ -348,13 +394,13 @@ class DailyRecommendationViewModel @Inject constructor(
             }
             if (!playerController.isHistoryPlaybackGuardCurrent(guard)) return@launchSingle
             if (playerController.playQqQueueSelection(displayed, index, "${source.displayName} · $DAILY_RECOMMENDATION_TITLE")) {
+                if (fromCd) {
+                    if (!awaitCdPlayback(selected.stableKey)) return@launchSingle
+                    checkBatchOwner(owner)
+                }
                 onStarted()
             } else AppNoticeCenter.post("未能选中这首 QQ 音乐，请重试", failure = true)
         }
-    }
-
-    fun playFromCd(index: Int, onPlaying: () -> Unit) {
-        playResolved(index, true, onPlaying)
     }
 
     private fun playResolved(index: Int, confirmPlaying: Boolean, onStarted: () -> Unit) {
@@ -369,14 +415,14 @@ class DailyRecommendationViewModel @Inject constructor(
             val playable = resolution.song
             if (!playerController.isHistoryPlaybackGuardCurrent(guard)) return@launchSingle
             if (playable == null) {
-                notice.value = resolution.message ?: "这首歌暂时无法播放"
+                postResolutionResult(resolution, "这首歌暂时无法播放")
             } else {
                 val listName = if (source == MusicSource.NETEASE) collection.title else "每日推荐"
                 if (!playerController.playOnlineQueue(snapshot, index, playable, "${source.displayName}$listName")) {
-                    notice.value = "歌曲信息已变化，请重试"
+                    AppNoticeCenter.post(queuePlaybackUnavailableReason(selected) ?: "歌曲信息已变化，请重试", failure = true)
                     return@launchSingle
                 }
-                resolution.message?.let { notice.value = it }
+                resolution.message?.let { AppNoticeCenter.post(it) }
                 if (confirmPlaying && !awaitCdPlayback(selected.stableKey)) return@launchSingle
                 checkBatchOwner(owner)
                 onStarted()
@@ -384,8 +430,22 @@ class DailyRecommendationViewModel @Inject constructor(
         }
     }
 
+    private fun postResolutionResult(resolution: RemoteMusicRepository.PlaybackResolution, fallback: String) {
+        val failure = playbackResolutionFailureNotice(resolution.message, resolution.externalStarted, fallback)
+        if (failure != null) AppNoticeCenter.post(failure, failure = true)
+        else resolution.message?.let { AppNoticeCenter.post(it) }
+    }
+
+    // Bound only the UI observation. Timeout releases the listener and button reservation,
+    // leaving playback, queue resolution and audio focus entirely with PlayerController.
+    private suspend fun awaitCdPlayback(songKey: String): Boolean = withTimeoutOrNull(30_000L) {
+        // QQ accepts its logical queue before the media item reaches the real engine.
+        if (source == MusicSource.QQ) playerController.onlineTransitionPending.first { !it }
+        observeCdPlayback(songKey)
+    } ?: false
+
     /** Confirm this media item on the real engine, independently of the smoothed UI play flag. */
-    private suspend fun awaitCdPlayback(songKey: String): Boolean = callbackFlow {
+    private suspend fun observeCdPlayback(songKey: String): Boolean = callbackFlow {
         val active = playerController.player
         fun publish() {
             when {
@@ -403,7 +463,10 @@ class DailyRecommendationViewModel @Inject constructor(
     }.first()
 
     fun playNext(song: Song) {
-        if (song.source != MusicSource.QQ && song.platformData["unplayable_reason"] != null) return
+        song.dailyUnavailableReason()?.let {
+            AppNoticeCenter.post(it, failure = true)
+            return
+        }
         val guard = playerController.captureHistoryPlaybackGuard()
         launchSingle(song) { owner ->
             val resolution = resolvePlayback(song, owner)
@@ -413,8 +476,7 @@ class DailyRecommendationViewModel @Inject constructor(
             resolution.song?.let { resolved ->
                 val next = resolvedQueueSong(song, resolved) ?: error("歌曲信息已变化，请重新选择")
                 playerController.playNext(next)
-                notice.value = "《${song.title}》已设为下一首"
-            } ?: run { notice.value = resolution.message ?: "当前歌曲暂时无法播放" }
+            } ?: postResolutionResult(resolution, "当前歌曲暂时无法播放")
         }
     }
 
@@ -780,8 +842,8 @@ fun DailyRecommendationScreen(
     }
     val toggleFavorite: (Song) -> Unit = { song -> viewModel.toggleFavorite(song, favorites) }
     val batchAvailable = viewModel.supportsBatchActions
-    val coverShelfEnabled = viewModel.source == MusicSource.NETEASE &&
-        viewModel.collection == NeteaseRecommendationCollection.DAILY
+    val coverShelfEnabled = supportsDailyShelf(viewModel.source, viewModel.collection)
+    val playerListScope = recommendationPlayerScope(viewModel.source, viewModel.collection)
     val shelfPosition = rememberSaveable(accountId) { mutableFloatStateOf(0f) }
     var openedCdSongKey by rememberSaveable(accountId) { mutableStateOf<String?>(null) }
     var inspectedCdSongKey by rememberSaveable(accountId) { mutableStateOf<String?>(null) }
@@ -838,7 +900,7 @@ fun DailyRecommendationScreen(
     }
     val visibleSongs = remember(songs) { songs.mapIndexed { index, song -> index to song } }
     val playAll = com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin {
-        viewModel.playAll(songs, accountId, onOpenPlayer)
+        viewModel.playAll(songs, accountId, onStarted = {})
     }
     val leaveSelection = {
         // Read no last-composed busy flag: a just-started job must also accept this Back.
@@ -851,7 +913,13 @@ fun DailyRecommendationScreen(
         focusManager.clearFocus()
         cdMoreExpanded = false
     }
-    LaunchedEffect(songs) { shelfPosition.floatValue = clampDailyCoverShelfPosition(shelfPosition.floatValue, songs.size) }
+    LaunchedEffect(songs, accountId, shelfAvailable) {
+        if (!shelfAvailable) return@LaunchedEffect
+        // A refresh can reorder the inspected record while the list hides the rack.
+        shelfPosition.floatValue = restoredDailyShelfPosition(songs, shelfPosition.floatValue, inspectedCdSongKey)
+        if (inspectedCdSongKey != null && songs.none { it.stableKey == inspectedCdSongKey }) inspectedCdSongKey = null
+        if (openedCdSongKey != null && songs.none { it.stableKey == openedCdSongKey }) openedCdSongKey = null
+    }
     val canWarmPlaybackTransport = viewModel.source == MusicSource.NETEASE && loggedIn && songs.isNotEmpty()
     LaunchedEffect(viewModel, accountId, canWarmPlaybackTransport) {
         if (canWarmPlaybackTransport && !accountId.isNullOrBlank()) {
@@ -860,22 +928,32 @@ fun DailyRecommendationScreen(
         }
     }
 
-    val pageContent: @Composable (Boolean, Boolean, () -> Float) -> Unit = { displayShelf, ownsInput, swipeProgress ->
+    val shelfBackground = remember(viewModel, accountId) { mutableStateOf<DailyHeaderSource?>(null) }
+    val listBackground = remember(viewModel, accountId) { mutableStateOf<DailyHeaderSource?>(null) }
+    val pageContent: @Composable (Boolean, Boolean, State<Float>?, () -> Float) -> Unit = { displayShelf, ownsInput, exposure, swipeProgress ->
+        if (shelfAvailable && exposure != null) {
+            // Input changes hands immediately. Keep each artwork producer for its full
+            // visible lifetime so the header can still sample the outgoing page.
+            val slot = if (displayShelf) shelfBackground else listBackground
+            val background = LocalGlassBackgroundBackdrop.current
+            if (background != null) DisposableEffect(background, slot, exposure) {
+                val entry = DailyHeaderSource(background, exposure)
+                slot.value = entry
+                onDispose { if (slot.value === entry) slot.value = null }
+            }
+        }
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = Color.Transparent,
             contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
         ) { padding ->
             Column(Modifier.fillMaxSize().padding(padding)) {
-                if (displayShelf) DailyShelfHeader(
-                    refreshEnabled = !loading && !batchBusy,
-                    onRefresh = viewModel::refresh,
-                ) else DailyRecommendationHeader(
+                if (shelfAvailable) Spacer(Modifier.height(RecommendationHeaderHeight))
+                else DailyRecommendationHeader(
                     source = viewModel.source,
                     collection = viewModel.collection,
-                    refreshEnabled = loggedIn && !loading && !batchBusy,
+                    refreshEnabled = refreshAvailable && !loading,
                     onRefresh = viewModel::refresh,
-                    onReturnToShelf = if (shelfAvailable && !selection.active) ({ showSongList = false }) else null,
                 )
     
                 if (!displayShelf) Box(Modifier.fillMaxWidth().playlistWallHeaderCollapseSpace(LocalPlaylistHeaderCollapse.current))
@@ -922,6 +1000,7 @@ fun DailyRecommendationScreen(
                     }
                     displayShelf -> DailyCoverShelf(
                         songs = songs,
+                        badgeSongs = badgeSongs,
                         rendererOwnerKey = "${viewModel.source.name}:${viewModel.collection.name}:${accountId.orEmpty()}",
                         positionState = shelfPosition,
                         openedSongKey = openedCdSongKey,
@@ -936,7 +1015,7 @@ fun DailyRecommendationScreen(
                             val requestedSong = songs.getOrNull(index)
                             if (requestedSong != null) {
                                 inspectedCdSongKey = requestedSong.stableKey
-                                viewModel.playFromCd(index) {
+                                viewModel.play(index, songs, accountId, fromCd = true) {
                                     openedCdSongKey = requestedSong.stableKey
                                 }
                             }
@@ -954,9 +1033,7 @@ fun DailyRecommendationScreen(
                         RecommendationSongList(
                             songs = songs,
                             badgeSongs = badgeSongs,
-                            playerListScope = if (viewModel.source == MusicSource.NETEASE)
-                                "recommendation:${viewModel.source.name}:${viewModel.collection.name}"
-                                else "recommendation:${viewModel.source.name}",
+                            playerListScope = playerListScope,
                             title = if (batchAvailable) null else "今日歌曲",
                             emptyMessage = if (viewModel.source == MusicSource.QQ) qqDailyLoadError ?: "QQ 音乐今天的每日推荐暂无曲目"
                                 else "这份推荐暂时不可用",
@@ -967,7 +1044,7 @@ fun DailyRecommendationScreen(
                             refreshing = refreshing,
                             refreshEnabled = ownsInput && (refreshing || refreshAvailable && !loading),
                             onReload = viewModel::refresh,
-                            onPlay = { index -> viewModel.play(index, songs, accountId, onOpenPlayer) },
+                            onPlay = { index -> viewModel.play(index, songs, accountId, onStarted = onOpenPlayer) },
                             onPlayNext = viewModel::playNext,
                             onToggleFavorite = toggleFavorite,
                             onAddToPlaylist = addToPlaylist,
@@ -996,16 +1073,17 @@ fun DailyRecommendationScreen(
             else clampDailyCoverShelfPosition(shelfPosition.floatValue, songs.size).roundToInt().coerceIn(songs.indices)
         }
     }
-    val pageScene: @Composable (Boolean, Boolean, () -> Float) -> Unit = { displayShelf, ownsInput, swipeProgress ->
+    val pageScene: @Composable (Boolean, Boolean, State<Float>?, () -> Float) -> Unit = { displayShelf, ownsInput, exposure, swipeProgress ->
         if (displayShelf && shelfAvailable) DailyCoverShelfScene(
             song = songs[focusedShelfIndex.coerceIn(songs.indices)],
+            playerListScope = playerListScope,
             fallbackColor = playbackGlassColor,
         ) {
             SongCollectionPagePullRefresh(
                 refresh = SongCollectionRefresh(refreshing && ownsInput,
                     ownsInput && (refreshing || refreshAvailable && !loading), viewModel::refresh),
                 needsVerticalGestureSource = true,
-            ) { pageContent(true, ownsInput, swipeProgress) }
+            ) { pageContent(true, ownsInput, exposure, swipeProgress) }
         }
         else PlaylistDetailScene(
             songs = songs,
@@ -1020,38 +1098,72 @@ fun DailyRecommendationScreen(
             val wall = LocalGlassBackgroundBackdrop.current
             // Every platform and its floating pickers share this real wall outside its producer.
             CompositionLocalProvider(LocalCoverBackdrop provides wall, LocalPopupCoverBackdrop provides wall) {
-                pageContent(false, ownsInput, swipeProgress)
+                pageContent(false, ownsInput, exposure, swipeProgress)
             }
         }
     }
     if (shelfAvailable) key(viewModel.source, viewModel.collection, accountId) {
         val travel = with(density) { 16.dp.roundToPx() }
-        AnimatedContent(
-            targetState = showSongList,
-            modifier = Modifier.fillMaxSize(),
-            transitionSpec = {
-                val direction = if (targetState) 1 else -1
-                ((fadeIn(motion.optical(220)) + slideInVertically(motion.response(280)) {
-                    if (motion.spatialMotionEnabled) direction * travel else 0
-                }) togetherWith (fadeOut(motion.optical(160)) + slideOutVertically(motion.response(280)) {
-                    if (motion.spatialMotionEnabled) -direction * travel / 2 else 0
-                })).using(null)
-            },
-            label = "dailyRecommendationView",
-        ) { displayedList ->
-            val ownsInput = displayedList == showSongList
-            Box(Modifier.paintOnlyRetiringScene(!ownsInput).fillMaxSize()) {
-                DailyRecommendationSwipeViewport(
-                    showingList = displayedList,
-                    enabled = ownsInput && !selection.active && !batchBusy && !cdMoreExpanded &&
-                        addTarget == null && batchAddTarget == null,
-                    onSwitch = { showSongList = !displayedList },
-                ) { swipeProgress ->
-                    pageScene(!displayedList, ownsInput, swipeProgress)
+        val showReturn = showSongList && !selection.active
+        DailyRecommendationSwipeViewport(
+            showingList = showSongList,
+            showReturn = showReturn,
+            enabled = !selection.active && !batchBusy && !cdMoreExpanded &&
+                addTarget == null && batchAddTarget == null,
+            onSwitch = { showSongList = !showSongList },
+        ) { swipeProgress ->
+            AnimatedContent(
+                targetState = showSongList,
+                modifier = Modifier.fillMaxSize(),
+                transitionSpec = {
+                    val direction = if (targetState) 1 else -1
+                    ((fadeIn(motion.optical(DailyPageEnterMs)) + slideInVertically(motion.response(280)) {
+                        if (motion.spatialMotionEnabled) direction * travel else 0
+                    }) togetherWith (fadeOut(motion.optical(DailyPageExitMs)) + slideOutVertically(motion.response(280)) {
+                        if (motion.spatialMotionEnabled) -direction * travel / 2 else 0
+                    })).using(null)
+                },
+                label = "dailyRecommendationView",
+            ) { displayedList ->
+                val ownsInput = displayedList == showSongList
+                val exposure = transition.animateFloat(
+                    transitionSpec = { motion.optical(if (targetState == EnterExitState.Visible) DailyPageEnterMs else DailyPageExitMs) },
+                    label = "dailyHeaderArtwork",
+                ) { if (it == EnterExitState.Visible) 1f else 0f }
+                Box(Modifier.paintOnlyRetiringScene(!ownsInput).fillMaxSize()) {
+                    pageScene(!displayedList, ownsInput, exposure, swipeProgress)
                 }
             }
+            // One fixed lens. The existing chrome material maps both moving backgrounds
+            // into its local coordinates and blends them before blur, refraction and rim.
+            val shelf = shelfBackground.value
+            val list = listBackground.value
+            val background = list?.backdrop ?: shelf?.backdrop
+            val handoff = remember(shelf, list) {
+                if (shelf == null || list == null) null else ChromeBackdropHandoff(shelf.backdrop) {
+                    dailyHeaderListWeight(shelf.alpha.value, list.alpha.value)
+                }
+            }
+            CompositionLocalProvider(
+                LocalGlassBackgroundBackdrop provides background,
+                LocalCoverBackdrop provides background,
+                LocalGlassDarkInk provides false,
+                LocalContentColor provides Color.White,
+            ) {
+                DailyRecommendationHeader(
+                    source = viewModel.source,
+                    collection = viewModel.collection,
+                    refreshEnabled = refreshAvailable && !loading,
+                    onRefresh = viewModel::refresh,
+                    onReturnToShelf = if (showReturn) ({ showSongList = false }) else null,
+                    shelfExpansion = swipeProgress,
+                    backdropHandoff = handoff,
+                    modifier = Modifier.windowInsetsPadding(
+                        WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
+                )
+            }
         }
-    } else pageScene(false, true) { 0f }
+    } else pageScene(false, true, null) { 0f }
 }
 
 @Composable

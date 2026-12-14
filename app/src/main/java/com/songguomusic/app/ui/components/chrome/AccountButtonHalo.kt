@@ -102,14 +102,16 @@ internal fun AccountButtonHalo(
     opacity: () -> Float,
 ) {
     val view = LocalView.current
-    val layer = if (bounded && Build.VERSION.SDK_INT >= 33 &&
+    // Keep the same draw slot and shader when the dock starts moving or a card takes over.
+    // Only the right to update its small native display list changes at rest.
+    val layer = if (Build.VERSION.SDK_INT >= 33 &&
         view.isAttachedToWindow && view.isHardwareAccelerated
     ) {
         remember(view) { runCatching { BoundedAccountHaloLayer(view) }.getOrNull() }
     } else null
     val anchor = modifier.testTag("chrome_account_halo")
     if (Build.VERSION.SDK_INT >= 33 && layer != null) {
-        BoundedAccountButtonHalo(anchor, phase, opacity, layer)
+        BoundedAccountButtonHalo(anchor, phase, opacity, layer, direct = bounded)
     } else {
         Box(anchor.accountHaloPaint(phase) {
             val alpha = opacity()
@@ -126,26 +128,24 @@ internal class AccountHaloPhase : FloatState {
     private var liveValue = .07f
     override val floatValue: Float get() = current.floatValue
     override val value: Float get() = floatValue
-    private var drawFrame: ((Float) -> Unit)? = null
+    private var drawFrame: ((Float) -> Boolean)? = null
 
     fun advance(elapsedNanos: Long, period: Double) {
         val phase = ((liveValue + elapsedNanos / period) % 1.0).toFloat()
         liveValue = phase
-        val bounded = drawFrame
-        if (bounded != null) {
-            // Bounded native RenderNode draws directly without triggering Compose snapshot invalidations.
-            bounded(phase)
-        } else {
+        // Registering a listener is not a draw acknowledgement. A hidden, detached or
+        // discarded node must let the observed Compose layer (including the carrier) redraw.
+        if (drawFrame?.invoke(phase) != true) {
             current.floatValue = phase
         }
     }
 
-    fun attach(draw: (Float) -> Unit) {
+    fun attach(draw: (Float) -> Boolean) {
         drawFrame = draw
-        draw(liveValue)
+        if (!draw(liveValue)) current.floatValue = liveValue
     }
 
-    fun detach(draw: (Float) -> Unit) {
+    fun detach(draw: (Float) -> Boolean) {
         if (drawFrame === draw) {
             drawFrame = null
             current.floatValue = liveValue
@@ -207,15 +207,20 @@ private fun BoundedAccountButtonHalo(
     phase: AccountHaloPhase,
     opacity: () -> Float,
     layer: BoundedAccountHaloLayer,
+    direct: Boolean,
 ) {
-    DisposableEffect(phase, layer) {
-        val drawFrame = layer::onPhase
-        phase.attach(drawFrame)
-        onDispose {
-            phase.detach(drawFrame)
-            layer.release()
+    DisposableEffect(layer) { onDispose { layer.release() } }
+    if (direct) {
+        DisposableEffect(phase, layer) {
+            val drawFrame = layer::onPhase
+            phase.attach(drawFrame)
+            onDispose {
+                phase.detach(drawFrame)
+                layer.hide()
+            }
         }
     }
+    val latestOpacity by rememberUpdatedState(opacity)
     // The account button and its recorded glass anchor keep their original size.
     Box(modifier) {
         Box(Modifier.matchParentSize().layout { measurable, constraints ->
@@ -224,12 +229,14 @@ private fun BoundedAccountButtonHalo(
             val bleed = ceil(AccountHaloOutset.toPx()).toInt() + 1
             val paint = measurable.measure(Constraints.fixed(width + 2 * bleed, height + 2 * bleed))
             layout(width, height) { paint.place(-bleed, -bleed) }
-        }.drawBehind {
-            val alpha = opacity()
+        }.graphicsLayer().drawBehind {
+            // Keep observing the clock until a visible native frame takes over.
+            val paintPhase = phase.floatValue
+            val alpha = latestOpacity()
             if (alpha > .001f) {
                 val bleed = ceil(AccountHaloOutset.toPx()).toInt() + 1
                 val radius = (size.minDimension - 2 * bleed) * .5f
-                layer.draw(this, center, radius, alpha, phase)
+                layer.draw(this, center, radius, alpha, paintPhase, direct)
             } else {
                 layer.hide()
             }
@@ -258,18 +265,22 @@ private class BoundedAccountHaloLayer(private val owner: View) {
     private var cachedDensityObj: Density = Density(1f, 1f)
     private var phase = .07f
 
-    fun onPhase(value: Float) {
+    fun onPhase(value: Float): Boolean {
         phase = value
-        if (!hasGeometry || !owner.isAttachedToWindow || !owner.isHardwareAccelerated) return
+        if (!hasGeometry || !node.hasDisplayList() || !owner.isAttachedToWindow ||
+            !owner.isHardwareAccelerated) return false
+        val parent = owner.parent ?: return false
         record()
         // Schedule the same ViewRoot while the parent display list keeps its node reference.
-        owner.parent?.onDescendantInvalidated(owner, owner)
+        parent.onDescendantInvalidated(owner, owner)
+        return true
     }
 
-    fun draw(target: DrawScope, center: Offset, radius: Float, opacity: Float, livePhase: FloatState) {
+    fun draw(target: DrawScope, center: Offset, radius: Float, opacity: Float, livePhase: Float, direct: Boolean) {
         val canvas = target.drawContext.canvas.nativeCanvas
-        if (!canvas.isHardwareAccelerated) {
-            with(target) { drawAccountHaloOptics(optics, livePhase.floatValue, center, radius, opacity) }
+        if (!direct || !canvas.isHardwareAccelerated) {
+            hide()
+            with(target) { drawAccountHaloOptics(optics, livePhase, center, radius, opacity) }
             return
         }
         val w = target.size.width.roundToInt()

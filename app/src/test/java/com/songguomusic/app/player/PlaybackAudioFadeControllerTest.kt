@@ -1,6 +1,6 @@
 package com.songguomusic.app.player
 
-import androidx.media3.common.PlaybackParameters
+import android.media.AudioManager
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.songguomusic.app.data.model.MusicSource
@@ -25,7 +25,7 @@ import org.junit.Test
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlaybackAudioFadeControllerTest {
     private fun focus(request: () -> Boolean = { true }) = SharedAudioFocusManager(
-        createRequest = { PlaybackFocusRequest(request) {} },
+        createRequest = { PlaybackFocusRequest({ if (request()) AudioManager.AUDIOFOCUS_REQUEST_GRANTED else AudioManager.AUDIOFOCUS_REQUEST_FAILED }) {} },
         initialAllowConcurrent = false,
         onDuckScaleChanged = {},
         onFocusLost = { false },
@@ -96,13 +96,13 @@ class PlaybackAudioFadeControllerTest {
         assertTrue(rows.all { it.remoteStreamUrl == null })
     }
 
-    @Test fun fullDedicatedTrackIsEligibleForCrossfadeAndAutoMixPrefetch() {
+    @Test fun fullDedicatedTrackIsEligibleForCrossfadeAndSmartPrefetch() {
         val song = testSong(2, "Next").copy(platformData = mapOf(PRIVATE_PLAYBACK_MARKER to "dedicated"))
         assertTrue(song.canPrefetchNeighborAudio())
         assertFalse(song.copy(isTrial = true).canPrefetchNeighborAudio())
         assertFalse(song.copy(platformData = mapOf(PRIVATE_PLAYBACK_MARKER to "1")).canPrefetchNeighborAudio())
         val current = testSong(1, "Now", source = MusicSource.LOCAL)
-        for (mode in listOf(AudioTransitionMode.CROSSFADE, AudioTransitionMode.AUTO_MIX)) {
+        for (mode in listOf(AudioTransitionMode.CROSSFADE, AudioTransitionMode.SMART)) {
             assertTrue(shouldCrossfadeTracks(mode, current, song, PlayMode.LIST_LOOP, 0, 1, current.durationMs, 4, false))
         }
     }
@@ -133,8 +133,6 @@ class PlaybackAudioFadeControllerTest {
     /** The fake deck intentionally sends no isPlaying callback when play() repeats. */
     private class Deck(var playing: Boolean = true) : PlaybackDeckBundle {
         override val renderer: PreferredAudioRenderer get() = error("A fade must not interact with the renderer")
-        override val smartMixProcessor = SmartMixAudioProcessor(isActiveDeck = { playing })
-        var speed = 1f
         var playCalls = 0
         var stopCalls = 0
         var released = false
@@ -146,8 +144,6 @@ class PlaybackAudioFadeControllerTest {
             when (method.name) {
                 "getVolume" -> gains.last()
                 "setVolume" -> gains.add(args!![0] as Float)
-                "getPlaybackParameters" -> PlaybackParameters(speed, 1f)
-                "setPlaybackParameters" -> { speed = (args!![0] as PlaybackParameters).speed }
                 "setPlayWhenReady" -> { playing = args!![0] as Boolean }
                 "isPlaying", "getPlayWhenReady" -> playing
                 "getPlaybackState" -> Player.STATE_READY
@@ -174,7 +170,6 @@ class PlaybackAudioFadeControllerTest {
         suspend fun startAt(elapsedMs: Long, owners: CrossfadeOwners = localOwners) {
             fade.beginManualOverlapCrossfade(
                 outgoing.player, primary, owners, fadeOutMs = 2_000L, fadeInMs = 2_000L,
-                outgoingProcessor = outgoing.smartMixProcessor, incomingProcessor = incoming.smartMixProcessor,
             )
             now = elapsedMs
             await { outgoing.player.volume == equalPowerFadeOutGain(elapsedMs / 2_000f) }
@@ -258,13 +253,10 @@ class PlaybackAudioFadeControllerTest {
         val owners = CrossfadeOwners(PlaybackAuthority(MusicSource.NETEASE, 0), local)
         scene.fade.prepareIncomingDeck("local", owners, {}) { scene.incoming }
         assertTrue(scene.fade.beginOverlapCrossfade("local", owners, scene.outgoing.player, 2_000L,
-            promoteIncoming = { it.player.play(); true }, outgoingProcessor = scene.outgoing.smartMixProcessor))
+            promoteIncoming = { it.player.play(); true }))
         yield()
         scene.now = 600L
         scene.await { scene.primary.volume > 0f }
-        scene.incoming.speed = 1.04f
-        scene.incoming.smartMixProcessor.setDspState(SmartMixDspState(lowGain = 0.3f))
-        scene.outgoing.smartMixProcessor.setDspState(SmartMixDspState(midGain = 0.5f))
         scene.accounts.invalidate(setOf(MusicSource.QQ))
         scene.fade.retireUnauthorizedDecks()
         assertTrue(scene.fade.isActiveOverlapForForeground)
@@ -275,9 +267,6 @@ class PlaybackAudioFadeControllerTest {
         assertFalse(scene.outgoing.playing || scene.incoming.released || scene.fade.isOverlapCrossfadeActive)
         assertTrue(scene.incoming.playing)
         assertEquals(1f, scene.primary.volume, 0f)
-        assertEquals(1f, scene.incoming.speed, 0f)
-        assertTrue(scene.incoming.smartMixProcessor.currentTargetState().isNeutral)
-        assertTrue(scene.outgoing.smartMixProcessor.currentTargetState().isNeutral)
     }
 
     @Test fun switchingDuringOrAfterPauseCannotWakeRevokedOutgoingOnResume() = runBlocking {
@@ -443,10 +432,18 @@ class PlaybackAudioFadeControllerTest {
         assertEquals(6_000L, effectiveCrossfadeWindowMs(18_000L, 12))
     }
 
-    @Test fun crossfadeRespectsAppleMusicAlbumGaplessRuleAndAutoMixPlaceholder() {
+    @Test fun crossfadeRespectsAppleMusicAlbumGaplessRule() {
         val albumTrack1 = testSong(1L, album = "Dark Side", artist = "Pink Floyd")
         val albumTrack2 = testSong(2L, album = "Dark Side", artist = "Pink Floyd")
         val otherAlbumTrack = testSong(3L, album = "Wish You Were Here", artist = "Pink Floyd")
+
+        // An explicit smart playlist is a user-selected order, not an album queue.
+        fun automatic(key: String?, mode: AudioTransitionMode) = shouldCrossfadeTracks(
+            mode, albumTrack1, albumTrack2, PlayMode.LIST_LOOP, 0, 1, 210_000L, 4, false, key)
+        assertTrue(automatic("NETEASE:5678", AudioTransitionMode.SMART))
+        assertTrue(automatic("LOCAL:13", AudioTransitionMode.SMART))
+        assertFalse(automatic(null, AudioTransitionMode.SMART))
+        assertFalse(automatic("NETEASE:5678", AudioTransitionMode.CROSSFADE))
 
         // Different albums in sequential order -> crossfade enabled.
         assertTrue(
@@ -493,39 +490,12 @@ class PlaybackAudioFadeControllerTest {
             ),
         )
 
-        // OFF must NOT intervene; AUTO_MIX is active on non-same-album eligible tracks and still
-        // respects same-album consecutive gapless continuity.
+        // OFF must NOT intervene.
         assertFalse(
             shouldCrossfadeTracks(
                 mode = AudioTransitionMode.OFF,
                 current = albumTrack1,
                 next = otherAlbumTrack,
-                playMode = PlayMode.LIST_LOOP,
-                currentIndex = 0,
-                nextIndex = 1,
-                durationMs = 210_000L,
-                requestedSeconds = 4,
-                sleepWaitingForTrackEnd = false,
-            ),
-        )
-        assertTrue(
-            shouldCrossfadeTracks(
-                mode = AudioTransitionMode.AUTO_MIX,
-                current = albumTrack1,
-                next = otherAlbumTrack,
-                playMode = PlayMode.LIST_LOOP,
-                currentIndex = 0,
-                nextIndex = 1,
-                durationMs = 210_000L,
-                requestedSeconds = 4,
-                sleepWaitingForTrackEnd = false,
-            ),
-        )
-        assertFalse(
-            shouldCrossfadeTracks(
-                mode = AudioTransitionMode.AUTO_MIX,
-                current = albumTrack1,
-                next = albumTrack2,
                 playMode = PlayMode.LIST_LOOP,
                 currentIndex = 0,
                 nextIndex = 1,
@@ -604,15 +574,8 @@ class PlaybackAudioFadeControllerTest {
         assertTrue(controller.enabled)
         controller.setTransitionMode(AudioTransitionMode.OFF, activePlayer = null)
         assertFalse(controller.enabled)
-        assertFalse(controller.isSmartAutoMix)
-        controller.setTransitionMode(AudioTransitionMode.AUTO_MIX, activePlayer = null)
-        assertTrue(controller.enabled)
-        assertTrue(controller.isSmartAutoMix)
-        controller.setAutoMixStyle(com.songguomusic.app.data.prefs.AutoMixStyle.DYNAMIC)
-        assertEquals(com.songguomusic.app.data.prefs.AutoMixStyle.DYNAMIC, controller.autoMixStyle)
         controller.setTransitionMode(AudioTransitionMode.CROSSFADE, activePlayer = null)
         assertTrue(controller.enabled)
-        assertFalse(controller.isSmartAutoMix)
     }
 
     @Test fun manualOverlapForegroundHoldClearsOnPauseAndHandoffStartsFadeInImmediately() = runBlocking {

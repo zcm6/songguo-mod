@@ -586,12 +586,7 @@ internal fun qqCatalogText(value: String): String = value
     .replace(QQ_EM_TAG_REGEX, "")
     .replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
     .replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ").replace("&amp;", "&").trim()
-private fun qqStableId(value: String): Long {
-    val bytes = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
-    var id = 0L
-    for (index in 0 until 8) id = (id shl 8) or (bytes[index].toLong() and 0xff)
-    return id and Long.MAX_VALUE
-}
+private fun qqStableId(value: String): Long = com.songguomusic.app.util.stableSha256Id(value)
 private fun qqInvalidCatalog() = CatalogLoadException("QQ 音乐返回的资料不完整，请稍后重试")
 private val QQ_PUBLIC_APP_HEADERS = mapOf("User-Agent" to "SongguoMusic/${BuildConfig.VERSION_NAME}")
 private const val QQ_PUBLIC_PLAYLIST_DOCUMENT = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg" +

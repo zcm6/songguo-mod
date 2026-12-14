@@ -31,6 +31,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.songguomusic.app.data.listening.ListeningHistoryQuery
 import com.songguomusic.app.data.listening.ListeningHistoryDaySummary
 import com.songguomusic.app.data.listening.accountKey as listeningAccountKey
@@ -67,7 +70,10 @@ internal fun ArchiveRecordsContent(
     listeningWallViewModel: HomeListeningWallViewModel,
 ) {
     val archiveSlot = LocalRootArchiveRetentionSlot.current
-    val palette = animateListeningCardPalette(remember(glassColor) { deriveAmbientCollectionPalette(glassColor) })
+    val palette = animateListeningCardPalette(
+        remember(glassColor) { deriveAmbientCollectionPalette(glassColor) },
+        animate = isPageActive,
+    )
     val density = LocalDensity.current
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -75,8 +81,8 @@ internal fun ArchiveRecordsContent(
     val searchScroll = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val details = remember { ArchiveDetailController() }
-    var pageBounds by remember { mutableStateOf(Rect.Zero) }
-    var rootWindowOffset by remember { mutableStateOf(Offset.Zero) }
+    val pageBoundsRef = remember { arrayOf(Rect.Zero) }
+    val rootWindowOffsetRef = remember { arrayOf(Offset.Zero) }
     val anchors = remember { mutableMapOf<String, Rect>() }
     val currentAtTop by rememberUpdatedState(onScrollAtTopChanged)
     var monthText by rememberSaveable { mutableStateOf(state.month.toString()) }
@@ -135,8 +141,9 @@ internal fun ArchiveRecordsContent(
     val noCurve = remember { mutableStateOf<YearMonth?>(null) }
     val wallDays = rememberHomeListeningDays(listeningWallViewModel, state.today, wallDate, noCurve, readCurve = false, active = wallActive)
     var wallHearts by remember(listeningWallViewModel) { mutableStateOf<DailyHeartHistory?>(null) }
-    LaunchedEffect(listeningWallViewModel, wallActive) {
-        if (wallActive) {
+    val archiveLifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(listeningWallViewModel, wallActive, archiveLifecycle) {
+        if (wallActive) archiveLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             launch { listeningWallViewModel.dailyHeartHistory.collect { wallHearts = it } }
             listeningWallViewModel.skipDayReplayPrompt.collect { skipDayReplayPrompt = it }
         }
@@ -179,7 +186,7 @@ internal fun ArchiveRecordsContent(
     }
     fun recordAnchor(key: String, bounds: Rect) { anchors[key] = bounds }
     fun sourceAnchor(key: String): Rect = anchors[key]
-        ?: Rect(pageBounds.center - Offset(24f, 24f), pageBounds.center + Offset(24f, 24f))
+        ?: Rect(pageBoundsRef[0].center - Offset(24f, 24f), pageBoundsRef[0].center + Offset(24f, 24f))
     fun open(target: ArchiveDetail, key: String, corner: Dp = 24.dp, openingCover: ArchiveDetailCoverCarry? = null) {
         focus.clearFocus()
         keyboard?.hide()
@@ -306,7 +313,7 @@ internal fun ArchiveRecordsContent(
         items(dayProjection?.tracks.orEmpty(), key = { trackKey(it, "day") }, contentType = { "archive_day_track" }) { track ->
             ArchiveFullTrackRow(track, browseActions, palette,
                 daily = true, enabled = sceneEnabled && dayMatchesSelection, onBoundsChanged = { value, bounds ->
-                    recordAnchor(trackKey(value, "day:$displayedDay"), bounds.translate(rootWindowOffset))
+                    recordAnchor(trackKey(value, "day:$displayedDay"), bounds.translate(rootWindowOffsetRef[0]))
                 }, onOpenWithCover = { value, cover -> openTrack(value, "day:$displayedDay", cover) })
         }
         dayError?.let { error -> item("day-error") {
@@ -410,8 +417,8 @@ internal fun ArchiveRecordsContent(
     TintedGlassContent {
         Box(Modifier.fillMaxSize().sharedPageBackground(MaterialTheme.colorScheme.background)
             .statusBarsPadding().navigationBarsPadding().onGloballyPositioned {
-                pageBounds = it.boundsInWindow()
-                rootWindowOffset = it.boundsInWindow().topLeft - it.boundsInRoot().topLeft
+                pageBoundsRef[0] = it.boundsInWindow()
+                rootWindowOffsetRef[0] = it.boundsInWindow().topLeft - it.boundsInRoot().topLeft
             }.testTag("archive_page")) {
             Column(Modifier.fillMaxSize().paintOnlyRetiringScene { !isPageActive || details.owner != null }) {
                 ArchiveRecordsHeader(
@@ -444,7 +451,7 @@ internal fun ArchiveRecordsContent(
                     } }
                 }
             }
-            ArchiveDetailHost(details, { pageBounds }, contentBottomPadding, isPageActive, ownsBack, glassColor,
+            ArchiveDetailHost(details, { pageBoundsRef[0] }, contentBottomPadding, isPageActive, ownsBack, glassColor,
                 title = ::archiveDetailTitle) { session ->
                 ArchiveDetailContent(session, state, browseActions, historyActions,
                     isPageActive && details.owner === session, history.operation == null, ::showRecords,

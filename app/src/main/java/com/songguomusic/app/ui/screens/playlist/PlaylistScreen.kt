@@ -73,7 +73,8 @@ fun PlaylistScreen(
     var searchActive by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     val visibleSongs = remember(songs, searchQuery) { playlistVisibleSongs(songs, searchQuery) }
-    val listState = rememberPlaylistSearchListState(searchQuery)
+    val listState = rememberPlaylistSearchListState(searchQuery, searchActive)
+    val controls = rememberPlaylistPlaybackControls(viewModel.playback, songs, listState, searchActive) { viewModel.playAll() }
     var heroCoverUri by remember(viewModel.playlistId) { mutableStateOf<Uri?>(null) }
 
     PlaylistDetailScaffold(
@@ -84,7 +85,7 @@ fun PlaylistScreen(
         localArtworkOnly = true,
         onLocalArtworkChange = { heroCoverUri = it },
         artworkDataReady = resolvedSongs != null,
-        searching = searchQuery.isNotBlank(),
+        liftForSearch = searchActive && !selection.active,
         refresh = SongCollectionRefresh(refreshing, refreshEnabled, viewModel::refresh),
     ) {
         val coverSave = rememberCoverSaveController(
@@ -155,6 +156,7 @@ fun PlaylistScreen(
                 }
             },
             removeFromFavorites = isFavorites,
+            playback = controls,
         )
 
         PlaylistGlassListCard(
@@ -181,7 +183,7 @@ fun PlaylistScreen(
                         contentType = { _, _ -> "local_playlist_song" },
                     ) { visibleIndex, indexedSong ->
                         val (originalIndex, song) = indexedSong
-                        Box(Modifier.fillMaxWidth().onboardingAnchor("playlist_first_song", enabled = visibleIndex == 0)) {
+                        Box(Modifier.fillMaxWidth().then(controls.highlight(originalIndex)).onboardingAnchor("playlist_first_song", enabled = visibleIndex == 0)) {
                         PlaylistSelectableSongRow(selection, originalIndex, song, enabled = !batchBusy) {
                         val isSongFavorite by remember(song.id, favoriteIdsState) {
                             derivedStateOf { song.id in favoriteIdsState.value }

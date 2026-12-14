@@ -310,7 +310,6 @@ internal fun SearchFloatingTypeNavigation(
                             .readySearchNavigationSource(material.source)
                             .chromeReferenceGlass(material.source, material.quality, material.dark, SearchTypeCapsule,
                                 ChromeMaterialRole.Navigation, renderEdges = false,
-                                appearancePolicy = material.appearancePolicy, protectForeground = false,
                                 surfaceTint = { Color.White.copy(alpha = if (material.dark) .14f else .65f) })
                             .clip(SearchTypeCapsule))
                 }
@@ -318,7 +317,7 @@ internal fun SearchFloatingTypeNavigation(
                     material.quality != SongChromeQuality.Efficient) {
                     Modifier.readySearchNavigationSource(material.source)
                         .chromeReferenceGlass(selectionBackdrop, material.quality, material.dark, SearchTypeCapsule,
-                            ChromeMaterialRole.Lens, appearancePolicy = material.appearancePolicy, protectForeground = false,
+                            ChromeMaterialRole.Lens,
                             thickness = { .63f + .88f * motion.pressProgress.coerceIn(0f, 1f) +
                                 .10f * abs(tanh(motion.velocity / 5f)) })
                 } else Modifier.clip(SearchTypeCapsule)

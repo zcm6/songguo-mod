@@ -1,8 +1,9 @@
 package com.songguomusic.app.player
 
 import android.media.AudioManager
+import androidx.compose.ui.geometry.Rect
 import androidx.media3.common.C
-import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.Player
 import com.songguomusic.app.data.local.mediaStoreSongSelection
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.PlaybackQuality
@@ -10,12 +11,14 @@ import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.prefs.AudioDecoderPreference
 import com.songguomusic.app.data.remote.RemoteMusicRepository
 import com.songguomusic.app.data.remote.bodianBitratePlan
+import com.songguomusic.app.data.remote.decodeQqNickname
 import com.songguomusic.app.data.remote.detectKugouTrialResponse
 import com.songguomusic.app.data.remote.extractKugouPlaybackUrl
+import com.songguomusic.app.data.remote.extractQqSessionNickname
 import com.songguomusic.app.data.remote.kugouPlaybackCandidates
 import com.songguomusic.app.data.remote.qqRequestCookie
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import com.songguomusic.app.data.remote.resolveQqCookieNickname
+import com.songguomusic.app.lyrics.computeLyricsSettingsFluidPose
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -105,56 +108,41 @@ class PlaybackReliabilityAuditTest {
     }
 
     @Test
-    fun smartMixAudioProcessorConsumesPartialFramesAndResistsNonFiniteInput() {
-        val processor = SmartMixAudioProcessor(isActiveDeck = { true })
-        // Reject impossible sample rates cleanly instead of producing NaN IIR coefficients.
-        assertEquals(
-            AudioProcessor.AudioFormat.NOT_SET,
-            processor.configure(AudioProcessor.AudioFormat(1_000, 2, C.ENCODING_PCM_FLOAT)),
-        )
+    fun lyricsSettingsFluidMorphMaintainsContinuousGlassAndExactGlyphHandoff() {
+        val source = Rect(1040f, 259f, 1154f, 373f)
+        val target = Rect(96f, 405f, 1344f, 1001f)
 
-        val format = processor.configure(AudioProcessor.AudioFormat(44_100, 2, C.ENCODING_PCM_FLOAT))
-        assertEquals(C.ENCODING_PCM_FLOAT, format.encoding)
-        @Suppress("DEPRECATION")
-        processor.flush()
-        processor.setDspState(
-            SmartMixDspState(
-                loudnessGain = 1.0f,
-                lowGain = 0.8f,
-                midGain = 1.0f,
-                highGain = 0.9f,
-                highPassHz = 120f,
-                lowPassHz = 14_000f,
-            ),
-        )
+        // At rest (0, 0): pixel-exact match to source gear icon, zero glass shell, 100% crisp gear glyph.
+        val rest = computeLyricsSettingsFluidPose(source, target, 0f, 0f, 0f, 0f, closing = false, previewExit = 0f, density = 3f)
+        assertEquals(source, rest.glassPose.bounds)
+        assertEquals(0f, rest.glassPose.shellAlpha, 1e-4f)
+        assertEquals(1f, rest.glyphAlpha, 1e-4f)
+        assertEquals(0f, rest.glyphRotationDeg, 1e-4f)
+        assertEquals(0f, rest.glyphBlur, 1e-4f)
+        assertEquals(1f, rest.glyphScale, 1e-4f)
+        assertEquals(source.center, rest.glyphCenter)
+        assertEquals(null, rest.glassPose.accountFusion)
 
-        // Partial (< 1 stereo float frame = 8 bytes) input MUST be fully consumed to prevent DefaultAudioSink hangs.
-        val tiny = ByteBuffer.allocateDirect(4).order(ByteOrder.LITTLE_ENDIAN)
-        tiny.putFloat(0.25f)
-        tiny.flip()
-        processor.queueInput(tiny)
-        assertFalse("Partial input buffer must be consumed", tiny.hasRemaining())
+        // Mid-collapse (0.30, 0.28): glass shell stays 100% solid AND carries a continuous GPU SDF
+        // liquid neck connecting the card into the gear-icon pearl while the gear icon re-emerges.
+        val midClose = computeLyricsSettingsFluidPose(source, target, 0.30f, 0.28f, -1f, -1f, closing = true, previewExit = 0f, density = 3f)
+        assertEquals(1f, midClose.glassPose.shellAlpha, 1e-4f)
+        assertNotNull("Liquid SDF bridge must link card to gear pearl mid-flight", midClose.glassPose.accountFusion)
+        assertTrue("SDF smoothness must be active mid-flight", midClose.glassPose.accountFusion!!.smoothness > 10f)
+        assertTrue("Gear icon should smoothly re-emerge during collapse", midClose.glyphAlpha in 0.1f..0.9f)
+        assertTrue("Bounds should stay strictly between source and target", midClose.glassPose.bounds.width in source.width..target.width)
 
-        // Non-finite input samples must never poison IIR state or output NaN/Infinity.
-        val dirty = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.LITTLE_ENDIAN)
-        dirty.putFloat(Float.NaN)
-        dirty.putFloat(Float.POSITIVE_INFINITY)
-        dirty.putFloat(Float.NEGATIVE_INFINITY)
-        dirty.putFloat(0.5f)
-        dirty.putFloat(-0.5f)
-        dirty.putFloat(0.25f)
-        dirty.putFloat(0.1f)
-        dirty.putFloat(-0.1f)
-        dirty.flip()
-        processor.queueInput(dirty)
-        assertFalse(dirty.hasRemaining())
+        // Compact pearl near landing (0.14, 0.14): glass shell MUST remain solid all the way down to the gear pearl.
+        val nearPearl = computeLyricsSettingsFluidPose(source, target, 0.14f, 0.14f, -1f, -1f, closing = true, previewExit = 0f, density = 3f)
+        assertEquals(1f, nearPearl.glassPose.shellAlpha, 1e-4f)
 
-        val out = processor.getOutput()
-        assertTrue(out.remaining() == 8 * 4)
-        while (out.hasRemaining()) {
-            val sample = out.float
-            assertTrue("Expected finite DSP output, got $sample", sample.isFinite())
-        }
+        // Fully open (1, 1): exact target bounds, full glass & content, gear icon dissolved, fusion absorbed.
+        val open = computeLyricsSettingsFluidPose(source, target, 1f, 1f, 0f, 0f, closing = false, previewExit = 0f, density = 3f)
+        assertEquals(target, open.glassPose.bounds)
+        assertEquals(1f, open.glassPose.shellAlpha, 1e-4f)
+        assertEquals(1f, open.glassPose.contentAlpha, 1e-4f)
+        assertEquals(0f, open.glyphAlpha, 1e-4f)
+        assertEquals(null, open.glassPose.accountFusion)
     }
 
     @Test
@@ -164,7 +152,6 @@ class PlaybackReliabilityAuditTest {
                 preference = AudioDecoderPreference.SYSTEM,
                 sdk = 37,
                 visualObserverActive = false,
-                smartMixActive = false,
                 overlapActive = false,
                 offloadBlockedForItem = false,
             ),
@@ -174,7 +161,6 @@ class PlaybackReliabilityAuditTest {
                 preference = AudioDecoderPreference.SYSTEM,
                 sdk = 37,
                 visualObserverActive = false,
-                smartMixActive = false,
                 overlapActive = true,
                 offloadBlockedForItem = false,
             ),
@@ -184,7 +170,6 @@ class PlaybackReliabilityAuditTest {
                 preference = AudioDecoderPreference.HARDWARE,
                 sdk = 37,
                 visualObserverActive = false,
-                smartMixActive = false,
                 overlapActive = false,
                 offloadBlockedForItem = true,
             ),
@@ -304,5 +289,436 @@ class PlaybackReliabilityAuditTest {
         val api30 = mediaStoreSongSelection(30)
         assertTrue("is_pending = 0" in api30)
         assertTrue("is_trashed = 0" in api30)
+    }
+
+    @Test
+    fun qqNicknameDecodesHexUtf8PercentAndEntitiesWithoutCorruptingPlainAscii() {
+        // Real observed regression: 🌲🌲🌲 returned as UTF-8 hex "f09f8cb2f09f8cb2f09f8cb2"
+        assertEquals("🌲🌲🌲", decodeQqNickname("f09f8cb2f09f8cb2f09f8cb2"))
+        assertEquals("松果", decodeQqNickname("e69dbee69e9c"))
+        assertEquals("Song松果", decodeQqNickname("536f6e67e69dbee69e9c"))
+        assertEquals("松果+音乐", decodeQqNickname("%E6%9D%BE%E6%9E%9C+%E9%9F%B3%E4%B9%90"))
+        assertEquals("🌲&松果", decodeQqNickname("&#127794;&amp;&#x677E;&#x679C;"))
+
+        // Plain ASCII/hex-looking real nicknames must NOT be corrupted.
+        assertEquals("cafe", decodeQqNickname("cafe"))
+        assertEquals("deadbeef", decodeQqNickname("deadbeef"))
+        assertEquals("123456", decodeQqNickname("123456"))
+        assertEquals("31323334", decodeQqNickname("31323334"))
+
+        // Known ASCII hex from ptnick_* cookies or matching base nickname decodes cleanly.
+        assertEquals("Song", decodeQqNickname("536f6e67", hexEncodedField = true))
+        assertEquals("Song", decodeQqNickname("536f6e67", knownReadableNickname = "Song"))
+
+        // Cookie resolution prefers explicit plain nickname over raw hex ptnick_, and decodes ptnick_ when alone.
+        assertEquals(
+            "松果",
+            resolveQqCookieNickname(mapOf("ptnick_12345" to "e69dbee69e9c", "nickname" to "松果"), "12345"),
+        )
+        assertEquals(
+            "松果",
+            resolveQqCookieNickname(mapOf("ptnick_12345" to "e69dbee69e9c"), "12345"),
+        )
+        assertEquals(
+            "Song",
+            resolveQqCookieNickname(mapOf("ptnick_12345" to "536f6e67"), "12345"),
+        )
+
+        // Session extraction ignores server hostname and decodes hex creator nick from homepage or playlist profile.
+        val profileWithHexNick = json.parseToJsonElement(
+            """{"code":0,"hostname":"gzc-node-01","data":{"creator":{"nick":"f09f8cb2f09f8cb2f09f8cb2"}}}""",
+        ) as JsonObject
+        assertEquals("🌲🌲🌲", extractQqSessionNickname(profileWithHexNick, null))
+
+        val failedProfile = json.parseToJsonElement("""{"code":1000,"hostname":"gzc-node-01","data":{}}""") as JsonObject
+        val playlistWithHexNick = json.parseToJsonElement(
+            """{"code":0,"req":{"code":0,"data":{"Name":"e69dbee69e9c","v_playlist":[]}}}""",
+        ) as JsonObject
+        assertEquals("松果", extractQqSessionNickname(failedProfile, playlistWithHexNick))
+        assertEquals("", extractQqSessionNickname(failedProfile, null))
+    }
+
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun backgroundLongPauseResumePoliciesPreventStallAndZeroProgressWipe() {
+        // 1. Warm RAM buffer (>= 3s ahead) resumes INSTANTLY without blocking on an API re-resolve,
+        // even after a long background pause; background URL pre-warming refreshes the CDN URL silently.
+        assertFalse(
+            shouldRefreshOnlineStreamOnResume(
+                isLocal = false,
+                hasPlayerError = false,
+                expiredGrant = false,
+                playbackState = Player.STATE_READY,
+                currentPositionMs = 95_000L,
+                savedPositionMs = 95_000L,
+                bufferedPositionMs = 120_000L,
+                durationMs = 240_000L,
+                urlFresh = false,
+                pausedDurationMs = 900_000L,
+            ),
+        )
+        assertTrue(
+            shouldPrewarmOnlineUrlInBackground(
+                isLocal = false,
+                expiredGrant = false,
+                bufferedPositionMs = 120_000L,
+                durationMs = 240_000L,
+                urlFresh = false,
+            ),
+        )
+        // Entire song already buffered in RAM to EOF: neither blocking refresh nor background pre-warm needed.
+        assertFalse(
+            shouldRefreshOnlineStreamOnResume(
+                isLocal = false,
+                hasPlayerError = false,
+                expiredGrant = false,
+                playbackState = Player.STATE_READY,
+                currentPositionMs = 95_000L,
+                savedPositionMs = 95_000L,
+                bufferedPositionMs = 239_500L,
+                durationMs = 240_000L,
+                urlFresh = false,
+                pausedDurationMs = 900_000L,
+            ),
+        )
+        assertFalse(
+            shouldPrewarmOnlineUrlInBackground(
+                isLocal = false,
+                expiredGrant = false,
+                bufferedPositionMs = 239_500L,
+                durationMs = 240_000L,
+                urlFresh = false,
+            ),
+        )
+        // Brief pause with fresh URL: instant resume without network round-trip.
+        assertFalse(
+            shouldRefreshOnlineStreamOnResume(
+                isLocal = false,
+                hasPlayerError = false,
+                expiredGrant = false,
+                playbackState = Player.STATE_READY,
+                currentPositionMs = 95_000L,
+                savedPositionMs = 95_000L,
+                bufferedPositionMs = 120_000L,
+                durationMs = 240_000L,
+                urlFresh = true,
+                pausedDurationMs = 15_000L,
+            ),
+        )
+        // Shallow remaining buffer (< 3s) after long pause: proactively refresh before playback starves.
+        assertTrue(
+            shouldRefreshOnlineStreamOnResume(
+                isLocal = false,
+                hasPlayerError = false,
+                expiredGrant = false,
+                playbackState = Player.STATE_READY,
+                currentPositionMs = 95_000L,
+                savedPositionMs = 95_000L,
+                bufferedPositionMs = 96_500L,
+                durationMs = 240_000L,
+                urlFresh = false,
+                pausedDurationMs = 240_000L,
+            ),
+        )
+        // Expired grant (e.g. Qishui session): always refresh immediately.
+        assertTrue(
+            shouldRefreshOnlineStreamOnResume(
+                isLocal = false,
+                hasPlayerError = false,
+                expiredGrant = true,
+                playbackState = Player.STATE_READY,
+                currentPositionMs = 95_000L,
+                savedPositionMs = 95_000L,
+                bufferedPositionMs = 160_000L,
+                durationMs = 240_000L,
+                urlFresh = true,
+                pausedDurationMs = 10_000L,
+            ),
+        )
+        // Premature STATE_ENDED mid-track refreshes at saved position instead of resetting to 0:00.
+        assertTrue(
+            shouldRefreshOnlineStreamOnResume(
+                isLocal = false,
+                hasPlayerError = false,
+                expiredGrant = false,
+                playbackState = Player.STATE_ENDED,
+                currentPositionMs = 95_000L,
+                savedPositionMs = 95_000L,
+                bufferedPositionMs = 95_000L,
+                durationMs = 240_000L,
+                urlFresh = true,
+                pausedDurationMs = 10_000L,
+            ),
+        )
+        // Genuine end-of-track STATE_ENDED allows normal replay from 0:00.
+        assertFalse(
+            shouldRefreshOnlineStreamOnResume(
+                isLocal = false,
+                hasPlayerError = false,
+                expiredGrant = false,
+                playbackState = Player.STATE_ENDED,
+                currentPositionMs = 239_000L,
+                savedPositionMs = 239_000L,
+                bufferedPositionMs = 240_000L,
+                durationMs = 240_000L,
+                urlFresh = false,
+                pausedDurationMs = 600_000L,
+            ),
+        )
+
+        // 2. UI progress guard never wipes a non-zero saved position to 0 during IDLE/BUFFERING/recovery.
+        assertFalse(
+            shouldSyncPlayerPositionToUi(
+                livePositionMs = 0L,
+                existingUiPositionMs = 95_000L,
+                playbackState = Player.STATE_BUFFERING,
+                hasPlayerError = false,
+                recoveryInFlight = false,
+                hasPendingResumeSeek = false,
+            ),
+        )
+        assertFalse(
+            shouldSyncPlayerPositionToUi(
+                livePositionMs = 200L,
+                existingUiPositionMs = 95_000L,
+                playbackState = Player.STATE_READY,
+                hasPlayerError = false,
+                recoveryInFlight = false,
+                hasPendingResumeSeek = true,
+            ),
+        )
+        assertTrue(
+            shouldSyncPlayerPositionToUi(
+                livePositionMs = 95_500L,
+                existingUiPositionMs = 95_000L,
+                playbackState = Player.STATE_READY,
+                hasPlayerError = false,
+                recoveryInFlight = false,
+                hasPendingResumeSeek = false,
+            ),
+        )
+
+        // 3. Stall watchdog triggers fast recovery for frozen STATE_BUFFERING or frozen STATE_READY.
+        assertEquals(
+            PlaybackStallAction.REFRESH_ONLINE_URL,
+            detectPlaybackStallAction(
+                isLocal = false,
+                playWhenReady = true,
+                isPlaying = false,
+                playbackState = Player.STATE_BUFFERING,
+                suppressed = false,
+                fadingOutToPause = false,
+                recoveryInFlight = false,
+                stalledElapsedMs = 8_000L,
+            ),
+        )
+        assertEquals(
+            PlaybackStallAction.RECOVER_STALLED_READY,
+            detectPlaybackStallAction(
+                isLocal = false,
+                playWhenReady = true,
+                isPlaying = false,
+                playbackState = Player.STATE_READY,
+                suppressed = false,
+                fadingOutToPause = false,
+                recoveryInFlight = false,
+                stalledElapsedMs = 4_000L,
+            ),
+        )
+        assertEquals(
+            PlaybackStallAction.NONE,
+            detectPlaybackStallAction(
+                isLocal = false,
+                playWhenReady = false,
+                isPlaying = false,
+                playbackState = Player.STATE_BUFFERING,
+                suppressed = false,
+                fadingOutToPause = false,
+                recoveryInFlight = false,
+                stalledElapsedMs = 20_000L,
+            ),
+        )
+
+        // 4. SongLoadErrorHandlingPolicy fails immediately on expired HTTP 403/410 and gives
+        // transient 5xx / network handoffs 3 bounded retries (~5.1s total) before erroring out.
+        assertEquals(C.TIME_UNSET, playbackLoadErrorRetryDelayMs(401, 1))
+        assertEquals(C.TIME_UNSET, playbackLoadErrorRetryDelayMs(403, 1))
+        assertEquals(C.TIME_UNSET, playbackLoadErrorRetryDelayMs(404, 1))
+        assertEquals(C.TIME_UNSET, playbackLoadErrorRetryDelayMs(410, 1))
+        assertEquals(600L, playbackLoadErrorRetryDelayMs(502, 1))
+        assertEquals(1_500L, playbackLoadErrorRetryDelayMs(502, 2))
+        assertEquals(3_000L, playbackLoadErrorRetryDelayMs(502, 3))
+        assertEquals(C.TIME_UNSET, playbackLoadErrorRetryDelayMs(502, 4))
+        assertEquals(600L, playbackLoadErrorRetryDelayMs(null, 1))
+        assertEquals(1_500L, playbackLoadErrorRetryDelayMs(null, 2))
+        assertEquals(3_000L, playbackLoadErrorRetryDelayMs(null, 3))
+        assertEquals(C.TIME_UNSET, playbackLoadErrorRetryDelayMs(null, 4))
+    }
+
+    @Test
+    fun spontaneousPauseGuardsHandleFocusLossDelayedFocusPrematureEndAndIdleStall() {
+        // 1. Permanent focus loss sets pausedByAudioFocusLoss + suppressPendingAutoplay to hold stale
+        // async URL fetches, WITHOUT causing shouldIgnoreAudioFocusLoss() to block auto-resume!
+        assertFalse(
+            shouldIgnoreAudioFocusLoss(
+                isFadingOutToPause = false,
+                suppressPendingAutoplay = true,
+                pausedByAudioFocusLoss = true,
+            ),
+        )
+        // Explicit user/noisy/sleep pause (pausedByAudioFocusLoss = false) STILL ignores focus loss.
+        assertTrue(
+            shouldIgnoreAudioFocusLoss(
+                isFadingOutToPause = false,
+                suppressPendingAutoplay = true,
+                pausedByAudioFocusLoss = false,
+            ),
+        )
+        assertTrue(
+            shouldIgnoreAudioFocusLoss(
+                isFadingOutToPause = true,
+                suppressPendingAutoplay = false,
+                pausedByAudioFocusLoss = true,
+            ),
+        )
+
+        // 2. AUDIOFOCUS_GAIN resumes after focus loss even while suppressPendingAutoplay blocked stale URLs,
+        // but NEVER resumes after an explicit user pause.
+        assertTrue(
+            canResumeAfterFocusRegain(
+                resumeAfterInterruption = true,
+                allowConcurrentPlayback = false,
+                isFadingOutToPause = false,
+                suppressPendingAutoplay = true,
+                pausedByAudioFocusLoss = true,
+            ),
+        )
+        assertFalse(
+            canResumeAfterFocusRegain(
+                resumeAfterInterruption = true,
+                allowConcurrentPlayback = false,
+                isFadingOutToPause = false,
+                suppressPendingAutoplay = true,
+                pausedByAudioFocusLoss = false,
+            ),
+        )
+        assertFalse(
+            canResumeAfterFocusRegain(
+                resumeAfterInterruption = false,
+                allowConcurrentPlayback = false,
+                isFadingOutToPause = false,
+                suppressPendingAutoplay = true,
+                pausedByAudioFocusLoss = true,
+            ),
+        )
+
+        // 3. Delayed AudioFocus grant transitions cleanly to REGAINED_FROM_TRANSIENT upon AUDIOFOCUS_GAIN,
+        // and unexpected AUDIOFOCUS_GAIN after permanent loss yields REGAINED_FROM_LOSS.
+        val focus = SharedAudioFocusState()
+        focus.onOsFocusDelayed()
+        assertFalse(focus.hasFocus)
+        assertTrue(focus.transientlyPaused)
+        assertEquals(
+            SharedAudioFocusState.EventResult.REGAINED_FROM_TRANSIENT,
+            focus.onFocusChange(AudioManager.AUDIOFOCUS_GAIN, allowConcurrentPlayback = false),
+        )
+        assertTrue(focus.hasFocus)
+        assertFalse(focus.transientlyPaused)
+        assertEquals(
+            SharedAudioFocusState.EventResult.LOST_PERMANENT,
+            focus.onFocusChange(AudioManager.AUDIOFOCUS_LOSS, allowConcurrentPlayback = false),
+        )
+        assertEquals(
+            SharedAudioFocusState.EventResult.REGAINED_FROM_LOSS,
+            focus.onFocusChange(AudioManager.AUDIOFOCUS_GAIN, allowConcurrentPlayback = false),
+        )
+        assertTrue(focus.hasFocus)
+
+        // 4. Premature online STATE_ENDED mid-track triggers stream refresh, while genuine endings,
+        // local files, trials, sleep-timer stops, and exhausted retries do not loop.
+        assertTrue(
+            isPrematureOnlineTrackEnd(
+                isLocal = false,
+                isTrial = false,
+                playWhenReady = true,
+                suppressPendingAutoplay = false,
+                fadingOutToPause = false,
+                sleepWaitingForTrackEnd = false,
+                mediaDurationMs = 240_000L,
+                positionMs = 75_000L,
+                recoveryAttempts = 0,
+            ),
+        )
+        assertFalse(
+            isPrematureOnlineTrackEnd(
+                isLocal = false,
+                isTrial = false,
+                playWhenReady = true,
+                suppressPendingAutoplay = false,
+                fadingOutToPause = false,
+                sleepWaitingForTrackEnd = false,
+                mediaDurationMs = 240_000L,
+                positionMs = 236_500L,
+                recoveryAttempts = 0,
+            ),
+        )
+        assertFalse(
+            isPrematureOnlineTrackEnd(
+                isLocal = false,
+                isTrial = true,
+                playWhenReady = true,
+                suppressPendingAutoplay = false,
+                fadingOutToPause = false,
+                sleepWaitingForTrackEnd = false,
+                mediaDurationMs = 240_000L,
+                positionMs = 30_000L,
+                recoveryAttempts = 0,
+            ),
+        )
+        assertFalse(
+            isPrematureOnlineTrackEnd(
+                isLocal = false,
+                isTrial = false,
+                playWhenReady = true,
+                suppressPendingAutoplay = false,
+                fadingOutToPause = false,
+                sleepWaitingForTrackEnd = false,
+                mediaDurationMs = 240_000L,
+                positionMs = 75_000L,
+                recoveryAttempts = 2,
+            ),
+        )
+
+        // 5. Stall watchdog recovers an un-errored STATE_IDLE deck that still has playWhenReady = true.
+        assertEquals(
+            PlaybackStallAction.RECOVER_STALLED_READY,
+            detectPlaybackStallAction(
+                isLocal = false,
+                playWhenReady = true,
+                isPlaying = false,
+                playbackState = Player.STATE_IDLE,
+                suppressed = false,
+                fadingOutToPause = false,
+                recoveryInFlight = false,
+                stalledElapsedMs = 4_000L,
+                hasPlayerError = false,
+                hasMediaItem = true,
+            ),
+        )
+        assertEquals(
+            PlaybackStallAction.NONE,
+            detectPlaybackStallAction(
+                isLocal = false,
+                playWhenReady = true,
+                isPlaying = false,
+                playbackState = Player.STATE_IDLE,
+                suppressed = false,
+                fadingOutToPause = false,
+                recoveryInFlight = false,
+                stalledElapsedMs = 4_000L,
+                hasPlayerError = true,
+                hasMediaItem = true,
+            ),
+        )
     }
 }

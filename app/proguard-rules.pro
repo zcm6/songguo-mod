@@ -1,15 +1,10 @@
 # Keep source file and line numbers for readable stack traces.
 -keepattributes SourceFile,LineNumberTable,Signature,InnerClasses,EnclosingMethod,*Annotation*
 
-# kotlinx.serialization
+# kotlinx.serialization (library consumer rules already handle Companion/INSTANCE/serializer via -if)
 -dontnote kotlinx.serialization.AnnotationsKt
--keepclassmembers class kotlinx.serialization.json.** { *** Companion; }
--keepclasseswithmembers class kotlinx.serialization.json.** { kotlinx.serialization.KSerializer serializer(...); }
 -keep,includedescriptorclasses class com.songguomusic.app.**$$serializer { *; }
--keepclassmembers class com.songguomusic.app.** { *** Companion; }
--keepclasseswithmembers class com.songguomusic.app.** { kotlinx.serialization.KSerializer serializer(...); }
--keep @kotlinx.serialization.Serializable class com.songguomusic.app.** { *; }
--keepclassmembers enum com.songguomusic.app.** {
+-keepclassmembers @kotlinx.serialization.Serializable enum com.songguomusic.app.** {
     public static **[] values();
     public static ** valueOf(java.lang.String);
 }
@@ -30,15 +25,6 @@
 # Room entities, DAOs & generated implementations
 -keep class * extends androidx.room.RoomDatabase { *; }
 -keep class com.songguomusic.app.data.**_Impl { *; }
-
-# OpenCC4j loads conversion tables via classpath reflection
--keep class com.github.houbb.opencc4j.** { *; }
--keep class com.github.houbb.heaven.** { *; }
--dontwarn com.github.houbb.**
-
-# Kyant Backdrop runtime shader & shapes
--keep class com.kyant.backdrop.** { *; }
--keep class com.kyant.shapes.** { *; }
 
 # OkHttp / Okio / Conscrypt optional platform references
 -dontwarn okhttp3.**

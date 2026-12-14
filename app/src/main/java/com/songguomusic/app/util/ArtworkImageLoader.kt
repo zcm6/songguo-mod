@@ -59,7 +59,9 @@ internal fun createArtworkImageLoader(
     loader = ImageLoader.Builder(context)
         .memoryCache {
             MemoryCache.Builder()
-                .maxSizePercent(context, 0.25)
+                // Use the ordinary memory class, even with the audio renderer's larger heap.
+                .maxSizeBytes((context.getSystemService(android.app.ActivityManager::class.java)
+                    ?.memoryClass ?: 128) * 1024L * 1024L / 4)
                 .strongReferencesEnabled(true)
                 .weakReferencesEnabled(true)
                 .build()
@@ -70,7 +72,7 @@ internal fun createArtworkImageLoader(
         .maxBitmapSize(Size(2560, 2560))
         .components {
             add(ArtworkRequestInterceptor({ loader }, importer, memoryKeys))
-            add(LegacyArtworkCacheInterceptor(importer, memoryKeys))
+            add(LegacyArtworkCacheInterceptor({ loader }, importer, memoryKeys))
             add(ArtworkNetworkFetcherFactory(context, client))
         }
         .apply(configure)
@@ -192,8 +194,11 @@ private class KnownMemoryKeyIndex {
     }
 }
 
+private val LegacyImportHandledKey = coil3.Extras.Key(false)
+
 /** Also preserve old cached avatars/attachments that do not opt in to artwork resizing. */
 private class LegacyArtworkCacheInterceptor(
+    private val imageLoader: () -> ImageLoader,
     private val importer: LegacyArtworkCacheImporter,
     private val memoryKeys: KnownMemoryKeyIndex,
 ) : Interceptor {
@@ -205,7 +210,12 @@ private class LegacyArtworkCacheInterceptor(
             is coil3.Uri -> data.toString()
             else -> null
         }
-        if (url != null && importer.hasLegacyJournal() && request.allowsLegacyImport()) {
+        val alreadyHandled = request.extras[LegacyImportHandledKey] == true
+        val inMemory = url != null && request.memoryCachePolicy.readEnabled &&
+            memoryKeys.contains(imageLoader(), url)
+        if (!alreadyHandled && !inMemory && url != null &&
+            importer.mayHaveLegacyJournal() && request.allowsLegacyImport()
+        ) {
             importer.importIfAbsent(request.diskCacheKey ?: url)
         }
         val result = chain.withRequest(request).proceed()
@@ -227,7 +237,10 @@ private class ArtworkRequestInterceptor(
         val height = (chain.size.height as? Dimension.Pixels)?.px
         val side = if (width != null && height != null) maxOf(width, height) else null
         val plan = artworkRequestPlan(artwork.uri.toString(), side)
-        val request = chain.request.newBuilder().data(plan.download).build()
+        val request = chain.request.newBuilder()
+            .data(plan.download)
+            .apply { extras[LegacyImportHandledKey] = true }
+            .build()
         val loader = imageLoader()
         // Zero-IO memory fast path: when Coil already holds this resized/original key in memory,
         // skip the request gate and disk probes completely.
@@ -235,7 +248,7 @@ private class ArtworkRequestInterceptor(
             return chain.withRequest(request).proceed()
         }
         return gate.withRequest(plan.download) {
-            if (importer.hasLegacyJournal() && request.allowsLegacyImport()) {
+            if (importer.mayHaveLegacyJournal() && request.allowsLegacyImport()) {
                 importer.importIfAbsent(plan.download)
             }
             if (plan.resized) {
@@ -256,7 +269,7 @@ private class ArtworkRequestInterceptor(
         val loader = imageLoader()
         val inMemory = request.memoryCachePolicy.readEnabled && memoryCacheContains(loader, url)
         val onDisk = !inMemory && request.diskCachePolicy.readEnabled && withContext(Dispatchers.IO) {
-            if (importer.hasLegacyJournal() && request.allowsLegacyImport()) importer.importIfAbsent(url)
+            if (importer.mayHaveLegacyJournal() && request.allowsLegacyImport()) importer.importIfAbsent(url)
             loader.diskCache?.openSnapshot(url)?.use { true } ?: false
         }
         if (!inMemory && !onDisk) return null

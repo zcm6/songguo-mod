@@ -129,27 +129,3 @@ internal class HomeListeningVisibility {
         mutableActive.value = owners.isNotEmpty()
     }
 }
-
-/**
- * Prime startup readiness with one real read, even if Home starts precomposed or covered.
- * Thereafter only a visible/resumed Home observes the display history query. Existing
- * shareIn replay and UI StateFlows retain their last values while this upstream sleeps.
- * Recollection deliberately forwards an equal snapshot: today's date may have changed.
- * This gates no listening writer, account work, archive consumer or history contents.
- */
-@OptIn(ExperimentalCoroutinesApi::class)
-internal fun <T> Flow<T>.primeHomeListeningHistory(surfaceActive: Flow<Boolean>): Flow<T> = flow {
-    var primed = false
-    emitAll(surfaceActive.distinctUntilChanged().flatMapLatest { active ->
-        val reads = when {
-            active -> this@primeHomeListeningHistory
-            !primed -> this@primeHomeListeningHistory.take(1)
-            else -> emptyFlow()
-        }
-        reads.transform { value ->
-            emit(value)
-            // Set only after the real value has crossed the output boundary.
-            primed = true
-        }
-    })
-}

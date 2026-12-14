@@ -37,14 +37,11 @@ class PlaylistRepository @Inject constructor(
 
     val favoriteIdsForUi = favoriteIds.shareIn(
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
-        started = SharingStarted.WhileSubscribed(60_000L),
+        started = SharingStarted.WhileSubscribed(5_000L),
         replay = 1,
     )
 
     internal val playlistMemberships = playlistDao.observeAllSongs()
-
-    val playlistSongCounts: Flow<Map<Long, Int>> = playlistDao.observeSongCounts()
-        .map { rows -> rows.associate { it.playlistId to it.songCount } }
 
     fun observePlaylist(id: Long): Flow<PlaylistEntity?> =
         if (id == FAVORITES_PLAYLIST_ID) {

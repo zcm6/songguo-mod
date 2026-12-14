@@ -71,6 +71,10 @@ fun MusicTimeArchiveScreen(
     val slot = LocalRootArchiveRetentionSlot.current
     val listeningWall: HomeListeningWallViewModel = hiltViewModel(key = "archive_listening_wall")
     val offscreen = slot?.offscreen?.value == true
+    DisposableEffect(viewModel, isPageActive, offscreen) {
+        viewModel.setPageActive(isPageActive && !offscreen)
+        onDispose { viewModel.setPageActive(false) }
+    }
     val state = archiveUiValue(viewModel.state, slot)
     val history = archiveUiValue(historyViewModel.state, slot)
     if (slot != null) {

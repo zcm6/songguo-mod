@@ -9,10 +9,12 @@ import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.resolvedPlaybackQuality
 import com.songguomusic.app.data.prefs.PlaybackInterruptionSettings
+import com.songguomusic.app.data.remote.PRIVATE_PLAYBACK_MARKER
 import com.songguomusic.app.data.remote.NeteasePlaybackResponse
 import com.songguomusic.app.data.remote.sessionExpired
 import java.lang.reflect.Proxy
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -42,6 +44,7 @@ class PrimaryPlaybackControllerTest {
         var overlap = false
         var playing = false
         var clears = 0
+        var focusResult = AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         var requests = 0
         var abandons = 0
         var positionMs = 10_000L
@@ -68,7 +71,7 @@ class PrimaryPlaybackControllerTest {
         val focus = SharedAudioFocusManager(
             createRequest = { callback ->
                 focusEvent = callback
-                PlaybackFocusRequest({ requests++; true }) { abandons++ }
+                PlaybackFocusRequest({ requests++; focusResult }) { abandons++ }
             },
             initialAllowConcurrent = false,
             onDuckScaleChanged = {},
@@ -101,6 +104,90 @@ class PrimaryPlaybackControllerTest {
             controller.beginRefresh(if (player.playWhenReady) PlaybackStart(focus) else null)
             return true
         }
+    }
+
+    @Test fun changingQualityOrAccountInvalidatesCachedAuthorityInFlightWriterAndSilentUrl() {
+        val source = MusicSource.NETEASE
+        val scoped = netease.copy(
+            remoteStreamUrl = "https://example.invalid/track.flac",
+            platformData = mapOf(PRIVATE_PLAYBACK_MARKER to "dedicated"),
+        )
+        val primary = neteaseAudioFingerprint(false, "7", "cookie", "4", "true")
+        val dedicated = neteaseAudioFingerprint(true, "7", "cookie", "4", "true")
+        assertTrue(primary != dedicated)
+        for (switchAccount in listOf(true, false)) {
+            val accounts = PlaybackAuthorities()
+            val cache = ScopedPlaybackCache(accounts)
+            val owner = accounts.owner(scoped)
+            val quality = PlaybackQuality.LOSSLESS
+            val old = cache.revision(source)
+            val entry = PrewarmedOnlineUrl(scoped, owner, quality, 1L)
+            val writer = Job()
+            cache.transfer = source to writer
+            cache.prewarmedOnlineUrls["uid"] = entry
+            assertTrue(cache.publish(owner, old, quality, true, dedicated))
+            assertEquals(dedicated, cache.authority(scoped, quality))
+            assertNull(cache.authority(netease, quality))
+            assertNull(cache.authority(scoped, PlaybackQuality.STANDARD))
+            assertTrue(entry.matches(scoped, accounts, quality, 2L))
+            assertFalse(entry.matches(scoped, accounts, PlaybackQuality.STANDARD, 2L))
+            assertFalse(PrewarmedOnlineUrl(scoped.copy(isTrial = true), owner, quality, 1L)
+                .matches(scoped, accounts, quality, 2L))
+            val affected = setOf(source)
+            cache.invalidate(affected)
+            if (switchAccount) accounts.invalidate(affected)
+            assertTrue(writer.isCancelled)
+            assertTrue(cache.prewarmedOnlineUrls.isEmpty())
+            assertNull(cache.authority(scoped, quality))
+            assertFalse(cache.publish(owner, old, quality, true, dedicated))
+            if (switchAccount) assertFalse(entry.matches(scoped, accounts, quality, 2L))
+        }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    @Test fun localToDedicatedFusionRetractsOnlyTheRevokedNextOccurrence() {
+        val accounts = PlaybackAuthorities()
+        val local = song(-42L, MusicSource.LOCAL).copy(localContentUri = "content://example/track")
+        val owners = CrossfadeOwners(accounts.owner(local), accounts.owner(netease))
+        val appended = PrimaryMedia(netease.stableKey, owners.incoming, 23L)
+        val removed = mutableListOf<Int>()
+        val player = Proxy.newProxyInstance(Player::class.java.classLoader, arrayOf(Player::class.java)) { _, method, args ->
+            when (method.name) {
+                "getMediaItemCount" -> 2
+                "getCurrentMediaItemIndex" -> 0
+                "removeMediaItem" -> removed.add(args!![0] as Int)
+                else -> error("Unexpected player call " + method.name)
+            }
+        } as Player
+        val affected = privatePlaybackSources(toggleChanged = false)
+        assertTrue(owners.isCurrent(accounts))
+        assertTrue(owners.involves(affected))
+        accounts.invalidate(affected)
+        assertTrue(accounts.isCurrent(owners.outgoing))
+        assertFalse(owners.isCurrent(accounts))
+        player.retractFusionItem(appended) { appended.copy(queueItemUid = 24L) }
+        player.retractFusionItem(appended) { appended.copy(owner = accounts.owner(netease)) }
+        assertTrue(removed.isEmpty())
+        player.retractFusionItem(appended) { appended }
+        assertEquals(listOf(1), removed)
+    }
+
+    @Test fun clearingQueueRevokesDelayedGrantAndPendingStart() {
+        val deck = Deck()
+        deck.focusResult = AudioManager.AUDIOFOCUS_REQUEST_DELAYED
+        val start = PlaybackStart(deck.focus)
+        val request = deck.controller.advance(start)
+        deck.media = deck.controller.identity(netease, 1L)
+        assertFalse(deck.controller.startPending(request) { deck.start() })
+        assertTrue(deck.focus.isDelayedFocusPending)
+        val late = deck.focusEvent
+        deck.controller.clearQueue()
+        late(AudioManager.AUDIOFOCUS_GAIN)
+        assertFalse(start.isAuthorized())
+        assertFalse(deck.controller.startPending(request) { deck.start() })
+        assertTrue(deck.played.isEmpty())
+        assertEquals(1, deck.abandons)
+        assertFalse(deck.focus.hasFocus || deck.focus.isDelayedFocusPending)
     }
 
     @Test fun transientLossDuringErrorRefreshWithAutoResumeEnabled() = verifyInterruptedErrorRefresh(true)

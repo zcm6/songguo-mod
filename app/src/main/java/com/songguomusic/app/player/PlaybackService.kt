@@ -87,9 +87,10 @@ class PlaybackService : MediaSessionService() {
         setMediaNotificationProvider(ArtworkNotificationProvider(
             SongMediaNotificationProvider(this), ::refreshNotificationAfterArtwork,
         ))
-        // Media3 1.11 otherwise keeps paused/ended playback foreground for ten minutes.
-        // Preserve SONG's own online-transition grace and focus-interruption hold instead.
-        setForegroundServiceTimeoutMs(0L)
+        // Media3 1.11 defaults to a 10-minute foreground timeout; 0 ms is too aggressive because
+        // any single-frame recovery/swap/focus transition in the background demotes FGS and triggers
+        // ForegroundServiceStartNotAllowedException on resume. Use a tight 15 s grace instead.
+        setForegroundServiceTimeoutMs(15_000L)
         // Match the former notification contract: a stopped/failed idle player is hidden.
         setShowNotificationForIdlePlayer(SHOW_NOTIFICATION_FOR_IDLE_PLAYER_NEVER)
         val initialSessionPlayer = MediaSessionPlayer(playerController)
@@ -252,7 +253,8 @@ class PlaybackService : MediaSessionService() {
         val player = playerController.activePlayerOrNull()
         if (playerController.interruptionResumePending.value ||
             playerController.onlineTransitionPending.value ||
-            playerController.crossfadeForegroundHold.value
+            playerController.crossfadeForegroundHold.value ||
+            (player != null && playerController.isExpectingInterruptionResume(player))
         ) return
         if (player == null ||
             !player.playWhenReady ||

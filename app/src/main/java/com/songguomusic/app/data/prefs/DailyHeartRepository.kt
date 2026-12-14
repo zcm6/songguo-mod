@@ -1,5 +1,8 @@
 package com.songguomusic.app.data.prefs
 
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+
 import android.content.Context
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -81,14 +84,19 @@ class DailyHeartRepository @Inject constructor(
     private val recordingFailed = MutableStateFlow(false)
 
     internal val history: Flow<DailyHeartHistory?> = combine(
-        context.statsDataStore.data.map { prefs ->
-            prefs[historyKey]?.let { decodeDailyHearts(it, json) }?.let { stored ->
-                DailyHeartHistory(LocalDate.parse(stored.startedOn), stored.days.mapKeys { LocalDate.parse(it.key) }
-                    .mapValues { it.value.size })
+        context.statsDataStore.data
+            .map { prefs -> prefs[historyKey] }
+            .distinctUntilChanged()
+            .map { raw ->
+                raw?.let { decodeDailyHearts(it, json) }?.let { stored ->
+                    DailyHeartHistory(LocalDate.parse(stored.startedOn), stored.days.mapKeys { LocalDate.parse(it.key) }
+                        .mapValues { it.value.size })
+                }
             }
-        }.catch { emit(null) },
+            .flowOn(kotlinx.coroutines.Dispatchers.Default)
+            .catch { emit(null) },
         recordingFailed,
-    ) { history, failed -> if (failed) null else history }
+    ) { history, failed -> if (failed) null else history }.distinctUntilChanged()
 
     internal suspend fun ensureStarted() = withContext(NonCancellable) {
         try {

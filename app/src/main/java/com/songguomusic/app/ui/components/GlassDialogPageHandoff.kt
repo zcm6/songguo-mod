@@ -146,8 +146,7 @@ internal class GlassDialogPageHandoff internal constructor(
             ?: source.recentAnchorReturnTarget()
         val anchor = if (sourceKey != null) live() else source.recentAnchor()
         val visual = anchor?.visual
-        if (anchor == null || visual == null || !visual.available ||
-            visual.layer.size.width <= 0 || visual.layer.size.height <= 0) {
+        if (anchor == null || visual == null || !visual.hasRecordedPixels) {
             failure = "The selected live row has no painted source anchor"
             return null
         }

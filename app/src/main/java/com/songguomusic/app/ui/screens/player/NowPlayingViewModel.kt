@@ -54,6 +54,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -229,17 +230,9 @@ class NowPlayingViewModel @Inject constructor(
 
     init {
         viewModelScope.launch {
-            kotlinx.coroutines.delay(450L)
+            kotlinx.coroutines.delay(1_800L)
             runCatching { neteaseAccountRepository.refreshSvipStatus() }
             runCatching { neteasePlaybackAccountRepository.refreshSessionAndSvip() }
-        }
-        viewModelScope.launch {
-            neteaseAccountRepository.session.map { it?.profile?.userId }.distinctUntilChanged().collectLatest { account ->
-                if (account != null) {
-                    delay(450L)
-                    runCatching { neteaseAccountRepository.refreshLikedSongs() }
-                }
-            }
         }
     }
 
@@ -277,17 +270,20 @@ class NowPlayingViewModel @Inject constructor(
                 }
             }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(60_000L), PlayingLyricsState())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), PlayingLyricsState())
 
     /** 专辑封面主色调，用于粒子与歌词舞台着色 */
+    private val lastArtworkTint = LastArtworkTint(context)
     val paletteColors: StateFlow<List<Color>> = currentSong
         .map { it?.albumArtUri }
         .distinctUntilChanged()
         .mapLatest { artwork -> if (artwork == null) emptyList() else loadPalette(artwork) }
         // Missing metadata / a failed request must not flash the fallback hue between tracks.
         .filter { it.isNotEmpty() }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(60_000L),
-            LastArtworkTint(context).read()?.let { listOf(Color(it)) } ?: emptyList())
+        .onStart {
+            withContext(Dispatchers.IO) { lastArtworkTint.read() }?.let { emit(listOf(Color(it))) }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
     private suspend fun loadPalette(artwork: android.net.Uri): List<Color> = withContext(Dispatchers.IO) {
         try {

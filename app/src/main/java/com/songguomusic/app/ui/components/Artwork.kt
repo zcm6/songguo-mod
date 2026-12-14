@@ -209,12 +209,13 @@ fun ArtworkImage(
             !loadingPlayerArtwork && asyncLoadSuccessful != true -> heldPlayerArtwork?.failed(displayIdentity)
         }
     }
-    var originCoordinates by remember(originSong?.stableKey, displayIdentity) { mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null) }
-    val originToken = com.songguomusic.app.ui.motion.RegisterSongPlayerArtwork(originSong, { originCoordinates },
+    val originCoordinates = remember(originSong?.stableKey, displayIdentity) {
+        arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1)
+    }
+    val originToken = com.songguomusic.app.ui.motion.RegisterSongPlayerArtwork(originSong, { originCoordinates[0] },
         uri != null && (prepared != null || loadedOriginIdentity == displayIdentity), originInstance)
     val originOwner = com.songguomusic.app.ui.motion.LocalSurfaceOwner.current
-    val originHidden = originOwner != null && originSong != null &&
-        com.songguomusic.app.ui.motion.LocalSongPlayerArtworkHidden.current(originOwner, originSong.stableKey, uri?.toString(), originToken)
+    val artworkHiddenCheck = com.songguomusic.app.ui.motion.LocalSongPlayerArtworkHidden.current
     LaunchedEffect(uri, prepared) {
         if (uri == null || prepared != null) onLoadSettled?.invoke()
         if (prepared != null) onLoadSuccess?.invoke()
@@ -233,8 +234,12 @@ fun ArtworkImage(
     val hasOpaqueArtwork = realPainter != null || asyncLoadSuccessful == true
     Box(
         modifier = modifier
-            .then(if (originSong != null) Modifier.onGloballyPositioned { originCoordinates = it }
-                .graphicsLayer { alpha = if (originHidden) 0f else 1f }
+            .then(if (originSong != null) Modifier.onGloballyPositioned { originCoordinates[0] = it }
+                .graphicsLayer {
+                    val hidden = originOwner != null &&
+                        artworkHiddenCheck(originOwner, originSong.stableKey, uri?.toString(), originToken)
+                    alpha = if (hidden) 0f else 1f
+                }
                 .testTag("song_player_artwork_" + originSong.stableKey)
                 .semantics {
                     uri?.let { this[PlayerCoverUriKey] = it.toString() }

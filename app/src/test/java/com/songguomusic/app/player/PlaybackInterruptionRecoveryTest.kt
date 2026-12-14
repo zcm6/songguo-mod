@@ -13,6 +13,46 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackInterruptionRecoveryTest {
+    @Test fun delayedGrantOnlyWakesLivePermitAndLateGainCannotRevivePauseOrUnplug() {
+        for (cancel in listOf("pause", "unplug", "none")) {
+            val session = InterruptionResumeSession()
+            val permit = session.begin("track", 0L, external = true)
+            val callbacks = mutableListOf<(Int) -> Unit>()
+            var wakeups = 0
+            var abandons = 0
+            val focus = SharedAudioFocusManager(
+                createRequest = { listener ->
+                    callbacks += listener
+                    PlaybackFocusRequest({ AudioManager.AUDIOFOCUS_REQUEST_DELAYED }) { abandons++ }
+                },
+                initialAllowConcurrent = false,
+                onDuckScaleChanged = {},
+                onFocusLost = { true },
+                onTransientFocusRegained = { wakeups++ },
+            )
+            val start = PlaybackStart(focus)
+            assertFalse(focus.acquireFocus(forceRequest = true))
+            assertFalse(focus.acquireFocus())
+            assertTrue(focus.isDelayedFocusPending)
+            assertFalse(focus.hasFocus)
+            val old = callbacks.single()
+            if (cancel != "none") {
+                if (cancel == "pause") session.cancel()
+                else assertFalse(session.canResume(permit, "track", 50L, false) { false })
+                focus.cancelPendingResume()
+                assertFalse(start.isAuthorized())
+                assertFalse(focus.acquireFocus())
+            }
+            old(AudioManager.AUDIOFOCUS_GAIN)
+            val live = cancel == "none"
+            assertEquals(live, focus.hasFocus)
+            assertEquals(if (live) 1 else 0, wakeups)
+            assertEquals(if (live) 0 else 1, abandons)
+            assertEquals(live, session.canResume(permit, "track", 100L, false) { true })
+            if (live) assertTrue(focus.acquireFocus())
+        }
+    }
+
     @Test fun unplugAfterTransientLossRevokesLeaseAndIgnoresLateGainEvenAfterNewPlay() {
         val callbacks = mutableListOf<(Int) -> Unit>()
         var abandoned = 0
@@ -20,7 +60,7 @@ class PlaybackInterruptionRecoveryTest {
         val focus = SharedAudioFocusManager(
             createRequest = { listener ->
                 callbacks += listener
-                PlaybackFocusRequest({ true }) { abandoned++ }
+                PlaybackFocusRequest({ AudioManager.AUDIOFOCUS_REQUEST_GRANTED }) { abandoned++ }
             },
             initialAllowConcurrent = false,
             onDuckScaleChanged = {},
@@ -51,7 +91,7 @@ class PlaybackInterruptionRecoveryTest {
         val focus = SharedAudioFocusManager(
             createRequest = { listener ->
                 change = listener
-                PlaybackFocusRequest({ true }) { abandoned++ }
+                PlaybackFocusRequest({ AudioManager.AUDIOFOCUS_REQUEST_GRANTED }) { abandoned++ }
             },
             initialAllowConcurrent = false,
             onDuckScaleChanged = {},
@@ -81,7 +121,7 @@ class PlaybackInterruptionRecoveryTest {
         val focus = SharedAudioFocusManager(
             createRequest = { callback ->
                 change = callback
-                PlaybackFocusRequest({ requests++; true }) {}
+                PlaybackFocusRequest({ requests++; AudioManager.AUDIOFOCUS_REQUEST_GRANTED }) {}
             },
             initialAllowConcurrent = false,
             onDuckScaleChanged = {},
@@ -113,6 +153,16 @@ class PlaybackInterruptionRecoveryTest {
         assertFalse(focus.hasFocus)
     }
 
+    @Test fun missingRoutePauseOrDifferentOccurrencePermanentlyRevokesBorrowedPermit() {
+        for (reason in listOf("route", "pause", "duplicate")) {
+            val session = InterruptionResumeSession()
+            val permit = session.begin("uid:1", 0L, external = true)
+            val uid = if (reason == "duplicate") "uid:2" else "uid:1"
+            assertFalse(session.canResume(permit, uid, 1L, reason == "pause") { reason != "route" })
+            assertFalse(session.canResume(permit, "uid:1", 2L, false) { true })
+        }
+    }
+
     @Test fun newInterruptionOfSameTrackCannotReuseAnEarlierRefresh() {
         val session = InterruptionResumeSession()
         val old = session.begin("same", 0, external = true)
@@ -130,15 +180,15 @@ class PlaybackInterruptionRecoveryTest {
         assertFalse(gate.sample("track-1", nowMs = 1_300L, musicActive = false, communicationActive = false))
         // Other app plays short video.
         assertFalse(gate.sample("track-1", nowMs = 2_000L, musicActive = true, communicationActive = false))
-        // User swipes to next video: 1.2s silent gap (< 1.6s OBSERVED_MEDIA_QUIET_MS) must NOT blast music.
+        // User swipes to next video: 1.8s silent gap (< 2.2s OBSERVED_MEDIA_QUIET_MS) must NOT blast music.
         assertFalse(gate.sample("track-1", nowMs = 3_000L, musicActive = false, communicationActive = false))
-        assertFalse(gate.sample("track-1", nowMs = 4_200L, musicActive = false, communicationActive = false))
+        assertFalse(gate.sample("track-1", nowMs = 4_800L, musicActive = false, communicationActive = false))
         // Next video starts -> resets quiet clock.
-        assertFalse(gate.sample("track-1", nowMs = 4_400L, musicActive = true, communicationActive = false))
-        // Video ends and stays silent for >= 1.6s -> resumes cleanly.
-        assertFalse(gate.sample("track-1", nowMs = 5_000L, musicActive = false, communicationActive = false))
-        assertFalse(gate.sample("track-1", nowMs = 6_400L, musicActive = false, communicationActive = false))
-        assertTrue(gate.sample("track-1", nowMs = 6_650L, musicActive = false, communicationActive = false))
+        assertFalse(gate.sample("track-1", nowMs = 5_000L, musicActive = true, communicationActive = false))
+        // Video ends and stays silent for >= 2.2s -> resumes cleanly.
+        assertFalse(gate.sample("track-1", nowMs = 5_600L, musicActive = false, communicationActive = false))
+        assertFalse(gate.sample("track-1", nowMs = 7_600L, musicActive = false, communicationActive = false))
+        assertTrue(gate.sample("track-1", nowMs = 7_850L, musicActive = false, communicationActive = false))
         assertFalse(gate.pending)
     }
 
@@ -148,17 +198,43 @@ class PlaybackInterruptionRecoveryTest {
         assertFalse(gate.sample("track-2", nowMs = 600L, musicActive = false, communicationActive = true))
         // Call ends at 2_000ms.
         assertFalse(gate.sample("track-2", nowMs = 2_000L, musicActive = false, communicationActive = false))
-        assertFalse(gate.sample("track-2", nowMs = 2_900L, musicActive = false, communicationActive = false))
-        // After 1.1s transient quiet settle window -> resumes.
-        assertTrue(gate.sample("track-2", nowMs = 3_150L, musicActive = false, communicationActive = false))
+        assertFalse(gate.sample("track-2", nowMs = 3_300L, musicActive = false, communicationActive = false))
+        // After 1.5s observed transient quiet settle window -> resumes even if OS dropped AUDIOFOCUS_GAIN.
+        assertTrue(gate.sample("track-2", nowMs = 3_550L, musicActive = false, communicationActive = false))
+    }
+
+    @Test fun unobservedTransientVoiceRecordingDoesNotStealFocusBackEarly() {
+        val gate = InterruptionResumeGate()
+        gate.arm("track-rec", nowMs = 0L, transient = true)
+        // User holds WeChat "Hold to Talk" for 8 seconds (no STREAM_MUSIC, MODE_NORMAL).
+        assertFalse(gate.sample("track-rec", nowMs = 600L, musicActive = false, communicationActive = false))
+        assertFalse(gate.sample("track-rec", nowMs = 3_000L, musicActive = false, communicationActive = false))
+        assertFalse(gate.sample("track-rec", nowMs = 8_000L, musicActive = false, communicationActive = false))
+        assertFalse(gate.sample("track-rec", nowMs = 15_000L, musicActive = false, communicationActive = false))
+        // Only after full 15s leak fallback window (if the app forgot abandonAudioFocus) does fallback trigger.
+        assertTrue(gate.sample("track-rec", nowMs = 15_700L, musicActive = false, communicationActive = false))
     }
 
     @Test fun unobservedPermanentInterruptionWaitsFullGraceWindow() {
         val gate = InterruptionResumeGate()
         gate.arm("track-3", nowMs = 10_000L, transient = false)
         assertFalse(gate.sample("track-3", nowMs = 10_600L, musicActive = false, communicationActive = false))
-        assertFalse(gate.sample("track-3", nowMs = 12_200L, musicActive = false, communicationActive = false))
-        assertTrue(gate.sample("track-3", nowMs = 12_500L, musicActive = false, communicationActive = false))
+        assertFalse(gate.sample("track-3", nowMs = 13_800L, musicActive = false, communicationActive = false))
+        assertTrue(gate.sample("track-3", nowMs = 14_100L, musicActive = false, communicationActive = false))
+    }
+
+    @Test fun additionalPermanentFocusLossDowngradesTransientAndResetsQuietWindow() {
+        val gate = InterruptionResumeGate()
+        gate.arm("track-4", nowMs = 0L, transient = true)
+        assertFalse(gate.sample("track-4", nowMs = 600L, musicActive = true, communicationActive = false))
+        assertFalse(gate.sample("track-4", nowMs = 1_500L, musicActive = false, communicationActive = false))
+        // Before transient quiet completes, a video app sends permanent AUDIOFOCUS_LOSS.
+        gate.onAdditionalFocusLoss(nowMs = 2_000L, transient = false)
+        assertFalse(gate.sample("track-4", nowMs = 2_300L, musicActive = false, communicationActive = false))
+        // Quiet timer restarted at 2_500ms and now requires full OBSERVED_MEDIA_QUIET_MS (2.2s).
+        assertFalse(gate.sample("track-4", nowMs = 2_500L, musicActive = false, communicationActive = false))
+        assertFalse(gate.sample("track-4", nowMs = 4_500L, musicActive = false, communicationActive = false))
+        assertTrue(gate.sample("track-4", nowMs = 4_800L, musicActive = false, communicationActive = false))
     }
 
     @Test fun ghostUnknownUsageDoesNotBlockRecoveryWhileRealInterruptionsDo() {
@@ -191,5 +267,52 @@ class PlaybackInterruptionRecoveryTest {
         assertTrue(isExternalPlaybackDeviceType(AudioDeviceInfo.TYPE_USB_HEADSET))
         assertFalse(isExternalPlaybackDeviceType(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER))
         assertFalse(isExternalPlaybackDeviceType(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE))
+    }
+
+    @Test fun interruptionWatchSurvivesIdleAndStopsOnlyOnResumeOrTrackChange() {
+        // Still paused on the same track (even if ExoPlayer went STATE_IDLE while paused during a call).
+        assertTrue(
+            shouldContinueInterruptionWatch(
+                playWhenReady = false,
+                transientlySuppressed = false,
+                liveTrackId = "track-1",
+                watchedTrackId = "track-1",
+            ),
+        )
+        // Transiently suppressed while playWhenReady stays true -> keep watching.
+        assertTrue(
+            shouldContinueInterruptionWatch(
+                playWhenReady = true,
+                transientlySuppressed = true,
+                liveTrackId = "track-1",
+                watchedTrackId = "track-1",
+            ),
+        )
+        // Playback resumed unsuppressed -> stop watching.
+        assertFalse(
+            shouldContinueInterruptionWatch(
+                playWhenReady = true,
+                transientlySuppressed = false,
+                liveTrackId = "track-1",
+                watchedTrackId = "track-1",
+            ),
+        )
+        // Track changed or cleared -> stop watching.
+        assertFalse(
+            shouldContinueInterruptionWatch(
+                playWhenReady = false,
+                transientlySuppressed = false,
+                liveTrackId = "track-2",
+                watchedTrackId = "track-1",
+            ),
+        )
+        assertFalse(
+            shouldContinueInterruptionWatch(
+                playWhenReady = false,
+                transientlySuppressed = false,
+                liveTrackId = null,
+                watchedTrackId = "track-1",
+            ),
+        )
     }
 }

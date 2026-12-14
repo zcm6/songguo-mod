@@ -213,9 +213,4 @@ internal fun parseQishuiSongSearchPage(root: JsonObject, offset: Int, limit: Int
 }
 
 // These are the original local fallback IDs; stored queues and artwork caches depend on them.
-internal fun searchStableId(value: String): Long {
-    val bytes = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
-    var result = 0L
-    for (index in 0 until 8) result = (result shl 8) or (bytes[index].toLong() and 0xff)
-    return result and Long.MAX_VALUE
-}
+internal fun searchStableId(value: String): Long = com.songguomusic.app.util.stableSha256Id(value)

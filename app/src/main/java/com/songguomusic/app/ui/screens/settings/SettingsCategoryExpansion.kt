@@ -583,6 +583,7 @@ private fun SettingsCategoryInputPlane(
     content: @Composable () -> Unit,
 ) {
     val layer = rememberGraphicsLayer()
+    var hasRecorded by remember(layer) { mutableStateOf(false) }
     val currentInputActive by rememberUpdatedState(inputActive)
     Layout(modifier = modifier.drawWithContent {
         // An active producer records first; this pointer-free parent paints once.
@@ -592,11 +593,16 @@ private fun SettingsCategoryInputPlane(
     }, content = {
         Box(Modifier.drawWithContent {
             layer.record { this@drawWithContent.drawContent() }
+            if (!hasRecorded && layer.size.width > 0 && layer.size.height > 0) {
+                hasRecorded = true
+            }
         }) { content() }
     }) { measurables, constraints ->
         val body = measurables.single().measure(constraints)
         layout(body.width, body.height) {
-            if (currentInputActive()) body.place(0, 0)
+            // If Settings enters for the first time while already covered (e.g. Account card opened
+            // mid-transition), place once to record its initial pixels so the glass card never blanks.
+            if (currentInputActive() || !hasRecorded) body.place(0, 0)
         }
     }
 }

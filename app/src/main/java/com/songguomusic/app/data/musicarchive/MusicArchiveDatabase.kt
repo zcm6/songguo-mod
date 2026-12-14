@@ -86,22 +86,19 @@ interface MusicArchiveDao {
     @Query("SELECT * FROM music_archive_memories ORDER BY id ASC")
     suspend fun memoriesForBackup(): List<MusicArchiveMemoryEntity>
 
-    @Query("""SELECT
-        (SELECT COALESCE(SUM(s.listenedMs),0) FROM listening_segments s INNER JOIN listening_events e ON e.eventId=s.eventId
-            WHERE s.date BETWEEN :from AND :to AND s.listenedMs>0 AND e.confirmedListenedMs>=:minimumListenedMs
-            $CALENDAR_SOURCE_FILTER_SQL) AS recordedListenedMs,
+    @Query("""WITH qualifying AS (
+        SELECT s.date, s.eventId, s.listenedMs, e.trackKey, e.accountScopeKey
+        FROM listening_segments s INNER JOIN listening_events e ON e.eventId=s.eventId
+        WHERE s.date BETWEEN :from AND :to AND s.listenedMs>0 AND e.confirmedListenedMs>=:minimumListenedMs
+        $CALENDAR_SOURCE_FILTER_SQL
+    ) SELECT
+        (SELECT COALESCE(SUM(listenedMs),0) FROM qualifying) AS recordedListenedMs,
         (SELECT COALESCE(SUM(listenedMs),0) FROM listening_legacy_days
             WHERE :excludedSourceKeys='' AND date BETWEEN :from AND :to) AS legacyListenedMs,
-        (SELECT COUNT(DISTINCT s.date) FROM listening_segments s INNER JOIN listening_events e ON e.eventId=s.eventId
-            WHERE s.date BETWEEN :from AND :to AND s.listenedMs>0 AND e.confirmedListenedMs>=:minimumListenedMs
-            $CALENDAR_SOURCE_FILTER_SQL) AS recordedDayCount,
+        (SELECT COUNT(DISTINCT date) FROM qualifying) AS recordedDayCount,
         (SELECT COUNT(*) FROM listening_legacy_days WHERE :excludedSourceKeys='' AND date BETWEEN :from AND :to) AS legacyDayCount,
-        (SELECT COUNT(*) FROM (SELECT e.trackKey,e.accountScopeKey FROM listening_events e INNER JOIN listening_segments s ON e.eventId=s.eventId
-            WHERE s.date BETWEEN :from AND :to AND s.listenedMs>0 AND e.confirmedListenedMs>=:minimumListenedMs
-            $CALENDAR_SOURCE_FILTER_SQL GROUP BY e.trackKey,e.accountScopeKey)) AS totalTrackCount,
-        (SELECT COUNT(DISTINCT s.eventId) FROM listening_segments s INNER JOIN listening_events e ON e.eventId=s.eventId
-            WHERE s.date BETWEEN :from AND :to AND s.listenedMs>0 AND e.confirmedListenedMs>=:minimumListenedMs
-            $CALENDAR_SOURCE_FILTER_SQL) AS eventCount""")
+        (SELECT COUNT(*) FROM (SELECT trackKey, accountScopeKey FROM qualifying GROUP BY trackKey, accountScopeKey)) AS totalTrackCount,
+        (SELECT COUNT(DISTINCT eventId) FROM qualifying) AS eventCount""")
     suspend fun monthSummary(from: String, to: String, minimumListenedMs: Long,
         excludedSourceKeys: String): MusicArchiveMonthSummaryRow
 

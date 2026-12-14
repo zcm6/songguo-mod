@@ -95,6 +95,7 @@ internal class EmilySceneRetainer private constructor(private val activity: Comp
         main.removeCallbacks(expireParked)
         main.removeCallbacks(evictExpiredWhileFrozen)
         prewarmExpiresAtMs = null
+        foregroundParkedExpiresAtMs = null
         scene?.parkForReuse()
         (scene?.parent as? ViewGroup)?.removeView(scene)
         if (scene?.canReuse != true || client !== http || discardOnRelease) {
@@ -113,6 +114,7 @@ internal class EmilySceneRetainer private constructor(private val activity: Comp
                 view.parkForReuse()
                 (view.parent as? ViewGroup)?.removeView(view)
                 if (discardOnRelease) clearParked() else {
+                    foregroundParkedExpiresAtMs = SystemClock.elapsedRealtime() + FOREGROUND_PARKED_RETAIN_MS
                     scheduleParkedEviction()
                     scheduleDrawingBufferParking(view)
                 }
@@ -130,17 +132,17 @@ internal class EmilySceneRetainer private constructor(private val activity: Comp
         scene = null
         client = null
         prewarmExpiresAtMs = null
+        foregroundParkedExpiresAtMs = null
         discardOnRelease = false
     }
+
+    private var foregroundParkedExpiresAtMs: Long? = null
 
     private fun parkedDeadlineMs(): Long? {
         val backgroundDeadline = hiddenAtMs?.let { it + BACKGROUND_RETAIN_MS }
         val prewarmDeadline = prewarmExpiresAtMs
-        return when {
-            backgroundDeadline == null -> prewarmDeadline
-            prewarmDeadline == null -> backgroundDeadline
-            else -> minOf(backgroundDeadline, prewarmDeadline)
-        }
+        val foregroundDeadline = foregroundParkedExpiresAtMs
+        return listOfNotNull(backgroundDeadline, prewarmDeadline, foregroundDeadline).minOrNull()
     }
 
     private fun scheduleParkedEviction() {
@@ -172,7 +174,7 @@ internal class EmilySceneRetainer private constructor(private val activity: Comp
         }
     }
 
-    override fun onPause(owner: LifecycleOwner) = cancelDrawingBufferParking(restore = true)
+    override fun onPause(owner: LifecycleOwner) = cancelDrawingBufferParking(restore = false)
 
     override fun onStop(owner: LifecycleOwner) = markHidden()
 
@@ -243,6 +245,7 @@ internal class EmilySceneRetainer private constructor(private val activity: Comp
 
     companion object {
         private const val FOREGROUND_BUFFER_PARK_DELAY_MS = 60_000L
+        private const val FOREGROUND_PARKED_RETAIN_MS = 150_000L
         private const val BACKGROUND_RETAIN_MS = 60_000L
         private const val PREWARM_RETAIN_MS = 60_000L
         private const val PREWARM_PRESSURE_COOLDOWN_MS = 60_000L

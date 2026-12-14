@@ -13,10 +13,24 @@ import okhttp3.OkHttpClient
  */
 @Singleton
 class SongHttpClients @Inject constructor() {
+    @Volatile
+    private var transportInitialized = false
+
     private val transport by lazy {
+        transportInitialized = true
         OkHttpClient.Builder()
             .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
             .build()
+    }
+
+    /**
+     * Evicts idle pooled TCP sockets (e.g. after long background pause / Doze / network handoff)
+     * so URL refresh and audio streaming immediately open fresh sockets instead of stalling 15-18s
+     * on half-open dead sockets. Safe to call off the main thread; no-op before first network use.
+     */
+    fun evictIdleConnections() {
+        if (!transportInitialized) return
+        runCatching { transport.connectionPool.evictAll() }
     }
 
     /** Existing platform/API defaults; explicit per-request headers still win. */

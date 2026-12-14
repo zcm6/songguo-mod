@@ -181,8 +181,12 @@ internal fun SongChromeBottomNavigation(
                 }
                 if (accountHaloPhase != null) {
                     val latestBoundsEligibility by rememberUpdatedState(boundedAccountHalo)
-                    val useBoundedHalo by remember {
-                        derivedStateOf { Build.VERSION.SDK_INT >= 33 && latestBoundsEligibility() }
+                    val useBoundedHalo by remember(accountVisual) {
+                        // A closing card can give back input before its last painted frame.
+                        // Do not take the direct clock while the source is still leased.
+                        derivedStateOf {
+                            Build.VERSION.SDK_INT >= 33 && latestBoundsEligibility() && !accountVisual.replaced()
+                        }
                     }
                     AccountButtonHalo(Modifier.matchParentSize(), accountHaloPhase, useBoundedHalo) {
                         if (accountHaloOnCarrier && accountVisual.replaced()) 0f else accountHaloOpacity()

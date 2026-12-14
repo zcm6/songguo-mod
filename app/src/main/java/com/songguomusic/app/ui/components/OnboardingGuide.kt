@@ -1,5 +1,9 @@
 package com.songguomusic.app.ui.components
 
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+
 import android.graphics.RuntimeShader
 import android.os.Build
 import androidx.annotation.RequiresApi
@@ -677,16 +681,22 @@ internal fun OnboardingGuideOverlay(
 
         // Smooth optical rainbow halo phase (28ms cadence, matching AccountButtonHalo).
         var haloPhase by remember { mutableFloatStateOf(0.07f) }
-        LaunchedEffect(displayScene) {
-            var previous = withFrameNanos { it }
-            while (true) {
-                delay(28L)
-                withFrameNanos { now ->
-                    val elapsed = now - previous
-                    if (elapsed > 0L) {
-                        haloPhase = ((haloPhase + elapsed / 6_200_000_000.0) % 1.0).toFloat()
+        val haloLifecycle = LocalLifecycleOwner.current.lifecycle
+        val haloWindowFocused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+        val haloAnimated = haloWindowFocused && com.songguomusic.app.ui.motion.LocalSongMotion.current.animationsEnabled
+        LaunchedEffect(displayScene, haloLifecycle, haloAnimated) {
+            if (!haloAnimated) return@LaunchedEffect
+            haloLifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                var previous = withFrameNanos { it }
+                while (true) {
+                    delay(28L)
+                    withFrameNanos { now ->
+                        val elapsed = now - previous
+                        if (elapsed > 0L) {
+                            haloPhase = ((haloPhase + elapsed / 6_200_000_000.0) % 1.0).toFloat()
+                        }
+                        previous = now
                     }
-                    previous = now
                 }
             }
         }

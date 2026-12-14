@@ -83,6 +83,7 @@ class NeteasePlaylistViewModel @Inject constructor(
     private val playerController: PlayerController,
 ) : ViewModel() {
     private val playlistId: Long = checkNotNull(savedStateHandle["playlistId"])
+    internal val playback = PlaylistPlaybackBinding(playerController, "NETEASE:$playlistId")
     private val initialCached = accountRepository.peekCachedPlaylistSongs(playlistId)
     val playlist = MutableStateFlow<RemotePlaylist?>(initialCached?.first ?: accountRepository.cachedPlaylist(playlistId))
     val songs = MutableStateFlow<List<Song>>(initialCached?.second.orEmpty())
@@ -210,7 +211,7 @@ class NeteasePlaylistViewModel @Inject constructor(
                 val currentPlaylist = playlist.value
                 val started = playerController.playOnlineQueue(
                     songs = snapshot, startIndex = index, playableCurrent = playable,
-                    source = currentPlaylist?.name ?: "网易云歌单", playlistKey = "NETEASE:$playlistId",
+                    source = currentPlaylist?.name ?: "网易云歌单", playlistKey = playback.key,
                     playlistArtworkUrl = currentPlaylist?.coverUrl, shuffle = shuffle,
                 )
                 if (started) {
@@ -582,7 +583,7 @@ fun NeteasePlaylistScreen(
     val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
     val songArrival = Modifier.contentArrival(viewModel, hasContent = songs.isNotEmpty(), loading = loading && !refreshing)
     val resolvingIdState = viewModel.resolvingId.collectAsStateWithLifecycle()
-    val favoriteRevision by viewModel.favoriteRevision.collectAsStateWithLifecycle()
+    val favoriteRevisionState = viewModel.favoriteRevision.collectAsStateWithLifecycle()
     val anyResolving by remember(resolvingIdState) { derivedStateOf { resolvingIdState.value != null } }
     val writablePlaylists by viewModel.writablePlaylists.collectAsStateWithLifecycle()
     val playlistsLoading by viewModel.playlistsLoading.collectAsStateWithLifecycle()
@@ -615,7 +616,7 @@ fun NeteasePlaylistScreen(
     val selection = rememberPlaylistBatchSelection(songs, resetKey = owner)
     val refreshEnabled = refreshing || (!loading && !selection.active && !batchBusy && !deletingPlaylist && !anyResolving)
     val playAll = com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin {
-        viewModel.playAll(onStarted = onOpenCollectionPlayer)
+        viewModel.playAll(onStarted = {})
     }
     val shuffle = com.songguomusic.app.ui.motion.rememberPlayerLaunchWithoutSongOrigin {
         viewModel.playAll(shuffle = true, onStarted = onOpenCollectionPlayer)
@@ -648,6 +649,7 @@ fun NeteasePlaylistScreen(
     }
 
     RemotePlaylistDetailScaffold(
+        playback = viewModel.playback,
         hero = hero,
         songs = songs,
         visibleSongs = visibleSongs,
@@ -732,8 +734,11 @@ fun NeteasePlaylistScreen(
                 }
             }
         },
-        isSongFavorite = remember(viewModel, owner, favoriteRevision) {
-            { song: Song -> viewModel.favorite(song, owner) }
+        isSongFavorite = remember(viewModel, owner, favoriteRevisionState) {
+            { song: Song ->
+                favoriteRevisionState.value
+                viewModel.favorite(song, owner)
+            }
         },
         isSongBusy = remember(resolvingIdState, batchBusyState) {
             { _: Int, song: Song -> resolvingIdState.value == song.id || batchBusyState.value }

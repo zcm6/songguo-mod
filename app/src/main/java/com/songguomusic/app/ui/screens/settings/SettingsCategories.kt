@@ -41,7 +41,7 @@ internal enum class SettingsCategory(
         title = "播放与搜索",
         description = "过渡、解码、焦点与搜索",
         sectionKeys = setOf(
-            "audio-fade", "audio-crossfade-duration", "audio-automix-style", "audio-decoder", "auto-adapt-quality",
+            "audio-fade", "audio-crossfade-duration", "fusion-cache-limit", "audio-decoder", "auto-adapt-quality",
             "resume-after-interruption", "concurrent-playback", "background-playback",
             "neighbor-prefetch", "auto-skip-vip-songs", "logged-in-sources",
         ),
@@ -57,7 +57,7 @@ internal enum class SettingsCategory(
         sectionKeys = setOf("home-background", "font-color", "refresh-rate", "animation-speed"),
     ),
     LISTENING(
-        title = "聆听与藏馆",
+        title = "聆听藏馆",
         description = "记录规则与统计音源",
         sectionKeys = setOf("listening-record", "archive-short-previews", "listening-calendar-sources"),
     ),

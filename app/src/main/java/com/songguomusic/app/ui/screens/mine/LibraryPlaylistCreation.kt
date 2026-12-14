@@ -95,6 +95,7 @@ internal fun LibraryCreatePlaylistAction(
     createEnabled: Boolean,
     createDescription: String,
     actionWidth: Dp,
+    visuallyEnabled: Boolean = createEnabled,
 ) {
     val visual = rememberSurfaceVisual(recordOnDemand = true)
     val glyphs = rememberSurfaceVisual(recordOnDemand = true)
@@ -137,7 +138,7 @@ internal fun LibraryCreatePlaylistAction(
             )
             Box(Modifier.matchParentSize().recordSurfaceVisual(glyphs), contentAlignment = Alignment.Center) {
                 LibraryNavigationIcon(LibraryNavigationGlyph.NEW_PLAYLIST,
-                    tint = if (createEnabled) ink else disabledInk,
+                    tint = if (visuallyEnabled) ink else disabledInk,
                     modifier = Modifier.size(22.dp))
             }
         }

@@ -276,6 +276,7 @@ internal fun pinnedNeteaseTransportCookie(cookie: String?): String = cookie.orEm
 internal const val PRIVATE_PLAYBACK_MARKER = "private_playback_account"
 internal val Song.usesDedicatedPlaybackAccount: Boolean get() = platformData[PRIVATE_PLAYBACK_MARKER] == "dedicated"
 internal val Song.usesPrivatePlaybackAccount: Boolean get() = usesDedicatedPlaybackAccount || platformData[PRIVATE_PLAYBACK_MARKER] == "1"
+internal val Song.allowsAccountScopedMediaTools: Boolean get() = !usesPrivatePlaybackAccount || usesDedicatedPlaybackAccount
 
 internal fun Song.withoutAccountPlaybackResolution(): Song {
     val qishui = source == MusicSource.QISHUI
@@ -558,13 +559,6 @@ internal fun parseKugouCollectedAlbumsFromRows(rows: List<KugouPlaylistRow>): Li
             artists = artists,
         )
     }.distinctBy { it.stableKey }
-
-internal fun parseKugouCollectedAlbums(root: JsonObject, offset: Int): AccountCollectionPage {
-    val rows = extractKugouPlaylistRows(root)
-    val albums = parseKugouCollectedAlbumsFromRows(rows)
-    // Pagination counts cloud catalogue rows, including ordinary playlists, not just albums.
-    return AccountCollectionPage(albums = albums, nextOffset = if (rows.size >= 50) offset + 50 else null)
-}
 
 internal fun parseNeteaseCollection(root: JsonObject, artists: Boolean, offset: Int): AccountCollectionPage {
     check(root.text("code") == "200") { "网易云收藏目录读取失败，请刷新或重新登录" }

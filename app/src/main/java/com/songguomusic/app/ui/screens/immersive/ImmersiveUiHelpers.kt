@@ -59,6 +59,35 @@ internal fun immersiveCaptureNeeded(
     (shelfFacesActive && shelfReveal > .001f && hasCards) ||
     sceneRetry || (detailRetry && detailReveal > .001f)
 
+/** Keep an already-presented stage and its lyrics alive while predictive back seeks or cancels (STARTED). */
+internal fun immersiveVisualActive(
+    isPageActive: Boolean,
+    resumed: Boolean,
+    started: Boolean,
+    hasBeenResumed: Boolean,
+    activityResumed: Boolean,
+): Boolean = isPageActive && (resumed || (started && hasBeenResumed && activityResumed))
+
+/** Entry preparation applies only before first RESUMED presentation, never on predictive back. */
+internal fun immersivePrepareEntryEligible(
+    isPageActive: Boolean,
+    started: Boolean,
+    resumed: Boolean,
+    hasBeenResumed: Boolean,
+    activityResumed: Boolean,
+    windowFocused: Boolean,
+): Boolean = isPageActive && started && !resumed && !hasBeenResumed && activityResumed && windowFocused
+
+/** Stage orbit/pinch gestures stay disabled while predictive back is active even though visuals stay live. */
+internal fun immersiveInteractive(
+    isPageActive: Boolean,
+    resumed: Boolean,
+    backGestureActive: Boolean,
+    detailOpen: Boolean,
+    globalQueueOpen: Boolean,
+    hasFailure: Boolean,
+): Boolean = isPageActive && resumed && !backGestureActive && !detailOpen && !globalQueueOpen && !hasFailure
+
 /** A restarted producer must publish a fresh record before its foreground may read it. */
 internal class ImmersiveCaptureLease {
     private var enabled = false

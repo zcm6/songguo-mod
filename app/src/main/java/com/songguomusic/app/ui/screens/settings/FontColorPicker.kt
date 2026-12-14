@@ -1,15 +1,16 @@
 package com.songguomusic.app.ui.screens.settings
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -47,7 +48,7 @@ internal fun FontColorPicker(
     val selected = Color(value.toArgb())
     val hex = FontColorPreference(value.toArgb()).hexRgb
     Column(modifier) {
-        Canvas(
+        Spacer(
             Modifier.fillMaxWidth().height(156.dp)
                 .then(colorPickerInput(enabled) { position, bounds ->
                     val width = (bounds.width - 2f * inset).coerceAtLeast(1f)
@@ -61,28 +62,37 @@ internal fun FontColorPicker(
                     contentDescription = "颜色面板"
                     stateDescription = "#$hex，饱和度 ${(value.saturation * 100).roundToInt()}%，亮度 ${(value.value * 100).roundToInt()}%"
                 }
-                .testTag("font_color_sv_panel"),
-        ) {
-            val area = Size((size.width - 2f * inset).coerceAtLeast(1f),
-                (size.height - 2f * inset).coerceAtLeast(1f))
-            val origin = Offset(inset, inset)
-            val corners = CornerRadius(16.dp.toPx())
-            drawRoundRect(
-                Brush.horizontalGradient(listOf(Color.White, pureHue),
-                    startX = inset, endX = inset + area.width),
-                topLeft = origin, size = area, cornerRadius = corners,
-            )
-            drawRoundRect(
-                Brush.verticalGradient(listOf(Color.Transparent, Color.Black),
-                    startY = inset, endY = inset + area.height),
-                topLeft = origin, size = area, cornerRadius = corners,
-            )
-            drawRoundRect(Color.White.copy(alpha = .18f), topLeft = origin, size = area,
-                cornerRadius = corners, style = Stroke(1.dp.toPx()))
-            drawPickerThumb(Offset(inset + area.width * value.saturation,
-                inset + area.height * (1f - value.value)), selected)
-        }
-        Canvas(
+                .testTag("font_color_sv_panel")
+                .drawWithCache {
+                    val area = Size((size.width - 2f * inset).coerceAtLeast(1f),
+                        (size.height - 2f * inset).coerceAtLeast(1f))
+                    val origin = Offset(inset, inset)
+                    val corners = CornerRadius(16.dp.toPx())
+                    val valueShade = Brush.verticalGradient(listOf(Color.Transparent, Color.Black),
+                        startY = inset, endY = inset + area.height)
+                    val borderStroke = Stroke(1.dp.toPx())
+                    val thumbStroke = Stroke(2.dp.toPx())
+                    var cachedHueColor = Color.Unspecified
+                    var cachedHueBrush: Brush? = null
+                    onDrawBehind {
+                        val live = currentValue
+                        val liveHue = Color(FontColorHsv(live.hue, 1f, 1f).toArgb())
+                        val hueBrush = cachedHueBrush?.takeIf { cachedHueColor == liveHue }
+                            ?: Brush.horizontalGradient(listOf(Color.White, liveHue),
+                                startX = inset, endX = inset + area.width).also {
+                                cachedHueColor = liveHue
+                                cachedHueBrush = it
+                            }
+                        drawRoundRect(hueBrush, topLeft = origin, size = area, cornerRadius = corners)
+                        drawRoundRect(valueShade, topLeft = origin, size = area, cornerRadius = corners)
+                        drawRoundRect(Color.White.copy(alpha = .18f), topLeft = origin, size = area,
+                            cornerRadius = corners, style = borderStroke)
+                        drawPickerThumb(Offset(inset + area.width * live.saturation,
+                            inset + area.height * (1f - live.value)), Color(live.toArgb()), thumbStroke)
+                    }
+                },
+        )
+        Spacer(
             Modifier.fillMaxWidth().height(48.dp)
                 .then(colorPickerInput(enabled) { position, bounds ->
                     val width = (bounds.width - 2f * inset).coerceAtLeast(1f)
@@ -101,19 +111,25 @@ internal fun FontColorPicker(
                         }
                     }
                 }
-                .testTag("font_color_hue_bar"),
-        ) {
-            val width = (size.width - 2f * inset).coerceAtLeast(1f)
-            val height = 14.dp.toPx()
-            drawRoundRect(
-                Brush.horizontalGradient(listOf(Color.Red, Color.Yellow, Color.Green,
-                    Color.Cyan, Color.Blue, Color.Magenta, Color.Red),
-                    startX = inset, endX = inset + width),
-                topLeft = Offset(inset, (size.height - height) / 2f), size = Size(width, height),
-                cornerRadius = CornerRadius(height / 2f),
-            )
-            drawPickerThumb(Offset(inset + width * value.hue / 360f, size.height / 2f), pureHue)
-        }
+                .testTag("font_color_hue_bar")
+                .drawWithCache {
+                    val width = (size.width - 2f * inset).coerceAtLeast(1f)
+                    val height = 14.dp.toPx()
+                    val rainbow = Brush.horizontalGradient(listOf(Color.Red, Color.Yellow, Color.Green,
+                        Color.Cyan, Color.Blue, Color.Magenta, Color.Red),
+                        startX = inset, endX = inset + width)
+                    val barTopLeft = Offset(inset, (size.height - height) / 2f)
+                    val barSize = Size(width, height)
+                    val barCorner = CornerRadius(height / 2f)
+                    val thumbStroke = Stroke(2.dp.toPx())
+                    onDrawBehind {
+                        val live = currentValue
+                        val liveHue = Color(FontColorHsv(live.hue, 1f, 1f).toArgb())
+                        drawRoundRect(rainbow, topLeft = barTopLeft, size = barSize, cornerRadius = barCorner)
+                        drawPickerThumb(Offset(inset + width * live.hue / 360f, size.height / 2f), liveHue, thumbStroke)
+                    }
+                },
+        )
     }
 }
 
@@ -143,9 +159,8 @@ private fun colorPickerInput(enabled: Boolean, onSelect: (Offset, IntSize) -> Un
     }
 }
 
-private fun DrawScope.drawPickerThumb(center: Offset, color: Color) {
+private fun DrawScope.drawPickerThumb(center: Offset, color: Color, stroke: Stroke) {
     drawCircle(Color.Black.copy(alpha = .38f), radius = 10.dp.toPx(), center = center)
     drawCircle(color, radius = 8.dp.toPx(), center = center)
-    drawCircle(Color.White, radius = 8.dp.toPx(), center = center,
-        style = Stroke(2.dp.toPx()))
+    drawCircle(Color.White, radius = 8.dp.toPx(), center = center, style = stroke)
 }

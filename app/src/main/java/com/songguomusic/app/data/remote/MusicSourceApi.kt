@@ -89,13 +89,6 @@ interface MusicSourceApi {
         @Header("Cookie") cookie: String,
     ): NeteaseDailySongsResponse
 
-    @FormUrlEncoded
-    @POST("api/v1/discovery/recommend/resource")
-    suspend fun dailyRecommendedPlaylists(
-        @Field("timestamp") timestamp: Long = System.currentTimeMillis(),
-        @Header("Cookie") cookie: String,
-    ): NeteaseDailyPlaylistsResponse
-
     @GET("api/song/like/get")
     suspend fun likedSongs(
         @Query("uid") uid: Long,
@@ -311,23 +304,6 @@ data class NeteaseDailySongsResponse(
 @Serializable
 data class NeteaseDailySongsData(
     val dailySongs: List<NeteaseTrack> = emptyList(),
-)
-
-@Serializable
-data class NeteaseDailyPlaylistsResponse(
-    val code: Int = 0,
-    val recommend: List<NeteaseRecommendedPlaylist> = emptyList(),
-    val message: String = "",
-)
-
-@Serializable
-data class NeteaseRecommendedPlaylist(
-    val id: Long = 0,
-    val name: String = "",
-    val picUrl: String = "",
-    val trackCount: Int = 0,
-    val playcount: Long = 0,
-    val creator: NeteasePlaylistCreator? = null,
 )
 
 @Serializable

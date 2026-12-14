@@ -1,5 +1,7 @@
 package com.songguomusic.app.ui.screens.home
 
+import androidx.lifecycle.compose.currentStateAsState
+
 import android.content.Context
 import androidx.annotation.MainThread
 import androidx.compose.animation.core.Animatable
@@ -67,11 +69,13 @@ import okio.Path.Companion.toOkioPath
 internal fun rememberTimelineAmbientPhase(active: Boolean): State<Float> {
     val phase = remember { mutableFloatStateOf(0f) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val lifecycleState by lifecycle.currentStateAsState()
     val motion = LocalSongMotion.current
     val decorativeAllowed = LocalDecorativeMotionAllowed.current
     val windowFocused = LocalWindowInfo.current.isWindowFocused
     val sharedClock = com.songguomusic.app.ui.motion.LocalSharedDecorativeClock.current
-    val animate = active && motion.spatialMotionEnabled && decorativeAllowed && windowFocused
+    val animate = active && lifecycleState.isAtLeast(Lifecycle.State.RESUMED) &&
+        motion.spatialMotionEnabled && decorativeAllowed && windowFocused
     if (sharedClock != null) {
         DisposableEffect(sharedClock, animate, motion.manualDurationScale, phase) {
             if (!animate) return@DisposableEffect onDispose { }

@@ -2,21 +2,12 @@ package com.songguomusic.app.ui.screens.catalog
 
 import android.os.Build
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -27,21 +18,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.ui.miniPlayerBottomPaddingTargetDp
-import com.songguomusic.app.ui.components.GlassIconButton
 import com.songguomusic.app.ui.components.PageHeaderMetrics
 import com.songguomusic.app.ui.components.GlassPanelInputHandoff
 import com.songguomusic.app.ui.components.LocalCoverBackdrop
 import com.songguomusic.app.ui.components.LocalGlassBackgroundBackdrop
-import com.songguomusic.app.ui.components.LocalGlassDarkInk
 import com.songguomusic.app.ui.components.LocalPopupCoverBackdrop
 import com.songguomusic.app.ui.components.LiquidGlassDialogFrame
-import com.songguomusic.app.ui.components.clearLiquidGlass
 import com.songguomusic.app.ui.components.rememberGlassDialogSiblingOverlayHost
 import com.songguomusic.app.ui.components.miniPlayerChromeGeometry
-import com.songguomusic.app.ui.components.chrome.ProvideSongChromePlaybackMaterial
-import com.songguomusic.app.ui.components.chrome.songChromePlaybackMaterial
-import com.songguomusic.app.ui.glass.GlassRenderRole
-import com.songguomusic.app.ui.motion.LocalSongMotion
 import com.songguomusic.app.ui.motion.LocalForegroundMenuBackdrop
 import com.songguomusic.app.ui.motion.LocalSurfaceOwner
 import com.songguomusic.app.ui.motion.LocalSurfaceSource
@@ -109,43 +93,6 @@ internal fun rememberCatalogDescriptionSource(sourceKey: String, dark: Boolean):
     return state
 }
 
-/** Both catalog surfaces use the same compact action and Mini material for their real descriptions. */
-@Composable
-internal fun CatalogDescriptionButton(
-    contentDescription: String,
-    onClick: () -> Unit,
-    sourceKey: String,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-) {
-    val wall = LocalGlassBackgroundBackdrop.current ?: LocalCoverBackdrop.current
-    val dark = !LocalGlassDarkInk.current
-    val source = rememberCatalogDescriptionSource(sourceKey, dark)
-    ProvideSongChromePlaybackMaterial(source = wall, dark = dark,
-        reducedMotion = !LocalSongMotion.current.spatialMotionEnabled) {
-        // Keep shell, bounds, and foreground on the exact same ButtonSurfaceSize (44dp) box
-        // so returning card identity renders at 1.00x (zero 44/48 -> 1.00 snap pop on handBack).
-        Box(modifier.size(PageHeaderMetrics.TouchSize), contentAlignment = Alignment.Center) {
-            Box(Modifier.size(PageHeaderMetrics.ButtonSurfaceSize)
-                .then(source.shellModifier())
-                .then(source.boundsModifier()),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(Modifier.matchParentSize().then(if (Build.VERSION.SDK_INT >= 31)
-                    Modifier.songChromePlaybackMaterial(CircleShape)
-                    else Modifier.clearLiquidGlass(CircleShape, role = GlassRenderRole.CONTROL)).clip(CircleShape))
-                Box(Modifier.matchParentSize().then(source.foregroundModifier()), contentAlignment = Alignment.Center) {
-                    // The supplied Soft Liquid set has no information glyph.
-                    Icon(Icons.Outlined.Info, contentDescription, Modifier.size(PageHeaderMetrics.IconSize),
-                        tint = MaterialTheme.colorScheme.onSurface)
-                }
-            }
-            GlassIconButton(onClick = onClick, enabled = enabled, trackSource = false,
-                modifier = Modifier.fillMaxSize().then(source.hitModifier())) {}
-        }
-    }
-}
-
 /** Draw the card over the completed artist page and its playback chrome. */
 @Composable
 internal fun CatalogArtistDescriptionOverlay(content: @Composable () -> Unit) {
@@ -209,7 +156,7 @@ internal fun CatalogDescriptionDialog(
             cardCenterYFraction = .46f, cardBottomClearance = playbackClearance, cardTopClearance = 52.dp,
             cardFollowSourceUpward = true,
             cardOpeningBounce = openingBounce,
-            dimBackdrop = false, showBackdropReplay = false) {
+            dimBackdrop = false) {
             key(motion.sourceKey, configuration.screenWidthDp, density.density, density.fontScale,
                 description.isNotBlank()) {
                 Box(Modifier.fillMaxWidth().heightIn(max = 440.dp)

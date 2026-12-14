@@ -370,10 +370,23 @@ internal class InterruptionResumeGate {
         if (transient) transientLoss = true
     }
 
-    fun rearmAfterRetry(nowMs: Long) {
+    /**
+     * Handles an overlapping focus-loss event while already watching:
+     * - Upgrades/downgrades transient vs permanent policy (e.g., voice prompt -> short video)
+     * - Resets the quiet timer so the newly arrived interrupting app gets a clean full window.
+     */
+    fun onAdditionalFocusLoss(nowMs: Long, transient: Boolean) {
         if (!pending) return
+        if (!transient) transientLoss = false
+        startedAt = nowMs
+        quietSince = null
+    }
+
+    fun rearmAfterRetry(nowMs: Long, transient: Boolean = false, heardMedia: Boolean = true) {
+        if (!pending) return
+        transientLoss = transient
         quietSince = nowMs
-        heardOtherMedia = true
+        heardOtherMedia = heardMedia
     }
 
     fun cancel() {
@@ -400,12 +413,18 @@ internal class InterruptionResumeGate {
         }
         val quietStart = quietSince ?: nowMs.also { quietSince = it }
         if (transientLoss) {
-            // Transient loss (call, voice prompt, alarm): give Media3's native AUDIOFOCUS_GAIN
-            // and BT SCO->A2DP handoff first chance before forcing recovery.
-            if (nowMs - quietStart < TRANSIENT_QUIET_MS) return false
+            // Transient loss (call, WeChat voice message/recording, voice assistant, alarm):
+            // Well-behaved apps deliver OS AUDIOFOCUS_GAIN immediately (0ms resume).
+            // - Once interrupting audio/communication was actually heard and stopped, wait
+            //   TRANSIENT_OBSERVED_QUIET_MS (1.5s) as fallback for leaked focus.
+            // - If NO audio/communication has been observed (e.g. user holding WeChat voice record
+            //   mic or speaking to voice assistant), DO NOT steal focus back after 1.5s; wait
+            //   TRANSIENT_UNOBSERVED_LEAK_MS (15s) while AUDIOFOCUS_GAIN still resumes instantly.
+            val neededQuiet = if (heardOtherMedia) TRANSIENT_OBSERVED_QUIET_MS else TRANSIENT_UNOBSERVED_LEAK_MS
+            if (nowMs - quietStart < neededQuiet) return false
         } else {
             // Permanent focus loss (short video, another player): use a wider quiet window so
-            // scrolling/buffering gaps between short videos do not falsely blast music.
+            // loading/buffering/swipe gaps between short videos do not falsely blast music over them.
             if (!heardOtherMedia && nowMs - startedAt < UNOBSERVED_MIN_WAIT_MS) return false
             val neededQuiet = if (heardOtherMedia) OBSERVED_MEDIA_QUIET_MS else UNOBSERVED_QUIET_MS
             if (nowMs - quietStart < neededQuiet) return false
@@ -416,10 +435,12 @@ internal class InterruptionResumeGate {
 
     companion object {
         internal const val OWN_AUDIO_DRAIN_MS = 450L
-        internal const val TRANSIENT_QUIET_MS = 1_100L
-        internal const val OBSERVED_MEDIA_QUIET_MS = 1_600L
-        internal const val UNOBSERVED_MIN_WAIT_MS = 2_400L
-        internal const val UNOBSERVED_QUIET_MS = 1_200L
+        internal const val TRANSIENT_QUIET_MS = 1_500L
+        internal const val TRANSIENT_OBSERVED_QUIET_MS = 1_500L
+        internal const val TRANSIENT_UNOBSERVED_LEAK_MS = 15_000L
+        internal const val OBSERVED_MEDIA_QUIET_MS = 2_200L
+        internal const val UNOBSERVED_MIN_WAIT_MS = 4_000L
+        internal const val UNOBSERVED_QUIET_MS = 1_800L
     }
 }
 

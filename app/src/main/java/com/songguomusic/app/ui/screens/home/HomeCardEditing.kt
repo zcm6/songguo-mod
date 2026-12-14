@@ -465,11 +465,11 @@ private fun HomeEditIconButton(
 internal fun ScrollWhileMovingHomeCard(
     scroll: ScrollState,
     pointerY: () -> Float,
-    viewport: Rect,
+    viewportProvider: () -> Rect,
     bottomPadding: Dp,
 ) {
     val latestY by rememberUpdatedState(pointerY)
-    val latestViewport by rememberUpdatedState(viewport)
+    val latestViewportProvider by rememberUpdatedState(viewportProvider)
     val tracking by remember { derivedStateOf { latestY().isFinite() } }
     val density = LocalDensity.current
     val band = with(density) { 58.dp.toPx() }
@@ -485,8 +485,9 @@ internal fun ScrollWhileMovingHomeCard(
             if (!pointer.isFinite()) break
             val seconds = (frame - previous).coerceAtMost(50_000_000L) / 1_000_000_000f
             previous = frame
-            val top = latestViewport.top + topInset
-            val bottom = latestViewport.bottom - bottomInset
+            val currentViewport = latestViewportProvider()
+            val top = currentViewport.top + topInset
+            val bottom = currentViewport.bottom - bottomInset
             if (bottom <= top) continue
             val up = (1 - (pointer - top) / band).coerceIn(0f, 1f)
             val down = (1 - (bottom - pointer) / band).coerceIn(0f, 1f)

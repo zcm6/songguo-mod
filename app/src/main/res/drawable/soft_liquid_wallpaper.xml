@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Sculpted Soft Liquid 3D squircle badge with transparent cut-out landscape/wallpaper glyph. -->
+    <path
+        android:fillType="evenOdd"
+        android:pathData="M8.5,2.6H15.5C18.76,2.6 21.4,5.24 21.4,8.5V15.5C21.4,18.76 18.76,21.4 15.5,21.4H8.5C5.24,21.4 2.6,18.76 2.6,15.5V8.5C2.6,5.24 5.24,2.6 8.5,2.6ZM9.2,7.3A1.7,1.7 0 1,0 9.2,10.7A1.7,1.7 0 1,0 9.2,7.3ZM17.65,15.96L14.55,11.65C14.12,11.05 13.09,11.05 12.66,11.65L10.72,14.75L9.52,13.45C9.08,12.97 8.24,12.99 7.83,13.52L6.18,15.92C5.68,16.65 6.19,17.6 7.06,17.6H16.72C17.58,17.6 18.12,16.66 17.65,15.96Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="4"
+                android:startY="3"
+                android:endX="20"
+                android:endY="22"
+                android:startColor="#FFFFFFFF"
+                android:centerColor="#FFF6F1E6"
+                android:endColor="#FFB9A99B" />
+        </aapt:attr>
+    </path>
+    <path
+        android:pathData="M5.2,9.2C5.4,6.3 7.2,4.5 10.6,4.2"
+        android:fillColor="#00000000"
+        android:strokeWidth="0.7"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="5"
+                android:startY="4.5"
+                android:endX="10.8"
+                android:endY="8.8"
+                android:startColor="#D9FFFFFF"
+                android:endColor="#00FFFFFF" />
+        </aapt:attr>
+    </path>
+</vector>

@@ -3,19 +3,30 @@ package com.songguomusic.app.player
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.extractor.DefaultExtractorsFactory
 import com.songguomusic.app.BuildConfig
 import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.data.model.PlaybackQuality
+import com.songguomusic.app.data.model.requestedPlaybackQuality
+import com.songguomusic.app.data.remote.allowsAccountScopedMediaTools
+import com.songguomusic.app.data.remote.usesDedicatedPlaybackAccount
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.QishuiPlaybackSession
 import com.songguomusic.app.data.model.hasPlatformFavoriteKey
@@ -359,7 +370,7 @@ class MediaSessionPlayer(
         if (mediaItemIndex == currentMediaItemIndex) {
             controller.seekTo(positionMs)
         } else {
-            controller.playAt(mediaItemIndex)
+            controller.playAt(controller.sessionQueueIndex(mediaItemIndex))
             if (positionMs > 0L) controller.seekTo(positionMs)
         }
     }
@@ -533,7 +544,68 @@ internal fun inAppQueueSelection(
 /** In-memory provenance only. No credentials or signed URLs are carried by a deck owner. */
 internal data class PlaybackAuthority(val source: MusicSource, val revision: Long, val pluginId: String? = null)
 
-internal data class CrossfadeOwners(val outgoing: PlaybackAuthority, val incoming: PlaybackAuthority)
+internal data class CrossfadeOwners(val outgoing: PlaybackAuthority, val incoming: PlaybackAuthority) {
+    fun isCurrent(authorities: PlaybackAuthorities) =
+        authorities.isCurrent(outgoing) && authorities.isCurrent(incoming)
+
+    fun involves(sources: Set<MusicSource>) = outgoing.source in sources || incoming.source in sources
+}
+
+/** Main-thread only. Never retain raw credentials or persist the short-lived playback URL. */
+internal class PrewarmedOnlineUrl(
+    val song: Song,
+    val owner: PlaybackAuthority,
+    val requestedQuality: PlaybackQuality?,
+    val resolvedAtMs: Long,
+) {
+    fun matches(target: Song, authorities: PlaybackAuthorities, quality: PlaybackQuality?, nowMs: Long): Boolean =
+        authorities.isCurrent(owner) && owner == authorities.owner(target) && requestedQuality == quality &&
+            song.source == target.source && song.stableKey == target.stableKey && !song.isTrial &&
+            song.allowsAccountScopedMediaTools && !song.remoteStreamUrl.isNullOrBlank() &&
+            (song.requestedPlaybackQuality == null || song.requestedPlaybackQuality == quality) &&
+            song.qishuiPlayback?.matches(song.stableKey, song.remoteStreamUrl) != false &&
+            isPrefetchedOnlineUrlFresh(resolvedAtMs, nowMs, sourceOnlineUrlMaxAgeMs(target.source))
+}
+
+/** A quality change invalidates cache reads without revoking a still-playing timeline. */
+internal class ScopedPlaybackCache(private val authorities: PlaybackAuthorities) {
+    private class Authority(
+        val digest: String, val owner: PlaybackAuthority, val quality: PlaybackQuality?, val dedicated: Boolean,
+    )
+
+    private val cachedAudioAuthorityBySource = mutableMapOf<MusicSource, Authority>()
+    private val revisions = mutableMapOf<MusicSource, Long>()
+    val prewarmedOnlineUrls = mutableMapOf<String, PrewarmedOnlineUrl>()
+    var transfer: Pair<MusicSource, Job>? = null
+
+    fun revision(source: MusicSource) = revisions[source] ?: 0L
+
+    fun publish(
+        owner: PlaybackAuthority, revision: Long, quality: PlaybackQuality?, dedicated: Boolean, digest: String,
+    ): Boolean {
+        if (!authorities.isCurrent(owner) || revision(owner.source) != revision) return false
+        cachedAudioAuthorityBySource[owner.source] = Authority(digest, owner, quality, dedicated)
+        return true
+    }
+
+    fun authority(song: Song, quality: PlaybackQuality?): String? {
+        val entry = cachedAudioAuthorityBySource[song.source] ?: return null
+        return entry.digest.takeIf {
+            entry.owner == authorities.owner(song) && entry.quality == quality &&
+                (song.source != MusicSource.NETEASE || entry.dedicated == song.usesDedicatedPlaybackAccount)
+        }
+    }
+
+    fun invalidate(sources: Set<MusicSource>) {
+        for (source in sources) {
+            revisions[source] = revision(source) + 1
+            cachedAudioAuthorityBySource.remove(source)
+        }
+        prewarmedOnlineUrls.clear()
+        // The single writer's cancellation handler interrupts CacheWriter and the current OkHttp call.
+        transfer?.takeIf { it.first in sources }?.second?.cancel()
+    }
+}
 
 /** Main-thread snapshot shared by queue resolution, prefetch and the two overlap decks. */
 internal class PlaybackAuthorities {
@@ -601,7 +673,7 @@ internal fun sourceOnlineUrlMaxAgeMs(source: MusicSource): Long = when (source) 
     MusicSource.LOCAL, MusicSource.SPOTIFY -> ONLINE_PREFETCH_URL_MAX_AGE_MS
 }
 
-internal val ONLINE_RESOLUTION_RETRY_DELAYS_MS = longArrayOf(1_200L, 2_500L, 4_500L)
+internal val ONLINE_RESOLUTION_RETRY_DELAYS_MS = longArrayOf(1_000L, 2_000L, 3_500L, 5_000L)
 
 internal fun isPrefetchedOnlineUrlFresh(
     resolvedAtMs: Long?,
@@ -611,6 +683,209 @@ internal fun isPrefetchedOnlineUrlFresh(
     if (resolvedAtMs == null || maxAgeMs <= 0L) return false
     val age = nowMs - resolvedAtMs
     return age in 0L until maxAgeMs
+}
+
+internal const val LONG_BACKGROUND_PAUSE_SOCKET_EVICT_MS = 45_000L
+internal const val LONG_BACKGROUND_PAUSE_REFRESH_MS = 180_000L
+internal const val BUFFERING_STALL_RECOVERY_MS = 7_500L
+internal const val READY_FROZEN_RECOVERY_MS = 3_500L
+
+/**
+ * Decides whether resuming a paused/idle online track MUST block to refresh a fresh signed stream
+ * URL before playing, versus starting immediately from warm RAM buffer (0 ms delay!).
+ *
+ * Key responsiveness invariant: whenever ExoPlayer is `STATE_READY` with >= 3 s of audio still
+ * buffered in RAM (and no error / expired DRM grant), resume plays IMMEDIATELY without calling
+ * `stop()` or waiting on network API round-trips, while [shouldPrewarmOnlineUrlInBackground]
+ * quietly pre-fetches a fresh signed URL off-main for seamless continuation or seeking.
+ */
+internal fun shouldRefreshOnlineStreamOnResume(
+    isLocal: Boolean,
+    hasPlayerError: Boolean,
+    expiredGrant: Boolean,
+    playbackState: Int,
+    currentPositionMs: Long,
+    savedPositionMs: Long,
+    bufferedPositionMs: Long,
+    durationMs: Long,
+    urlFresh: Boolean,
+    pausedDurationMs: Long,
+): Boolean {
+    if (isLocal) return false
+    if (hasPlayerError || expiredGrant) return true
+    // Truncated / broken online stream that hit premature STATE_ENDED well before true track end:
+    // refresh at saved position instead of letting STATE_ENDED reset progress to 0:00!
+    if (playbackState == Player.STATE_ENDED) {
+        val effectivePos = maxOf(currentPositionMs, savedPositionMs)
+        return durationMs > 10_000L && effectivePos in 1_000L until (durationMs - 3_000L)
+    }
+    // If the entire song is already buffered in RAM all the way to EOF, no further CDN read is needed.
+    val fullyBufferedToEnd = durationMs > 0L && bufferedPositionMs >= durationMs - 1_500L
+    if (fullyBufferedToEnd && playbackState == Player.STATE_READY) return false
+    // Warm RAM buffer still holds >= 3 s of audio in STATE_READY: start playback IMMEDIATELY (0 ms)
+    // instead of tearing down warm MediaCodec/AudioTrack and waiting on a blocking URL API call!
+    val remainingBufferMs = (bufferedPositionMs - currentPositionMs).coerceAtLeast(0L)
+    if (playbackState == Player.STATE_READY && remainingBufferMs >= 3_000L) return false
+    // Cold / shallow buffer: refresh synchronously only when URL expired or pause exceeded 3 min.
+    if (!urlFresh) return true
+    return pausedDurationMs >= LONG_BACKGROUND_PAUSE_REFRESH_MS && remainingBufferMs < 3_000L
+}
+
+/**
+ * Returns `true` when an online track should silently pre-resolve a fresh signed URL in the
+ * background (e.g., on foreground return while paused, or immediately after warm-buffer resume)
+ * so later buffer extensions or user seeks never wait on a network API round-trip.
+ */
+internal fun shouldPrewarmOnlineUrlInBackground(
+    isLocal: Boolean,
+    expiredGrant: Boolean,
+    bufferedPositionMs: Long,
+    durationMs: Long,
+    urlFresh: Boolean,
+): Boolean {
+    if (isLocal || expiredGrant) return false
+    val fullyBufferedToEnd = durationMs > 0L && bufferedPositionMs >= durationMs - 1_500L
+    if (fullyBufferedToEnd) return false
+    return !urlFresh
+}
+
+/**
+ * Guards UI `_positionMs` against being wiped to `0:00` by transient `STATE_IDLE` / `STATE_BUFFERING`
+ * / error / mid-recovery reads of `player.currentPosition`.
+ */
+internal fun shouldSyncPlayerPositionToUi(
+    livePositionMs: Long,
+    existingUiPositionMs: Long,
+    playbackState: Int,
+    hasPlayerError: Boolean,
+    recoveryInFlight: Boolean,
+    hasPendingResumeSeek: Boolean,
+): Boolean {
+    if (livePositionMs < 0L) return false
+    if (existingUiPositionMs <= 0L) return true
+    if (hasPendingResumeSeek && livePositionMs < 1_500L) return false
+    if (livePositionMs == 0L && (recoveryInFlight || hasPlayerError ||
+            playbackState == Player.STATE_IDLE || playbackState == Player.STATE_BUFFERING)
+    ) {
+        return false
+    }
+    return true
+}
+
+internal enum class PlaybackStallAction {
+    NONE,
+    REFRESH_ONLINE_URL,
+    RECOVER_STALLED_READY,
+}
+
+/**
+ * Distinguishes explicit user/noisy/sleep pauses (which must ignore OS focus loss and never
+ * auto-resume) from focus-loss-induced pauses (where `suppressPendingAutoplay` only holds stale
+ * async URL resolutions while the interruption watcher owns recovery).
+ */
+internal fun shouldIgnoreAudioFocusLoss(
+    isFadingOutToPause: Boolean,
+    suppressPendingAutoplay: Boolean,
+    pausedByAudioFocusLoss: Boolean,
+): Boolean = isFadingOutToPause || (suppressPendingAutoplay && !pausedByAudioFocusLoss)
+
+/**
+ * Allows OS `AUDIOFOCUS_GAIN` to resume when playback was paused by an external focus loss,
+ * even though `suppressPendingAutoplay` temporarily blocked stale in-flight URL resolutions.
+ */
+internal fun canResumeAfterFocusRegain(
+    resumeAfterInterruption: Boolean,
+    allowConcurrentPlayback: Boolean,
+    isFadingOutToPause: Boolean,
+    suppressPendingAutoplay: Boolean,
+    pausedByAudioFocusLoss: Boolean,
+): Boolean = resumeAfterInterruption && !allowConcurrentPlayback && !isFadingOutToPause &&
+    (!suppressPendingAutoplay || pausedByAudioFocusLoss)
+
+/**
+ * Detects a mid-track truncated online HTTP stream that triggered premature `STATE_ENDED`
+ * well before the container's own parsed [mediaDurationMs] (never comparing against catalog
+ * metadata so legitimately shorter audio files or trial clips never loop).
+ */
+internal fun isPrematureOnlineTrackEnd(
+    isLocal: Boolean,
+    isTrial: Boolean,
+    playWhenReady: Boolean,
+    suppressPendingAutoplay: Boolean,
+    fadingOutToPause: Boolean,
+    sleepWaitingForTrackEnd: Boolean,
+    mediaDurationMs: Long,
+    positionMs: Long,
+    recoveryAttempts: Int,
+): Boolean {
+    if (isLocal || isTrial || !playWhenReady || suppressPendingAutoplay || fadingOutToPause || sleepWaitingForTrackEnd) {
+        return false
+    }
+    if (recoveryAttempts >= 2) return false
+    return mediaDurationMs > 15_000L && positionMs in 1_000L until (mediaDurationMs - 5_000L)
+}
+
+/** Evaluates active playback watchdog state (never fires while paused or already recovering). */
+internal fun detectPlaybackStallAction(
+    isLocal: Boolean,
+    playWhenReady: Boolean,
+    isPlaying: Boolean,
+    playbackState: Int,
+    suppressed: Boolean,
+    fadingOutToPause: Boolean,
+    recoveryInFlight: Boolean,
+    stalledElapsedMs: Long,
+    hasPlayerError: Boolean = false,
+    hasMediaItem: Boolean = true,
+): PlaybackStallAction {
+    if (!playWhenReady || suppressed || fadingOutToPause || recoveryInFlight) return PlaybackStallAction.NONE
+    if (playbackState == Player.STATE_BUFFERING && !isLocal && stalledElapsedMs >= BUFFERING_STALL_RECOVERY_MS) {
+        return PlaybackStallAction.REFRESH_ONLINE_URL
+    }
+    if (playbackState == Player.STATE_READY && !isPlaying && stalledElapsedMs >= READY_FROZEN_RECOVERY_MS) {
+        return PlaybackStallAction.RECOVER_STALLED_READY
+    }
+    if (playbackState == Player.STATE_IDLE && !hasPlayerError && hasMediaItem &&
+        stalledElapsedMs >= READY_FROZEN_RECOVERY_MS
+    ) {
+        return PlaybackStallAction.RECOVER_STALLED_READY
+    }
+    return PlaybackStallAction.NONE
+}
+
+internal fun playbackLoadErrorRetryDelayMs(httpResponseCode: Int?, errorCount: Int): Long {
+    if (httpResponseCode != null && httpResponseCode in setOf(401, 403, 404, 410)) {
+        return C.TIME_UNSET
+    }
+    return when (errorCount) {
+        1 -> 600L
+        2 -> 1_500L
+        3 -> 3_000L
+        else -> C.TIME_UNSET
+    }
+}
+
+/**
+ * Fails fast on expired signed CDN HTTP errors (401/403/404/410) so [PlayerController] immediately
+ * refreshes a fresh URL in ~250ms, while permitting 3 quick retries (up to ~5.1s total) across
+ * transient Wi-Fi/5G handoffs, idle CDN socket resets, and 5xx blips without aborting playback.
+ */
+@UnstableApi
+internal class SongLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy(3) {
+    override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+        val httpError = generateSequence<Throwable>(loadErrorInfo.exception) { it.cause }
+            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+            .firstOrNull()
+        if (httpError != null) {
+            return playbackLoadErrorRetryDelayMs(httpError.responseCode, loadErrorInfo.errorCount)
+        }
+        if (super.getRetryDelayMsFor(loadErrorInfo) == C.TIME_UNSET) {
+            return C.TIME_UNSET
+        }
+        return playbackLoadErrorRetryDelayMs(null, loadErrorInfo.errorCount)
+    }
+
+    override fun getMinimumLoadableRetryCount(dataType: Int): Int = 3
 }
 
 /**
@@ -820,6 +1095,21 @@ internal data class PlaybackRecoveryProgressSnapshot(
 internal fun playbackDataSourceFactory(context: Context, clients: SongHttpClients): DataSource.Factory =
     DefaultDataSource.Factory(context, OkHttpDataSource.Factory(scopedPlaybackRequestClient(clients, emptySet())))
 
+@UnstableApi
+internal fun MediaItem.primaryMedia(): PrimaryMedia? {
+    val tag = localConfiguration?.tag
+    val media = (tag as? PlaybackHttpRequest)?.primaryMedia ?: tag as? PrimaryMedia
+    return media?.takeIf { it.stableKey == mediaId }
+}
+
+/** A replacement queue may already have installed a different occurrence of the same song. */
+@UnstableApi
+internal fun Player.retractFusionItem(
+    expected: PrimaryMedia, identityAt: (Int) -> PrimaryMedia? = { getMediaItemAt(it).primaryMedia() },
+) {
+    if (mediaItemCount == 2 && currentMediaItemIndex == 0 && identityAt(1) == expected) removeMediaItem(1)
+}
+
 /** Kept only in the live MediaItem; account headers never enter saved queues. */
 internal class PlaybackHttpRequest(
     val headers: Map<String, String>,
@@ -846,15 +1136,46 @@ private class TransportScopedMediaSource(
     }
 }
 
+/**
+ * Returns `true` only when [error] indicates genuinely corrupted/unparseable media or disk-cache
+ * failure—never evicting valid already-cached audio spans on transient HTTP 403/410 URL expiry or
+ * network drops so seeking & track revisits stay instant!
+ */
+internal fun shouldEvictAudioCacheOnErrorCode(errorCode: Int, hasCacheExceptionCause: Boolean): Boolean {
+    if (errorCode in setOf(
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+        )
+    ) {
+        return true
+    }
+    return hasCacheExceptionCause
+}
+
+@UnstableApi
+internal fun shouldEvictAudioCacheOnPlayerError(error: PlaybackException): Boolean =
+    shouldEvictAudioCacheOnErrorCode(
+        errorCode = error.errorCode,
+        hasCacheExceptionCause = generateSequence<Throwable>(error) { it.cause }.any { it is Cache.CacheException },
+    )
+
 @UnstableApi
 internal fun playbackMediaSourceFactory(context: Context, clients: SongHttpClients): MediaSource.Factory {
-    val defaults = DefaultMediaSourceFactory(context)
+    val loadErrorPolicy = SongLoadErrorHandlingPolicy()
+    val extractorsFactory = DefaultExtractorsFactory()
+        .setConstantBitrateSeekingEnabled(true)
+        .setConstantBitrateSeekingAlwaysEnabled(true)
+    val defaults = DefaultMediaSourceFactory(context, extractorsFactory)
         .setDataSourceFactory(playbackDataSourceFactory(context, clients))
+        .setLoadErrorHandlingPolicy(loadErrorPolicy)
     return object : MediaSource.Factory by defaults {
         override fun createMediaSource(mediaItem: MediaItem): MediaSource {
             val configuration = mediaItem.localConfiguration
             val transport = configuration?.tag as? PlaybackHttpRequest
-            val cacheKey = configuration?.customCacheKey?.takeIf { it.startsWith(NEIGHBOR_AUDIO_CACHE_KEY_PREFIX) }
+            val cacheKey = configuration?.customCacheKey?.takeIf(::isAudioDiskCacheKey)
             if (transport == null && cacheKey == null) return defaults.createMediaSource(mediaItem)
 
             val upstream = if (transport == null) playbackDataSourceFactory(context, clients) else {
@@ -866,7 +1187,9 @@ internal fun playbackMediaSourceFactory(context: Context, clients: SongHttpClien
                 return TransportScopedMediaSource(authorizedQishuiMediaSource(mediaItem, upstream, it), transport)
             }
             val source = if (cacheKey == null) upstream else neighborCachedPlaybackSource(context, cacheKey, upstream)
-            val created = DefaultMediaSourceFactory(context).setDataSourceFactory(source)
+            val created = DefaultMediaSourceFactory(context, extractorsFactory)
+                .setDataSourceFactory(source)
+                .setLoadErrorHandlingPolicy(loadErrorPolicy)
                 .createMediaSource(mediaItem)
             return if (transport != null) TransportScopedMediaSource(created, transport) else created
         }

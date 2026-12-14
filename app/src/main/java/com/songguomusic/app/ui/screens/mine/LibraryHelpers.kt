@@ -18,10 +18,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.pulltorefresh.PullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -202,36 +206,54 @@ internal val LibraryCategory.navigationGlyph: LibraryNavigationGlyph
         LibraryCategory.ARTISTS -> LibraryNavigationGlyph.ARTISTS
     }
 
+private object LibraryIconPaths {
+    val stroke = Stroke(width = 1.85f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    val createdLineYs = floatArrayOf(8f, 12f, 16f)
+    val historyHands = Path().apply {
+        moveTo(12f, 7.1f); lineTo(12f, 12.1f); lineTo(15.5f, 14.2f)
+    }
+    val collectedHeart = Path().apply {
+        moveTo(12f, 20.1f)
+        cubicTo(10.1f, 18.5f, 3.5f, 14.4f, 3.5f, 9.3f)
+        cubicTo(3.5f, 4.2f, 9.1f, 3.1f, 12f, 7.4f)
+        cubicTo(14.9f, 3.1f, 20.5f, 4.2f, 20.5f, 9.3f)
+        cubicTo(20.5f, 14.4f, 13.9f, 18.5f, 12f, 20.1f)
+        close()
+    }
+    val artists = Path().apply {
+        moveTo(4f, 19.5f); lineTo(4f, 17.9f)
+        cubicTo(4f, 15.2f, 6.3f, 13.6f, 9.8f, 13.6f)
+        quadraticTo(11.6f, 13.6f, 12.9f, 14.2f)
+        moveTo(18.1f, 16.3f); lineTo(18.1f, 8.5f); lineTo(21.1f, 9.7f)
+    }
+    val newPlaylist = Path().apply {
+        moveTo(4f, 6.2f); lineTo(19.1f, 6.2f)
+        moveTo(4f, 11f); lineTo(12.2f, 11f)
+        moveTo(4f, 15.8f); lineTo(10f, 15.8f)
+        moveTo(13.9f, 16.3f); lineTo(21.2f, 16.3f)
+        moveTo(17.55f, 12.65f); lineTo(17.55f, 19.95f)
+    }
+}
+
 @Composable
 internal fun LibraryNavigationIcon(glyph: LibraryNavigationGlyph, tint: Color, modifier: Modifier = Modifier) {
     Canvas(modifier) {
         val unit = size.minDimension / 24f
-        val line = Stroke(width = 1.85f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val line = LibraryIconPaths.stroke
         scale(unit, unit, pivot = Offset.Zero) {
             when (glyph) {
                 LibraryNavigationGlyph.HISTORY -> {
                     drawCircle(tint, radius = 8.3f, center = Offset(12f, 12f), style = line)
-                    drawPath(Path().apply {
-                        moveTo(12f, 7.1f)
-                        lineTo(12f, 12.1f)
-                        lineTo(15.5f, 14.2f)
-                    }, tint, style = line)
+                    drawPath(LibraryIconPaths.historyHands, tint, style = line)
                 }
                 LibraryNavigationGlyph.CREATED -> {
                     drawRoundRect(tint, Offset(3.5f, 4f), Size(17f, 16f), CornerRadius(3.5f), style = line)
-                    for (y in listOf(8f, 12f, 16f)) {
+                    for (y in LibraryIconPaths.createdLineYs) {
                         drawCircle(tint, radius = .9f, center = Offset(7.3f, y))
                         drawLine(tint, Offset(10.5f, y), Offset(16.6f, y), line.width, StrokeCap.Round)
                     }
                 }
-                LibraryNavigationGlyph.COLLECTED -> drawPath(Path().apply {
-                    moveTo(12f, 20.1f)
-                    cubicTo(10.1f, 18.5f, 3.5f, 14.4f, 3.5f, 9.3f)
-                    cubicTo(3.5f, 4.2f, 9.1f, 3.1f, 12f, 7.4f)
-                    cubicTo(14.9f, 3.1f, 20.5f, 4.2f, 20.5f, 9.3f)
-                    cubicTo(20.5f, 14.4f, 13.9f, 18.5f, 12f, 20.1f)
-                    close()
-                }, tint, style = line)
+                LibraryNavigationGlyph.COLLECTED -> drawPath(LibraryIconPaths.collectedHeart, tint, style = line)
                 LibraryNavigationGlyph.ALBUMS -> {
                     drawRoundRect(tint, Offset(4f, 4f), Size(16f, 16f), CornerRadius(3f), style = line)
                     drawCircle(tint, radius = 4.6f, center = Offset(12f, 12f), style = line)
@@ -239,29 +261,10 @@ internal fun LibraryNavigationIcon(glyph: LibraryNavigationGlyph, tint: Color, m
                 }
                 LibraryNavigationGlyph.ARTISTS -> {
                     drawCircle(tint, radius = 3.25f, center = Offset(10f, 7.1f), style = line)
-                    drawPath(Path().apply {
-                        moveTo(4f, 19.5f)
-                        lineTo(4f, 17.9f)
-                        cubicTo(4f, 15.2f, 6.3f, 13.6f, 9.8f, 13.6f)
-                        quadraticTo(11.6f, 13.6f, 12.9f, 14.2f)
-                        moveTo(18.1f, 16.3f)
-                        lineTo(18.1f, 8.5f)
-                        lineTo(21.1f, 9.7f)
-                    }, tint, style = line)
+                    drawPath(LibraryIconPaths.artists, tint, style = line)
                     drawOval(tint, topLeft = Offset(13.5f, 15.2f), size = Size(5.5f, 4.5f))
                 }
-                LibraryNavigationGlyph.NEW_PLAYLIST -> drawPath(Path().apply {
-                    moveTo(4f, 6.2f)
-                    lineTo(19.1f, 6.2f)
-                    moveTo(4f, 11f)
-                    lineTo(12.2f, 11f)
-                    moveTo(4f, 15.8f)
-                    lineTo(10f, 15.8f)
-                    moveTo(13.9f, 16.3f)
-                    lineTo(21.2f, 16.3f)
-                    moveTo(17.55f, 12.65f)
-                    lineTo(17.55f, 19.95f)
-                }, tint, style = line)
+                LibraryNavigationGlyph.NEW_PLAYLIST -> drawPath(LibraryIconPaths.newPlaylist, tint, style = line)
             }
         }
     }
@@ -318,7 +321,12 @@ internal fun LibraryPullRefreshMark(state: PullToRefreshState, refreshing: Boole
             }
         }
     }
-    val angle: () -> Float = if (refreshing && motion.animationsEnabled) {
+    val visibleFraction by remember(state) { derivedStateOf { state.distanceFraction > 0.001f } }
+    val windowFocused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val spinActive = refreshing && motion.animationsEnabled && visibleFraction && windowFocused &&
+        lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
+    val angle: () -> Float = if (spinActive) {
         val rotation = rememberInfiniteTransition(label = "library refresh")
         val angleState = rotation.animateFloat(0f, 360f,
             infiniteRepeatable(tween(motion.durationMillis(760).coerceAtLeast(1), easing = LinearEasing)),

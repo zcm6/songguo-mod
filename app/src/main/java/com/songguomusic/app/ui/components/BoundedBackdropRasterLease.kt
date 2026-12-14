@@ -76,8 +76,13 @@ internal val LocalRootBodyActivityTracker = staticCompositionLocalOf<RootBodyAct
 
 /** Home's existing clipped search source remains live; only its replay strategy is leased. */
 @Composable
-internal fun BoundedHomeSearchBackdropRasterization(source: CoverBackdrop, enabled: Boolean = false) {
-    if (!enabled || Build.VERSION.SDK_INT < 33) return
+internal fun BoundedHomeSearchBackdropRasterization(
+    source: CoverBackdrop,
+    enabled: Boolean = false,
+    isScrolling: () -> Boolean = { false },
+    rootBodyRasterized: () -> Boolean = { false },
+) {
+    if (!enabled || isScrolling() || rootBodyRasterized() || Build.VERSION.SDK_INT < 33) return
     val owner = source.ownerView ?: return
     DisposableEffect(source, owner) {
         val lease = BoundedBackdropRasterLease(source, owner) { size, basis, ownerLocation ->

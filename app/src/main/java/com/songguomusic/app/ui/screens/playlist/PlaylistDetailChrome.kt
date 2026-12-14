@@ -62,6 +62,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.lazy.LazyColumn
@@ -593,7 +594,7 @@ internal fun PlaylistDetailHero(
             .onSizeChanged { header?.measureHero(it.height.toFloat()) }
             .graphicsLayer {
                 val p = header?.titleProgress ?: 0f
-                alpha = 1f - p
+                alpha = (1f - p) * (1f - (header?.lift ?: 0f) * 1.9f).coerceIn(0f, 1f)
                 translationY = -12.dp.toPx() * p
             },
             horizontalAlignment = Alignment.CenterHorizontally) {
@@ -634,6 +635,7 @@ internal fun PlaylistGlassListCard(
     followSongListEnd: Boolean = false,
     content: @Composable BoxScope.() -> Unit,
 ) {
+    val header = LocalPlaylistHeaderCollapse.current
     val geometry = remember { GlassListGeometry() }
     var height by remember { mutableFloatStateOf(0f) }
     val radius = with(LocalDensity.current) { 24.dp.toPx() }
@@ -659,6 +661,11 @@ internal fun PlaylistGlassListCard(
         modifier = modifier
             .fillMaxWidth()
             .testTag("playlist_glass_list_card")
+            .graphicsLayer {
+                // Retain a small elastic overshoot even when the layout has reached its top bound.
+                val phase = header?.lift ?: 0f
+                translationY = ((phase.coerceIn(0f, 1f) - phase) * 108.dp.toPx()).coerceIn(-5.dp.toPx(), 5.dp.toPx())
+            }
             .onGloballyPositioned { geometry.cardTop = it.positionInRoot().y }
             .onSizeChanged { height = it.height.toFloat() }
             .clipToBounds()
@@ -764,9 +771,12 @@ internal fun Song.matchesPlaylistQuery(query: String): Boolean {
 }
 
 @Composable
-internal fun rememberPlaylistSearchListState(query: String): LazyListState {
+internal fun rememberPlaylistSearchListState(query: String, active: Boolean = false): LazyListState {
     val browse = rememberLazyListState()
-    return if (query.isBlank()) browse else key(query) { rememberLazyListState() }
+    if (query.isNotBlank()) return key(query) { rememberLazyListState() }
+    if (!active) return browse
+    // A separate cursor keeps the browse position intact even if the unfiltered results are scrolled.
+    return rememberLazyListState(browse.firstVisibleItemIndex, browse.firstVisibleItemScrollOffset)
 }
 
 @Composable
@@ -805,6 +815,7 @@ internal fun PlaylistDetailScaffold(
     localArtworkOnly: Boolean = false,
     onLocalArtworkChange: (Uri?) -> Unit = {},
     searching: Boolean = false,
+    liftForSearch: Boolean? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Scaffold(
@@ -823,14 +834,17 @@ internal fun PlaylistDetailScaffold(
             localArtworkOnly = localArtworkOnly,
             onLocalArtworkChange = onLocalArtworkChange,
             searching = searching,
+            liftForSearch = liftForSearch,
         ) {
-            Column(Modifier.fillMaxSize().padding(padding), content = content)
+            Column(Modifier.fillMaxSize().padding(padding)
+                .then(if (liftForSearch != null) Modifier.imePadding() else Modifier), content = content)
         }
     }
 }
 
 @Composable
 internal fun RemotePlaylistDetailScaffold(
+    playback: PlaylistPlaybackBinding,
     hero: RemotePlaylistHeroSpec?,
     songs: List<Song>,
     visibleSongs: List<Pair<Int, Song>>,
@@ -872,6 +886,8 @@ internal fun RemotePlaylistDetailScaffold(
     onDownloadSong: ((Song) -> Unit)? = null,
     onReadMissingQqPrice: (suspend (Song) -> Unit)? = null,
 ) {
+    val listState = rememberPlaylistSearchListState(searchQuery, searchActive)
+    val controls = rememberPlaylistPlaybackControls(playback, songs, listState, searchActive, onPlayAll)
     val prewarmContext = LocalContext.current.applicationContext
     val prewarmKeys = remember(songs) { songs.take(16).map { it.albumArtUri } }
     LaunchedEffect(prewarmKeys) {
@@ -893,6 +909,7 @@ internal fun RemotePlaylistDetailScaffold(
         songs = songs,
         palette = palette,
         selectionActive = selection.active,
+        liftForSearch = searchActive && !selection.active,
         artworkDataReady = !loading || refreshing,
         refresh = SongCollectionRefresh(refreshing, refreshEnabled, onRefresh),
         backdropOwner = backdropOwner,
@@ -905,6 +922,9 @@ internal fun RemotePlaylistDetailScaffold(
             palette = palette,
         )
         val mergedOverflowActions = buildList {
+            if (controls.ownsQueue) add(PlaylistOverflowAction(
+                label = "播放全部", enabled = canPlay, executeImmediately = true, onClick = onPlayAll,
+            ))
             val firstDestructive = overflowActions.indexOfFirst { it.destructive }
             if (firstDestructive < 0) {
                 addAll(overflowActions)
@@ -968,6 +988,7 @@ internal fun RemotePlaylistDetailScaffold(
                     onRemove = onBatchRemove,
                     onDownload = onBatchDownload,
                     removeFromFavorites = hero.favorite,
+                    playback = controls,
                     canCollect = true,
                 )
                 PlaylistGlassListCard(
@@ -992,6 +1013,7 @@ internal fun RemotePlaylistDetailScaffold(
                         visibleSongs.isEmpty() && searchQuery.isNotBlank() -> PlaylistListEmptyState("没有找到匹配的歌曲")
                         else -> PlaylistGlassLazyColumn(
                             modifier = Modifier.fillMaxSize().then(songArrival),
+                            state = listState,
                             contentPadding = PaddingValues(bottom = 132.dp),
                         ) {
                             itemsIndexed(
@@ -1005,7 +1027,7 @@ internal fun RemotePlaylistDetailScaffold(
                                         onReadMissingQqPrice(song)
                                     }
                                 }
-                                Box(Modifier.fillMaxWidth().onboardingAnchor("playlist_first_song", enabled = visibleIndex == 0)) {
+                                Box(Modifier.fillMaxWidth().then(controls.highlight(originalIndex)).onboardingAnchor("playlist_first_song", enabled = visibleIndex == 0)) {
                                 PlaylistSelectableSongRow(selection, originalIndex, song, enabled = rowSelectionEnabled) {
                                     val rowFavorite by remember(song, isSongFavorite) {
                                         derivedStateOf { isSongFavorite(song) }

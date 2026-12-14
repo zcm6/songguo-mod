@@ -19,7 +19,11 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -342,6 +346,204 @@ internal fun parseBodianSong(wire: JsonObject): Song? {
     )
 }
 
+internal const val BODIAN_PLAYLIST_PAGE_SIZE = 100
+internal const val BODIAN_PLAYLIST_MAX_PAGES = 100
+internal const val BODIAN_PLAYLIST_PARALLEL_BATCH = 4
+
+internal data class BodianPlaylistSongsResult(
+    val songs: List<Song>,
+    val effectiveSource: Int,
+    val reportedTotal: Int?,
+)
+
+/**
+ * Decides whether Bodian 1-based pagination (`pn = 1, 2, ...`, `rn = pageSize`) should continue.
+ *
+ * Crucially, Bodian strips unavailable/deleted tracks *after* SQL `LIMIT/OFFSET`, so an
+ * intermediate page can return `< pageSize` rows (e.g. 99 out of 100) while hundreds of valid
+ * tracks remain on subsequent pages. When the server reports a positive `total`, advance by
+ * `pageNum * pageSize < total` rather than stopping on `rawBatchSize < pageSize`.
+ */
+internal fun shouldContinueBodianPlaylistPagination(
+    pageNum: Int,
+    pageSize: Int,
+    rawBatchSize: Int,
+    totalCount: Int?,
+    previousPageIds: List<Long>,
+    currentPageIds: List<Long>,
+    maxPages: Int = BODIAN_PLAYLIST_MAX_PAGES,
+): Boolean {
+    if (pageNum <= 0 || pageSize <= 0 || pageNum >= maxPages || rawBatchSize <= 0) return false
+    if (previousPageIds.isNotEmpty() && currentPageIds == previousPageIds) return false
+    if (totalCount != null && totalCount > 0) {
+        return pageNum * pageSize < totalCount
+    }
+    return rawBatchSize >= pageSize
+}
+
+internal fun bodianRowIds(rows: List<JsonObject>): List<Long> =
+    rows.mapNotNull { it.bodianLong("id", "musicId", "rid", "playlistId", "playListId") }
+
+internal suspend fun fetchAllBodianPlaylistSongs(
+    api: BodianApiClient,
+    rawId: String,
+    sourceOrder: List<Int>,
+    preferredSource: Int,
+    auth: BodianAuth? = null,
+    pageSize: Int = BODIAN_PLAYLIST_PAGE_SIZE,
+    maxPages: Int = BODIAN_PLAYLIST_MAX_PAGES,
+): BodianPlaylistSongsResult {
+    val candidates = (listOf(preferredSource) + sourceOrder).filter { it > 0 }.distinct()
+    var effectiveSource = preferredSource
+    var firstPage: JsonObject? = null
+    var firstRawRows: List<JsonObject> = emptyList()
+    var lastError: Exception? = null
+
+    for (source in candidates) {
+        try {
+            val page = api.get(
+                path = "service/playlist/$rawId/musicList",
+                params = mapOf("pn" to "1", "rn" to pageSize.toString(), "source" to source.toString()),
+                auth = auth,
+            )
+            val rows = page.bodianArray("list", "musicList")
+            if (firstPage == null) {
+                firstPage = page
+                effectiveSource = source
+            }
+            if (rows.isNotEmpty() || (page.bodianInt("total") ?: 0) > 0) {
+                firstPage = page
+                firstRawRows = rows
+                effectiveSource = source
+                break
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (apiError: BodianApiException) {
+            if (apiError.signedOut) throw apiError
+            lastError = apiError
+        } catch (error: Exception) {
+            if (firstPage == null && source == candidates.last()) throw error
+            lastError = error
+        }
+    }
+
+    val page1 = firstPage ?: throw (lastError ?: CatalogLoadException("波点歌单歌曲读取失败"))
+    if (firstRawRows.isEmpty()) {
+        return BodianPlaylistSongsResult(emptyList(), effectiveSource, page1.bodianInt("total"))
+    }
+
+    val songs = ArrayList<Song>(maxOf(firstRawRows.size, (page1.bodianInt("total") ?: 0).coerceAtMost(maxPages * pageSize)))
+    firstRawRows.mapNotNullTo(songs, ::parseBodianSong)
+    var previousIds = bodianRowIds(firstRawRows)
+    var reportedTotal = page1.bodianInt("total")?.takeIf { it > 0 }
+
+    suspend fun fetchPageWithRetry(pn: Int): JsonObject {
+        var attempt = 0
+        while (true) {
+            try {
+                return api.get(
+                    path = "service/playlist/$rawId/musicList",
+                    params = mapOf("pn" to pn.toString(), "rn" to pageSize.toString(), "source" to effectiveSource.toString()),
+                    auth = auth,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (apiError: BodianApiException) {
+                if (apiError.signedOut || attempt >= 1) throw apiError
+                attempt++
+                delay(180L)
+            } catch (error: Exception) {
+                if (attempt >= 1) throw error
+                attempt++
+                delay(180L)
+            }
+        }
+    }
+
+    if (!shouldContinueBodianPlaylistPagination(1, pageSize, firstRawRows.size, reportedTotal, emptyList(), previousIds, maxPages)) {
+        return BodianPlaylistSongsResult(songs, effectiveSource, reportedTotal)
+    }
+
+    var nextPage = 2
+    if (reportedTotal != null) {
+        val expectedPages = ((reportedTotal + pageSize - 1) / pageSize).coerceIn(1, maxPages)
+        var stopped = false
+        while (nextPage <= expectedPages && !stopped) {
+            val batchEnd = minOf(expectedPages, nextPage + BODIAN_PLAYLIST_PARALLEL_BATCH - 1)
+            val pages = coroutineScope {
+                (nextPage..batchEnd).map { pn ->
+                    async { pn to fetchPageWithRetry(pn) }
+                }.awaitAll()
+            }
+            for ((pn, page) in pages) {
+                val rawRows = page.bodianArray("list", "musicList")
+                val pageIds = bodianRowIds(rawRows)
+                if (rawRows.isEmpty() || (previousIds.isNotEmpty() && pageIds == previousIds)) {
+                    stopped = true
+                    break
+                }
+                rawRows.mapNotNullTo(songs, ::parseBodianSong)
+                previousIds = pageIds
+                page.bodianInt("total")?.takeIf { it > 0 }?.let { reportedTotal = maxOf(reportedTotal ?: 0, it) }
+                if (pn >= maxPages) {
+                    stopped = true
+                    break
+                }
+            }
+            nextPage = batchEnd + 1
+        }
+        // If the server grew past `expectedPages` (or reported a slightly low total) and the last page was full,
+        // walk any trailing pages sequentially until empty or partial.
+        if (!stopped && nextPage <= maxPages && previousIds.size >= pageSize) {
+            while (nextPage <= maxPages) {
+                val page = fetchPageWithRetry(nextPage)
+                val rawRows = page.bodianArray("list", "musicList")
+                val pageIds = bodianRowIds(rawRows)
+                if (rawRows.isEmpty() || (previousIds.isNotEmpty() && pageIds == previousIds)) break
+                rawRows.mapNotNullTo(songs, ::parseBodianSong)
+                val pageTotal = page.bodianInt("total")?.takeIf { it > 0 } ?: reportedTotal
+                val continueMore = shouldContinueBodianPlaylistPagination(
+                    pageNum = nextPage,
+                    pageSize = pageSize,
+                    rawBatchSize = rawRows.size,
+                    totalCount = pageTotal,
+                    previousPageIds = previousIds,
+                    currentPageIds = pageIds,
+                    maxPages = maxPages,
+                )
+                previousIds = pageIds
+                if (!continueMore) break
+                nextPage++
+            }
+        }
+    } else {
+        while (nextPage <= maxPages) {
+            val page = fetchPageWithRetry(nextPage)
+            val rawRows = page.bodianArray("list", "musicList")
+            val pageIds = bodianRowIds(rawRows)
+            if (rawRows.isEmpty() || (previousIds.isNotEmpty() && pageIds == previousIds)) break
+            rawRows.mapNotNullTo(songs, ::parseBodianSong)
+            val pageTotal = page.bodianInt("total")?.takeIf { it > 0 }
+            if (pageTotal != null) reportedTotal = maxOf(reportedTotal ?: 0, pageTotal)
+            val continueMore = shouldContinueBodianPlaylistPagination(
+                pageNum = nextPage,
+                pageSize = pageSize,
+                rawBatchSize = rawRows.size,
+                totalCount = pageTotal,
+                previousPageIds = previousIds,
+                currentPageIds = pageIds,
+                maxPages = maxPages,
+            )
+            previousIds = pageIds
+            if (!continueMore) break
+            nextPage++
+        }
+    }
+
+    return BodianPlaylistSongsResult(songs, effectiveSource, reportedTotal)
+}
+
 internal fun parseBodianPlaylist(
     wire: JsonObject,
     forcedSource: Int? = null,
@@ -354,7 +556,10 @@ internal fun parseBodianPlaylist(
     val sourceType = forcedSource
         ?: wire.bodianInt("sourceType", "source")
         ?: if (owned || favorite) BODIAN_SOURCE_OWN else BODIAN_SOURCE_OTHERS
-    val trackCount = wire.bodianInt("musicCount", "musicCnt", "musicnum", "musicNum", "songCount", "songNum", "total") ?: 0
+    val trackCount = wire.bodianInt(
+        "musicCount", "musicCnt", "musicnum", "musicNum", "songCount", "songNum",
+        "total", "count", "music_count", "song_count", "trackCount",
+    ) ?: 0
     val rawPic = wire.bodianText("pic", "cover", "img").ifBlank {
         (wire["musicPics"] as? JsonArray)
             ?.firstNotNullOfOrNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotBlank) }

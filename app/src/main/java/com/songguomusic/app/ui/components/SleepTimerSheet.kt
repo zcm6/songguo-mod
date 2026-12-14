@@ -5,6 +5,10 @@
  */
 package com.songguomusic.app.ui.components
 
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -279,10 +283,14 @@ fun SleepTimerSheet(
 @Composable
 private fun TimerStatus(timerState: SleepTimerState) {
     var nowEpochMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(timerState.endEpochMs) {
-        while (timerState.endEpochMs != null) {
-            nowEpochMs = System.currentTimeMillis()
-            delay(1_000L)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(timerState.endEpochMs, lifecycle) {
+        if (timerState.endEpochMs == null) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (timerState.endEpochMs != null) {
+                nowEpochMs = System.currentTimeMillis()
+                delay(1_000L)
+            }
         }
     }
     Text(when {
@@ -316,7 +324,6 @@ private fun TimerModeNavigation(
     val lens = if (recordSelection && material != null && lensSource != null) {
         Modifier.readyTimerSource(material.source).chromeReferenceGlass(lensSource, material.quality,
             material.dark, TimerCapsule, ChromeMaterialRole.Lens,
-            appearancePolicy = material.appearancePolicy, protectForeground = false,
             thickness = { .63f + .88f * motion.pressProgress.coerceIn(0f, 1f) +
                 .10f * abs(tanh(motion.velocity / 5f)) })
     } else Modifier.clearLiquidGlass(TimerCapsule)
@@ -335,7 +342,6 @@ private fun TimerModeNavigation(
                     .readyTimerSource(material.source)
                     .chromeReferenceGlass(material.source, material.quality, material.dark, TimerCapsule,
                         ChromeMaterialRole.Navigation, renderEdges = false,
-                        appearancePolicy = material.appearancePolicy, protectForeground = false,
                         surfaceTint = { Color.White.copy(alpha = if (material.dark) .14f else .65f) })
                     .clip(TimerCapsule))
         }
@@ -537,7 +543,6 @@ private fun TimerGlassSwitch(
     val thumb = if (material != null && material.quality != SongChromeQuality.Efficient) {
         Modifier.readyTimerSource(material.source).chromeReferenceGlass(material.source, material.quality,
             material.dark, TimerCapsule, ChromeMaterialRole.Lens,
-            appearancePolicy = material.appearancePolicy, protectForeground = false,
             thickness = { .68f + .72f * motion.pressProgress.coerceIn(0f, 1f) },
             surfaceTint = { Color.White.copy(alpha = if (dark) .30f else .70f) })
     } else Modifier.clearLiquidGlass(TimerCapsule).background(Color.White.copy(alpha = .72f), TimerCapsule)

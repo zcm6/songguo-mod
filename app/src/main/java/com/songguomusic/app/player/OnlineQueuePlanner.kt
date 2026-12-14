@@ -62,6 +62,20 @@ internal class ShuffleQueueNavigator(
         return currentIndex
     }
 
+    /** Reserve a stable forward neighbour for analysis, including at a new round.
+     * Never invent history, advance the cursor, or resurrect a stale queue here. */
+    fun reserveNext(queueSize: Int, currentIndex: Int): Int? {
+        if (queueSize < 2 || size != queueSize || history.getOrNull(cursor) != currentIndex) return null
+        history.getOrNull(cursor + 1)?.let { return it }
+        if (remaining.isEmpty()) refillRemaining(excluding = currentIndex)
+        return remaining.lastOrNull()
+    }
+
+    fun commitReserved(queueSize: Int, currentIndex: Int, expected: Int): Boolean {
+        if (reserveNext(queueSize, currentIndex) != expected) return false
+        return next(queueSize, currentIndex) == expected
+    }
+
     /** Read the retained path and remaining shuffled bag without advancing either. */
     fun knownNeighbors(queueSize: Int, currentIndex: Int, count: Int): QueueNeighborIndexes {
         if (size != queueSize || count <= 0 || history.getOrNull(cursor) != currentIndex) {

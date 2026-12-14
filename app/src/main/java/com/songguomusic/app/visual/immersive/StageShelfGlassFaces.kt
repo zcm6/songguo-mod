@@ -5,6 +5,8 @@
  */
 package com.songguomusic.app.visual.immersive
 
+import androidx.lifecycle.compose.currentStateAsState
+
 import android.graphics.Bitmap
 import android.content.ComponentCallbacks2
 import android.content.res.Configuration
@@ -56,7 +58,6 @@ import com.songguomusic.app.ui.components.CoverBackdrop
 import com.songguomusic.app.ui.components.LocalGlassBackgroundBackdrop
 import com.songguomusic.app.ui.glass.LocalGlassConfiguration
 import com.songguomusic.app.ui.components.LocalPlaybackLight
-import com.songguomusic.app.ui.components.chrome.ChromeAppearancePolicy
 import com.songguomusic.app.ui.components.chrome.ChromeMaterialRole
 import com.songguomusic.app.ui.components.chrome.ChromeReadySource
 import com.songguomusic.app.ui.components.chrome.LocalSongChromeDark
@@ -139,7 +140,12 @@ internal fun StageShelfGlassFaces(
     }
     DisposableEffect(cache) { onDispose { cache.close() } }
     val sharedClock = com.songguomusic.app.ui.motion.LocalSharedDecorativeClock.current
-    val animatePhase = active && visible && !reducedMotion && motion.spatialMotionEnabled && playingPlaylistKey != null
+    val shelfLifecycleState by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val windowFocused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    val decorativeAllowed = com.songguomusic.app.ui.motion.LocalDecorativeMotionAllowed.current
+    val animatePhase = active && visible && !reducedMotion && motion.spatialMotionEnabled &&
+        playingPlaylistKey != null && shelfLifecycleState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) &&
+        windowFocused && decorativeAllowed
     if (sharedClock != null) {
         androidx.compose.runtime.DisposableEffect(sharedClock, animatePhase, motion.manualDurationScale, phase) {
             if (!animatePhase) return@DisposableEffect onDispose { }
@@ -241,8 +247,7 @@ internal fun StageShelfGlassFaces(
                     val mapped = remember(source, geometry) { ShelfFaceBackdrop(source, geometry) }
                     val glass = if (Build.VERSION.SDK_INT >= 31) {
                         Modifier.chromeReferenceGlass(mapped, SongChromeQuality.Balanced, dark, shape,
-                            ChromeMaterialRole.Playback, appearancePolicy = ChromeAppearancePolicy.FixedAppearance,
-                            protectForeground = false)
+                            ChromeMaterialRole.Playback)
                     } else Modifier.clip(shape).drawWithContent {
                         with(mapped) { drawBackdrop(this@drawWithContent, coordinates = null) }
                         drawContent()

@@ -47,11 +47,11 @@ class MineLayoutRepository @Inject constructor(
             runCatching { MineModule.valueOf(value) }.getOrNull()
         }
         normalizeMusicAccountOrder(saved)
-    }
+    }.distinctUntilChanged()
 
     val playlistOrder: Flow<List<String>> = context.mineLayoutStore.data.map { prefs ->
         decodePlaylistOrder(prefs[playlistOrderKey])
-    }
+    }.distinctUntilChanged()
 
     val sourceSwitcherSelection: Flow<String?> = context.mineLayoutStore.data.map { prefs ->
         normalizeSourceSwitcherSelection(prefs[sourceSwitcherSelectionKey])

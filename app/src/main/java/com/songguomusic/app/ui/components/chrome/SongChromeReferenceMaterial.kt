@@ -245,10 +245,6 @@ internal fun Modifier.chromeReferenceGlass(
     opticalShape: (() -> CornerBasedShape)? = null,
     renderEdges: Boolean = true,
     morphProgress: (() -> Float)? = null,
-    appearancePolicy: ChromeAppearancePolicy = if (role == ChromeMaterialRole.Popover)
-        ChromeAppearancePolicy.FixedAppearance else ChromeAppearancePolicy.AdaptiveChrome,
-    adaptiveAppearance: ChromeAppearance? = null,
-    protectForeground: Boolean = true,
     surfaceTint: () -> Color = { Color.Transparent },
     surfaceShape: Shape? = null,
     fusion: (() -> SongChromeControlFusionGeometry)? = null,
@@ -313,9 +309,6 @@ internal fun Modifier.chromeReferenceGlass(
                 opticalShape = opticalShape,
                 renderEdges = renderEdges,
                 morphProgress = morphProgress,
-                appearancePolicy = appearancePolicy,
-                adaptiveAppearance = adaptiveAppearance,
-                protectForeground = protectForeground,
                 surfaceTint = surfaceTint,
                 surfaceShape = surfaceShape,
                 fusion = fusion,
@@ -328,8 +321,7 @@ internal fun Modifier.chromeReferenceGlass(
             ),
         )
     }
-    val effectCache: ChromeReferenceEffectCache? = null
-    val needsFallbackHighlight = !supportsOptics && renderEdges && role != ChromeMaterialRole.Lens && opticalShape == null
+    val needsFallbackHighlight = renderEdges && role != ChromeMaterialRole.Lens && opticalShape == null
     val fallbackHighlight = if (needsFallbackHighlight) {
         Highlight(
             width = 1.2.dp,
@@ -344,253 +336,16 @@ internal fun Modifier.chromeReferenceGlass(
         effects = {
             RenderPipelineDiagnostics.section(diagnosticEffects) {
                 val weight = thickness().coerceIn(0f, 1.8f)
-                val morph = morphProgress?.invoke()?.coerceIn(0f, 1f)
-                val fieldWeight = morph?.let(::chromePopoverOpticalThickness) ?: weight
-                // A shared stable shell kernel keeps press feedback optical rather
-                // than turning buttons into a heavier frost, and permits RT reuse.
-                val diffusionWeight = if (supportsOptics && role != ChromeMaterialRole.Lens) {
-                    if (weight == 0f) 0f else 1f
-                } else weight
                 val detailDiffusion = detailDiffusionProgress?.invoke()?.let {
                     // Reuse a small set of single-pass blur graphs as a button
                     // becomes a reading surface. Transmitted color stays intact.
                     (chromeSmoothPhase(it, .15f, .88f) * 9f).roundToInt() * .5f
                 } ?: 0f
-                val blurRadius = ((optics.diffusionDp + detailDiffusion) * diffusionWeight *
+                val blurRadius = ((optics.diffusionDp + detailDiffusion) * weight *
                     if (high) 0.70f else 1f).dp.toPx()
                 val sharedBlur = if (Build.VERSION.SDK_INT >= 31 && renderEffect == null)
                     BackdropBlurEffects.effect(blurRadius) else null
                 if (sharedBlur != null) renderEffect = sharedBlur else blur(blurRadius)
-                val surfaceSize = opticalSize?.invoke() ?: size
-                val liveShape = opticalShape?.invoke() ?: shape
-                if (supportsOptics && surfaceSize.width > 0f && surfaceSize.height > 0f) {
-                    val maxRadius = surfaceSize.minDimension / 2f
-                    val physicalCorners = liveShape is AbsoluteRoundedCornerShape ||
-                        layoutDirection == LayoutDirection.Ltr
-                    val topLeft = (if (physicalCorners) liveShape.topStart else liveShape.topEnd)
-                        .toPx(surfaceSize, this).coerceIn(0f, maxRadius)
-                    val topRight = (if (physicalCorners) liveShape.topEnd else liveShape.topStart)
-                        .toPx(surfaceSize, this).coerceIn(0f, maxRadius)
-                    val bottomRight = (if (physicalCorners) liveShape.bottomEnd else liveShape.bottomStart)
-                        .toPx(surfaceSize, this).coerceIn(0f, maxRadius)
-                    val bottomLeft = (if (physicalCorners) liveShape.bottomStart else liveShape.bottomEnd)
-                        .toPx(surfaceSize, this).coerceIn(0f, maxRadius)
-                    val inset = padding
-                    // The foreground-bearing selection has a much smaller optical
-                    // excursion: a thick rim must not sample across the symbol and
-                    // fold another copy of it onto the opposite edge under pressure.
-                    val refractionPx = (optics.refractionDp * fieldWeight *
-                        (refractionScaleAtPose?.invoke() ?: refractionScale)).dp.toPx()
-                        .coerceAtMost(if (role == ChromeMaterialRole.Lens) maxRadius * .16f
-                            else surfaceSize.minDimension * .84f)
-                    val union = fusion?.invoke()
-                    val fusionEnabled = union != null
-                    val fusionAx = union?.settingsCenterX ?: 0f
-                    val fusionAy = union?.settingsCenterY ?: 0f
-                    val fusionAr = union?.settingsRadius ?: 0f
-                    val fusionBx = union?.accountCenterX ?: 0f
-                    val fusionBy = union?.accountCenterY ?: 0f
-                    val fusionBr = union?.accountRadius ?: 0f
-                    val fusionSmooth = union?.smoothness ?: 0f
-                    val account = accountFusion?.invoke()
-                    val body = account?.materialBody
-                    val accountFusionEnabled = account != null
-                    val accountBoxX = body?.center?.x ?: 0f
-                    val accountBoxY = body?.center?.y ?: 0f
-                    val accountBoxHalfW = (body?.width ?: 0f) * .5f
-                    val accountBoxHalfH = (body?.height ?: 0f) * .5f
-                    val accountCornerRadius = account?.materialCornerRadius ?: 0f
-                    val accountCircleX = account?.sourceCenter?.x ?: 0f
-                    val accountCircleY = account?.sourceCenter?.y ?: 0f
-                    val accountCircleR = account?.materialSourceRadius ?: 0f
-                    val accountSmooth = account?.smoothness ?: 0f
-                    val offset = opticalOffset?.invoke() ?: Offset.Zero
-                    val originX = inset + offset.x
-                    val originY = inset + offset.y
-                    val bevelPx = ((morph?.let(::chromePopoverOpticalBevelDp) ?: optics.bevelDp) * fieldWeight)
-                        .dp.toPx().coerceAtMost(maxRadius * 0.96f)
-                    val soften = rimSoftening?.invoke()?.coerceIn(0f, 1f) ?: 0f
-                    // A moving fused edge crosses bright artwork and icons. Keep its
-                    // frosted sample in place as the recorded button changes shape.
-                    val travelRefraction = if (account == null) 1f else 1f - .82f * soften
-                    val fieldRefractionPx = refractionPx * travelRefraction
-                    val rimWidthX = (0.7f + 0.50f * soften).dp.toPx()
-                    val rimWidthY = 2.8.dp.toPx()
-                    // Soften the constant ring, directional highlight and contact shadow
-                    // together while leaving the transmitted image on the same optical field.
-                    val rimLightX = 1f - .80f * soften
-                    val rimLightY = 1f - .68f * soften
-                    val rimLightZ = 1f - .67f * soften
-                    // One shared outer edge for navigation, playback and search.
-                    // A recording used by the selection lens excludes that edge
-                    // so resampling cannot create a second concentric contour.
-                    val rimStrengthVal = if (renderEdges) optics.rimStrength * weight * if (high) 1.1f else 1f else 0f
-                    val magnificationVal = (morph?.let(::chromePopoverOpticalMagnification) ?: optics.magnification) *
-                        fieldWeight * travelRefraction
-                    val bulgeVal = (morph?.let(::chromePopoverOpticalBulge) ?: 0f) * travelRefraction
-                    val dispersionVal = if (high) 0.075f * travelRefraction else 0f
-                    val fixedAppearance = appearancePolicy == ChromeAppearancePolicy.FixedAppearance
-                    val washLight = optics.lightWash * weight
-                    val washDark = optics.darkWash * weight
-                    val adaptationVal = (if (role == ChromeMaterialRole.Lens) 0.02f else 0.06f) * weight
-                    val protectFg = role != ChromeMaterialRole.Lens && protectForeground
-                    val commonState = adaptiveAppearance?.stateShaderSnapshot
-                    val stateGeneration = adaptiveAppearance?.stateGeneration ?: 0L
-                    val stateRowVal = adaptiveAppearance?.stateRow?.toFloat() ?: 0f
-                    val protEdgeX = .7.dp.toPx()
-                    val protEdgeY = 3.dp.toPx()
-                    val baseEffect = renderEffect
-                    val cached = effectCache?.match(
-                        baseEffect = baseEffect,
-                        blurRadius = blurRadius,
-                        width = surfaceSize.width,
-                        height = surfaceSize.height,
-                        originX = originX,
-                        originY = originY,
-                        topLeft = topLeft,
-                        topRight = topRight,
-                        bottomRight = bottomRight,
-                        bottomLeft = bottomLeft,
-                        bevelPx = bevelPx,
-                        refractionPx = fieldRefractionPx,
-                        rimWidthX = rimWidthX,
-                        rimWidthY = rimWidthY,
-                        rimLightX = rimLightX,
-                        rimLightY = rimLightY,
-                        rimLightZ = rimLightZ,
-                        rimStrength = rimStrengthVal,
-                        magnification = magnificationVal,
-                        bulge = bulgeVal,
-                        dispersion = dispersionVal,
-                        dark = dark,
-                        fixedAppearance = fixedAppearance,
-                        high = high,
-                        washLight = washLight,
-                        washDark = washDark,
-                        adaptation = adaptationVal,
-                        protectFg = protectFg,
-                        appearanceState = commonState,
-                        stateGeneration = stateGeneration,
-                        stateRow = stateRowVal,
-                        protEdgeX = protEdgeX,
-                        protEdgeY = protEdgeY,
-                        fusionEnabled = fusionEnabled,
-                        fusionAx = fusionAx,
-                        fusionAy = fusionAy,
-                        fusionAr = fusionAr,
-                        fusionBx = fusionBx,
-                        fusionBy = fusionBy,
-                        fusionBr = fusionBr,
-                        fusionSmooth = fusionSmooth,
-                        accountFusionEnabled = accountFusionEnabled,
-                        accountBoxX = accountBoxX,
-                        accountBoxY = accountBoxY,
-                        accountBoxHalfW = accountBoxHalfW,
-                        accountBoxHalfH = accountBoxHalfH,
-                        accountCornerRadius = accountCornerRadius,
-                        accountCircleX = accountCircleX,
-                        accountCircleY = accountCircleY,
-                        accountCircleR = accountCircleR,
-                        accountSmooth = accountSmooth,
-                    )
-                    if (cached != null) {
-                        renderEffect = cached
-                    } else {
-                        // Process-wide main-thread RuntimeShader avoids recompiling 200+ lines of AGSL
-                        // on Frame 0 every time a menu, picker, sheet, account card, or route mounts.
-                        val shader = SharedTransmittedOpticsShader.get()
-                        shader.setFloatUniform("fieldFusionEnabled", if (fusionEnabled) 1f else 0f)
-                        shader.setFloatUniform("fusionCircleA", fusionAx, fusionAy, fusionAr)
-                        shader.setFloatUniform("fusionCircleB", fusionBx, fusionBy, fusionBr)
-                        shader.setFloatUniform("fusionSmoothness", fusionSmooth)
-                        shader.setFloatUniform("fieldAccountFusionEnabled", if (accountFusionEnabled) 1f else 0f)
-                        shader.setFloatUniform("accountFusionBox", accountBoxX, accountBoxY, accountBoxHalfW, accountBoxHalfH)
-                        shader.setFloatUniform("accountFusionCornerRadius", accountCornerRadius)
-                        shader.setFloatUniform("accountFusionCircle", accountCircleX, accountCircleY, accountCircleR)
-                        shader.setFloatUniform("accountFusionSmoothness", accountSmooth)
-                        shader.setFloatUniform("fieldSize", surfaceSize.width, surfaceSize.height)
-                        shader.setFloatUniform("origin", originX, originY)
-                        shader.setFloatUniform("fieldRadii", topLeft, topRight, bottomRight, bottomLeft)
-                        shader.setFloatUniform("fieldBevel", bevelPx)
-                        shader.setFloatUniform("fieldRefraction", fieldRefractionPx)
-                        shader.setFloatUniform("rimWidth", rimWidthX, rimWidthY)
-                        shader.setFloatUniform("rimLighting", rimLightX, rimLightY, rimLightZ)
-                        shader.setFloatUniform("rimStrength", rimStrengthVal)
-                        shader.setFloatUniform("fieldMagnification", magnificationVal)
-                        shader.setFloatUniform("fieldBulge", bulgeVal)
-                        shader.setFloatUniform("dispersion", dispersionVal)
-                        shader.setFloatUniform("appearance", if (dark) 1f else 0f)
-                        shader.setFloatUniform("fixedAppearance", if (fixedAppearance) 1f else 0f)
-                        shader.setFloatUniform("highSampling", if (high) 1f else 0f)
-                        shader.setFloatUniform("wash", washLight, washDark)
-                        shader.setFloatUniform("adaptation", adaptationVal)
-                        shader.setFloatUniform("foregroundProtection", if (protectFg) 1f else 0f)
-                        shader.setInputBuffer("appearanceState", commonState ?: EmptyAppearanceState.shader)
-                        shader.setFloatUniform("hasAppearanceState", if (commonState != null) 1f else 0f)
-                        shader.setFloatUniform("stateRow", stateRowVal)
-                        shader.setFloatUniform("protectionEdge", protEdgeX, protEdgeY)
-                        val shaderEffect = android.graphics.RenderEffect.createRuntimeShaderEffect(shader, "content")
-                        val current = baseEffect?.asAndroidRenderEffect()
-                        val built = (if (current != null) {
-                            android.graphics.RenderEffect.createChainEffect(shaderEffect, current)
-                        } else shaderEffect).asComposeRenderEffect()
-                        effectCache?.store(
-                            built = built,
-                            baseEffect = baseEffect,
-                            blurRadius = blurRadius,
-                            width = surfaceSize.width,
-                            height = surfaceSize.height,
-                            originX = originX,
-                            originY = originY,
-                            topLeft = topLeft,
-                            topRight = topRight,
-                            bottomRight = bottomRight,
-                            bottomLeft = bottomLeft,
-                            bevelPx = bevelPx,
-                            refractionPx = fieldRefractionPx,
-                            rimWidthX = rimWidthX,
-                            rimWidthY = rimWidthY,
-                            rimLightX = rimLightX,
-                            rimLightY = rimLightY,
-                            rimLightZ = rimLightZ,
-                            rimStrength = rimStrengthVal,
-                            magnification = magnificationVal,
-                            bulge = bulgeVal,
-                            dispersion = dispersionVal,
-                            dark = dark,
-                            fixedAppearance = fixedAppearance,
-                            high = high,
-                            washLight = washLight,
-                            washDark = washDark,
-                            adaptation = adaptationVal,
-                            protectFg = protectFg,
-                            appearanceState = commonState,
-                            stateGeneration = stateGeneration,
-                            stateRow = stateRowVal,
-                            protEdgeX = protEdgeX,
-                            protEdgeY = protEdgeY,
-                            fusionEnabled = fusionEnabled,
-                            fusionAx = fusionAx,
-                            fusionAy = fusionAy,
-                            fusionAr = fusionAr,
-                            fusionBx = fusionBx,
-                            fusionBy = fusionBy,
-                            fusionBr = fusionBr,
-                            fusionSmooth = fusionSmooth,
-                            accountFusionEnabled = accountFusionEnabled,
-                            accountBoxX = accountBoxX,
-                            accountBoxY = accountBoxY,
-                            accountBoxHalfW = accountBoxHalfW,
-                            accountBoxHalfH = accountBoxHalfH,
-                            accountCornerRadius = accountCornerRadius,
-                            accountCircleX = accountCircleX,
-                            accountCircleY = accountCircleY,
-                            accountCircleR = accountCircleR,
-                            accountSmooth = accountSmooth,
-                        )
-                        renderEffect = built
-                    }
-                }
             }
         },
         onDrawBackdrop = { sample ->
@@ -600,30 +355,21 @@ internal fun Modifier.chromeReferenceGlass(
                 sample()
             }
         },
-        // Modern rim is part of the optical pass, behind sharp foreground.
-        // Avoid a second highlight shader/offscreen layer on the modern path.
         highlight = fallbackHighlight?.let { hl ->
             { hl.copy(alpha = (thickness().coerceIn(0f, 1.8f) * .85f).coerceAtMost(1f)) }
         },
-        // The player is already clipped by its exact live outline. Its outer
-        // shadow was fully clipped/covered but still allocated a second layer.
         shadow = null, // This scoped chrome adds no outer shadow.
         onDrawSurface = {
             RenderPipelineDiagnostics.mark(diagnosticDraw, size.width.toInt(), size.height.toInt())
             val weight = thickness().coerceIn(0f, 1.8f)
-            if (!supportsOptics) {
-                val alpha = ((if (dark) 0.10f else 0.075f) * weight).coerceAtMost(0.16f)
-                drawRect((if (dark) Color(0xFF171717) else Color.White).copy(alpha = alpha))
-            }
-            // Keep the same quiet surface density for all outer controls.
-            // The selected body's explicit tint is applied afterwards, below
-            // its separately recorded sharp symbols.
+            val alpha = ((if (dark) 0.10f else 0.075f) * weight).coerceAtMost(0.16f)
+            drawRect((if (dark) Color(0xFF171717) else Color.White).copy(alpha = alpha))
             if (role != ChromeMaterialRole.Lens && weight > 0f) {
                 drawRect(if (dark) Color.White.copy(alpha = .010f) else Color.Black.copy(alpha = .035f))
             }
             val tint = surfaceTint()
             if (tint.alpha > 0f) drawRect(tint)
-            if (!supportsOptics && renderEdges && role != ChromeMaterialRole.Lens && weight > 0f) {
+            if (renderEdges && role != ChromeMaterialRole.Lens && weight > 0f) {
                 // One stroke at the actual contour, never an offset inner ring.
                 drawOutline(
                     outline = (accountFusion?.invoke()?.let { AccountCardMaterialShape(it, opticalOffset?.invoke() ?: Offset.Zero) }
@@ -1150,9 +896,6 @@ private class ChromeReferenceGlassElement(
     val opticalShape: (() -> CornerBasedShape)?,
     val renderEdges: Boolean,
     val morphProgress: (() -> Float)?,
-    val appearancePolicy: ChromeAppearancePolicy,
-    val adaptiveAppearance: ChromeAppearance?,
-    val protectForeground: Boolean,
     val surfaceTint: () -> Color,
     val surfaceShape: Shape?,
     val fusion: (() -> SongChromeControlFusionGeometry)?,
@@ -1175,9 +918,6 @@ private class ChromeReferenceGlassElement(
             shape == other.shape &&
             role == other.role &&
             renderEdges == other.renderEdges &&
-            appearancePolicy == other.appearancePolicy &&
-            adaptiveAppearance == other.adaptiveAppearance &&
-            protectForeground == other.protectForeground &&
             surfaceShape == other.surfaceShape &&
             refractionScale == other.refractionScale &&
             thickness === other.thickness &&
@@ -1200,9 +940,6 @@ private class ChromeReferenceGlassElement(
         result = 31 * result + shape.hashCode()
         result = 31 * result + role.hashCode()
         result = 31 * result + renderEdges.hashCode()
-        result = 31 * result + appearancePolicy.hashCode()
-        result = 31 * result + (adaptiveAppearance?.hashCode() ?: 0)
-        result = 31 * result + protectForeground.hashCode()
         result = 31 * result + (surfaceShape?.hashCode() ?: 0)
         result = 31 * result + refractionScale.hashCode()
         return result
@@ -1435,14 +1172,14 @@ private class ChromeReferenceGlassNode(
                     fieldWeight * travelRefraction
                 val bulgeVal = (morph?.let(::chromePopoverOpticalBulge) ?: 0f) * travelRefraction
                 val dispersionVal = if (high) 0.075f * travelRefraction else 0f
-                val fixedAppearance = current.appearancePolicy == ChromeAppearancePolicy.FixedAppearance
+                val fixedAppearance = true
                 val washLight = optics.lightWash * weight
                 val washDark = optics.darkWash * weight
                 val adaptationVal = (if (current.role == ChromeMaterialRole.Lens) 0.02f else 0.06f) * weight
-                val protectFg = current.role != ChromeMaterialRole.Lens && current.protectForeground
-                val commonState = current.adaptiveAppearance?.stateShaderSnapshot
-                val stateGeneration = current.adaptiveAppearance?.stateGeneration ?: 0L
-                val stateRowVal = current.adaptiveAppearance?.stateRow?.toFloat() ?: 0f
+                val protectFg = false
+                val commonState: android.graphics.BitmapShader? = null
+                val stateGeneration = 0L
+                val stateRowVal = 0f
                 val protEdgeX = .7.dp.toPx() * opticalScale
                 val protEdgeY = 3.dp.toPx() * opticalScale
                 val cached = effectCache.match(

@@ -178,16 +178,21 @@ internal class RootArchiveSelectedRim {
             return null
         if (footprint.left < gridOrigin.x + pose.clipLeft || footprint.right > gridOrigin.x + pose.clipRight)
             return null
+        if (!isOutsideGlassSamples(footprint)) return null
+        return ArchiveRimPlacement(rim, pose, gridOrigin - rootOrigin)
+    }
+
+    /** Returns true only when [target] is clear of every live chrome glass consumer footprint (including blur apron). */
+    fun isOutsideGlassSamples(target: Rect): Boolean {
         footprintRevision // invalidates only when a real optical consumer changes or appears
         val glassSamples = buildList {
             for ((role, byCoordinates) in measuredFootprints) for ((coordinate, sample) in byCoordinates) {
                 if (!coordinate.isAttached) continue
-                val origin = archiveRimUnitOrigin(coordinate) ?: return null
+                val origin = archiveRimUnitOrigin(coordinate) ?: return false
                 add(ArchiveRimFootprint(role, coordinate, sample.local.translate(origin)))
             }
         }
-        if (!archiveRimOutsideSamples(footprint, glassSamples)) return null
-        return ArchiveRimPlacement(rim, pose, gridOrigin - rootOrigin)
+        return archiveRimOutsideSamples(target, glassSamples)
     }
 
 

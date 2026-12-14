@@ -90,11 +90,10 @@ internal fun shouldUseAudioOffload(
     preference: AudioDecoderPreference,
     sdk: Int = Build.VERSION.SDK_INT,
     visualObserverActive: Boolean = false,
-    smartMixActive: Boolean = false,
     overlapActive: Boolean = false,
     offloadBlockedForItem: Boolean = false,
 ): Boolean = (preference == AudioDecoderPreference.SYSTEM || preference == AudioDecoderPreference.HARDWARE) &&
-    sdk >= 29 && !visualObserverActive && !smartMixActive && !overlapActive && !offloadBlockedForItem
+    sdk >= 29 && !visualObserverActive && !overlapActive && !offloadBlockedForItem
 
 /** Returning from the visualizer or completing a blend must not reopen live PCM output. */
 internal fun deferAudioOffloadEnable(

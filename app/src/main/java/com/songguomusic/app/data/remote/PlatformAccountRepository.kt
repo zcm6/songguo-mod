@@ -387,9 +387,10 @@ internal fun parseKugouPlaylistRow(
 }
 
 /**
- * Paginates Kugou's unified cloud-list catalogue across all pages (`page = 1, 2, ...`), stopping
- * cleanly when a page returns fewer than [pageSize] items, returns zero unseen entries (protecting
- * against servers that ignore `page`), or hits [maxPages].
+ * Paginates Kugou's unified cloud-list catalogue across all pages (`page = 1, 2, ...`), advancing
+ * by reported `total` when present so a server-filtered intermediate page (`rows.size < pageSize`)
+ * never truncates later playlists, while stopping cleanly on empty pages, repeated pages
+ * (`addedInPage == 0`), or [maxPages].
  */
 internal suspend fun loadAllKugouCatalogPages(
     pageSize: Int = 50,
@@ -410,10 +411,49 @@ internal suspend fun loadAllKugouCatalogPages(
                 addedInPage++
             }
         }
-        if (rows.size < pageSize || addedInPage == 0) break
+        if (rows.isEmpty() || addedInPage == 0) break
+        val data = root["data"] as? JsonObject
+        val total = listOf("total", "num", "list_count").firstNotNullOfOrNull { key ->
+            (data?.get(key) as? JsonPrimitive)?.contentOrNull?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+        }
+        val hasMore = if (total != null) page * pageSize < total else rows.size >= pageSize
+        if (!hasMore) break
         page++
     }
     return collected
+}
+
+internal const val KUGOU_SONG_PAGE_SIZE = 300
+internal const val KUGOU_SONG_MAX_PAGES = 40
+internal const val KUGOU_SONG_MAX_ITEMS = KUGOU_SONG_PAGE_SIZE * KUGOU_SONG_MAX_PAGES
+
+/**
+ * Pure pagination policy for Kugou playlist track endpoints (`v4/get_list_all_file`,
+ * `pubsongs/v2/get_other_list_file_nofilt`, `api/v3/special/song`).
+ *
+ * When a positive server [total] is reported, continue while the cursor/page has not reached
+ * [total] even if an intermediate page returns fewer than [pageSize] rows due to filtered tracks.
+ */
+internal fun shouldContinueKugouSongPagination(
+    cursorEnd: Int,
+    pageNum: Int,
+    pageSize: Int,
+    pageRowsSize: Int,
+    total: Int,
+    previousPageKeys: List<String>,
+    currentPageKeys: List<String>,
+    maxPages: Int = KUGOU_SONG_MAX_PAGES,
+    maxItems: Int = KUGOU_SONG_MAX_ITEMS,
+): Boolean {
+    if (pageNum <= 0 || pageSize <= 0 || pageNum >= maxPages || cursorEnd >= maxItems || pageRowsSize <= 0) return false
+    if (previousPageKeys.isNotEmpty() && currentPageKeys == previousPageKeys) return false
+    return if (total > 0) cursorEnd < total else pageRowsSize >= pageSize
+}
+
+private fun kugouRawPageKeys(rows: List<JsonElement>): List<String> = rows.mapNotNull { el ->
+    val obj = el as? JsonObject ?: return@mapNotNull null
+    listOf("fileid", "file_id", "hash", "Hash", "mixsongid", "MixSongID", "audio_id", "filename", "name")
+        .firstNotNullOfOrNull { key -> (obj[key] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
 }
 
 /** Only `is_def=2` identifies Kugou's account-level "我喜欢" cloudlist. */
@@ -676,7 +716,8 @@ internal fun parseQqCatalogPlaylist(row: JsonObject, section: QqPlaylistSection,
     val cover = if (created) row.qqField("diss_cover") ?: row.qqField("cover") else row.qqField("logo")
     return PlatformPlaylist(MusicSource.QQ, id, name, count ?: 0, normalizeArtwork(cover),
         writable = created && dirId != null, owned = created,
-        creatorName = if (created) "" else row.qqField("nickname") ?: row.qqField("creator") ?: row.qqField("uin").orEmpty(),
+        creatorName = if (created) "" else (row.qqField("nickname") ?: row.qqField("creator") ?: row.qqField("uin").orEmpty())
+            .let { decodeQqNickname(it) },
         platformData = buildMap {
             put("qq_owner", owner)
             dirId?.let { put("dirid", it) }
@@ -966,6 +1007,150 @@ internal fun qqMusicVipState(root: JsonObject): Pair<Boolean, Boolean> {
     }
 }
 
+private val QQ_PERCENT_ESCAPE_REGEX = Regex("%[0-9A-Fa-f]{2}")
+private val QQ_HTML_NUMERIC_ENTITY_REGEX = Regex("&#(?:x([0-9A-Fa-f]{1,6})|([0-9]{1,7}));")
+
+private fun decodeQqPercentUtf8(value: String): String {
+    if (!QQ_PERCENT_ESCAPE_REGEX.containsMatchIn(value)) return value
+    return runCatching {
+        val out = java.io.ByteArrayOutputStream(value.length)
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i]
+            if (ch == '%' && i + 2 < value.length) {
+                val hi = value[i + 1].digitToIntOrNull(16)
+                val lo = value[i + 2].digitToIntOrNull(16)
+                if (hi != null && lo != null) {
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    continue
+                }
+            }
+            val bytes = ch.toString().toByteArray(Charsets.UTF_8)
+            out.write(bytes)
+            i++
+        }
+        String(out.toByteArray(), Charsets.UTF_8)
+    }.getOrDefault(value)
+}
+
+internal fun decodeQqHexUtf8OrNull(value: String, allowAsciiOnly: Boolean = false): String? {
+    if (value.length < 4 || value.length % 2 != 0) return null
+    val allLowerHex = value.all { it in '0'..'9' || it in 'a'..'f' }
+    val allUpperHex = !allLowerHex && value.all { it in '0'..'9' || it in 'A'..'F' }
+    if (!allLowerHex && !allUpperHex) return null
+    val bytes = ByteArray(value.length / 2)
+    for (i in bytes.indices) {
+        val hi = value[i * 2].digitToIntOrNull(16) ?: return null
+        val lo = value[i * 2 + 1].digitToIntOrNull(16) ?: return null
+        bytes[i] = ((hi shl 4) or lo).toByte()
+    }
+    val decoded = try {
+        Charsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+            .decode(java.nio.ByteBuffer.wrap(bytes))
+            .toString()
+    } catch (_: Exception) {
+        return null
+    }
+    if (decoded.isBlank() || decoded.any { it == '\uFFFD' || it.isISOControl() }) return null
+    val hasNonAscii = decoded.any { it.code > 0x7F && !Character.isWhitespace(it.code) }
+    if (hasNonAscii) return decoded
+    if (allowAsciiOnly && decoded.all { it.code in 0x20..0x7E }) return decoded
+    return null
+}
+
+private fun decodeQqHtmlEntities(value: String): String {
+    if ('&' !in value) return value
+    val numericDecoded = QQ_HTML_NUMERIC_ENTITY_REGEX.replace(value) { match ->
+        val codePoint = match.groupValues[1].takeIf(String::isNotEmpty)?.toIntOrNull(16)
+            ?: match.groupValues[2].toIntOrNull()
+        if (codePoint != null && Character.isValidCodePoint(codePoint) && !Character.isISOControl(codePoint)) {
+            String(Character.toChars(codePoint))
+        } else {
+            match.value
+        }
+    }
+    return numericDecoded
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/**
+ * Decodes QQ Music nicknames across API responses (`fcg_get_profile_homepage`, `GetPlaylistByUin`)
+ * and login cookies (`ptnick_<uin>`). Handles URL percent-encoding, QQ's raw hex-encoded UTF-8
+ * strings (e.g. `f09f8cb2f09f8cb2f09f8cb2` -> `🌲🌲🌲`, `e69dbee69e9c` -> `松果`), and HTML entities
+ * while preserving plain ASCII/hex-like nicknames (e.g. `cafe`, `deadbeef`, `123456`).
+ */
+internal fun decodeQqNickname(
+    raw: String,
+    hexEncodedField: Boolean = false,
+    knownReadableNickname: String = "",
+): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val unescaped = decodeQqPercentUtf8(trimmed).trim()
+    val hexDecoded = decodeQqHexUtf8OrNull(unescaped, allowAsciiOnly = hexEncodedField)
+        ?: knownReadableNickname.trim().takeIf(String::isNotEmpty)?.let { readable ->
+            decodeQqHexUtf8OrNull(unescaped, allowAsciiOnly = true)?.takeIf { it == readable }
+        }
+    return decodeQqHtmlEntities(hexDecoded ?: unescaped).trim()
+}
+
+/**
+ * Resolves the QQ Music display nickname from `fcg_get_profile_homepage.fcg` and/or
+ * `GetPlaylistByUin` without accidentally picking server `hostname` or unrelated fields.
+ */
+internal fun extractQqSessionNickname(
+    profileRoot: JsonObject?,
+    playlistRoot: JsonObject?,
+    fallbackNickname: String = "",
+): String {
+    fun firstNonBlank(obj: JsonObject?, vararg keys: String): String? = keys.firstNotNullOfOrNull { key ->
+        (obj?.get(key) as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotBlank)
+    }
+    fun deepFind(element: JsonElement?, keys: Set<String>): String? = when (element) {
+        is JsonObject -> keys.firstNotNullOfOrNull { key ->
+            (element[key] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotBlank)
+        } ?: element.values.firstNotNullOfOrNull { deepFind(it, keys) }
+        else -> null
+    }
+    val profileOk = profileRoot != null &&
+        ((profileRoot["code"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: 0L) == 0L
+    val profileData = if (profileOk) profileRoot["data"] as? JsonObject else null
+    val profileCreator = profileData?.get("creator") as? JsonObject
+    val fromProfile = firstNonBlank(profileCreator, "nick", "nickname")
+        ?: deepFind(profileData, setOf("nick", "nickname"))
+
+    val reqObj = playlistRoot?.get("req") as? JsonObject
+    val playlistOk = playlistRoot != null &&
+        ((playlistRoot["code"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: 0L) == 0L &&
+        ((reqObj?.get("code") as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: 0L) == 0L
+    val playlistData = if (playlistOk) reqObj?.get("data") as? JsonObject else null
+    val playlistCreator = playlistData?.get("creator") as? JsonObject
+    val fromPlaylist = firstNonBlank(playlistCreator, "nick", "nickname", "Name")
+        ?: firstNonBlank(playlistData, "nick", "nickname", "Name")
+        ?: deepFind(playlistData, setOf("nick", "nickname"))
+
+    val raw = fromProfile ?: fromPlaylist ?: return ""
+    return decodeQqNickname(raw, hexEncodedField = false, knownReadableNickname = fallbackNickname)
+}
+
+internal fun resolveQqCookieNickname(values: Map<String, String>, uin: String): String {
+    val plain = listOf("nickname", "nick", "qq_nickname")
+        .firstNotNullOfOrNull { key -> values[key]?.trim()?.takeIf(String::isNotBlank) }
+    if (plain != null) return decodeQqNickname(plain, hexEncodedField = false)
+    val padded = uin.takeIf(String::isNotBlank)?.let { "0$it" }.orEmpty()
+    val ptKeys = listOf("ptnick_$uin", "ptnick_$padded", "ptnick")
+    val ptRaw = ptKeys.firstNotNullOfOrNull { key -> values[key]?.trim()?.takeIf(String::isNotBlank) }
+        ?: values.entries.firstOrNull { (key, value) -> key.startsWith("ptnick_", true) && value.isNotBlank() }?.value
+    return ptRaw?.let { decodeQqNickname(it, hexEncodedField = true) }.orEmpty()
+}
+
 /**
  * QQ、酷狗与汽水的账号边界。三个平台都通过各自的官方二维码协议登录；
  * 落盘 Cookie 使用 Android Keystore AES/GCM 加密。接口形状来自固定版本的参照实现。
@@ -973,7 +1158,7 @@ internal fun qqMusicVipState(root: JsonObject): Pair<Boolean, Boolean> {
 @Singleton
 class PlatformAccountRepository @Inject internal constructor(
     @ApplicationContext private val context: Context,
-    private val client: OkHttpClient,
+    private val clientProvider: dagger.Lazy<OkHttpClient>,
     private val json: Json,
     private val spotify: SpotifyRepository,
     private val qqCatalog: QqCatalogProvider,
@@ -986,15 +1171,20 @@ class PlatformAccountRepository @Inject internal constructor(
     private val musicPlugins: MusicPluginRepository,
     private val pluginApp: PluginAppRepository,
 ) {
-    private val albumCollectionWriteClient = client.newBuilder()
-        .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
-        .authenticator(okhttp3.Authenticator.NONE).proxyAuthenticator(okhttp3.Authenticator.NONE).build()
+    private val client: OkHttpClient get() = clientProvider.get()
+    private val albumCollectionWriteClient by lazy {
+        client.newBuilder()
+            .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
+            .authenticator(okhttp3.Authenticator.NONE).proxyAuthenticator(okhttp3.Authenticator.NONE).build()
+    }
     // Keep write dispatch single-shot, including any transport-level followup.
-    private val qqWriteClient = albumCollectionWriteClient.newBuilder().cache(null).addNetworkInterceptor { chain ->
-        val sent = checkNotNull(chain.request().tag(java.util.concurrent.atomic.AtomicBoolean::class.java))
-        if (!sent.compareAndSet(false, true)) throw java.net.ProtocolException("QQ 写入回执未确认")
-        chain.proceed(chain.request())
-    }.build()
+    private val qqWriteClient by lazy {
+        albumCollectionWriteClient.newBuilder().cache(null).addNetworkInterceptor { chain ->
+            val sent = checkNotNull(chain.request().tag(java.util.concurrent.atomic.AtomicBoolean::class.java))
+            if (!sent.compareAndSet(false, true)) throw java.net.ProtocolException("QQ 写入回执未确认")
+            chain.proceed(chain.request())
+        }.build()
+    }
     private object Keys {
         val QQ = stringPreferencesKey("qq_cookie_encrypted")
         val KUGOU = stringPreferencesKey("kugou_cookie_encrypted")
@@ -1134,6 +1324,9 @@ class PlatformAccountRepository @Inject internal constructor(
     private val qishuiCollectionReads = MetadataReadCoordinator<MetadataOwner, List<PlatformPlaylist>>(verificationScope)
     private val qishuiCollectionFiles = MetadataSnapshotFiles(java.io.File(context.filesDir, "qishui_library_collection_v1"), json,
         maximumFiles = 6, maximumTotalBytes = 16L * 1024 * 1024)
+    // The startup collector can receive persisted Qishui data on IO before this
+    // constructor returns. Both session caches must exist before init launches it.
+    private val decryptedCookieCache = ConcurrentHashMap<MusicSource, Pair<String, String>>()
     private val parsedAccounts = ConcurrentHashMap<MusicSource, ParsedAccount>()
     private val _playlistMutations = MutableSharedFlow<PlatformPlaylistMutation>(extraBufferCapacity = 16)
     val playlistMutations = _playlistMutations.asSharedFlow()
@@ -4961,7 +5154,7 @@ class PlatformAccountRepository @Inject internal constructor(
         val cookie = requireCookie(MusicSource.KUGOU)
         val songs = if (playlist.id.startsWith(KUGOU_CLOUD_PREFIX)) {
             val listId = playlist.platformData["listid"] ?: playlist.id.removePrefix(KUGOU_CLOUD_PREFIX)
-            val pageSize = 300
+            val pageSize = KUGOU_SONG_PAGE_SIZE
             val auth = kugouAuth(cookie)
             suspend fun page(pageNumber: Int): Pair<List<JsonElement>, Int> {
                 val body = buildJsonObject {
@@ -4982,9 +5175,19 @@ class PlatformAccountRepository @Inject internal constructor(
 
             val (firstPage, total) = page(1)
             val allRows = mutableListOf<JsonElement>().apply { addAll(firstPage) }
-            if (firstPage.size >= pageSize) {
+            val firstKeys = kugouRawPageKeys(firstPage)
+            if (shouldContinueKugouSongPagination(
+                    cursorEnd = pageSize,
+                    pageNum = 1,
+                    pageSize = pageSize,
+                    pageRowsSize = firstPage.size,
+                    total = total,
+                    previousPageKeys = emptyList(),
+                    currentPageKeys = firstKeys,
+                )
+            ) {
                 val knownLastPage = if (total > 0) {
-                    ((total + pageSize - 1) / pageSize).coerceIn(1, 10)
+                    ((total + pageSize - 1) / pageSize).coerceIn(1, KUGOU_SONG_MAX_PAGES)
                 } else 0
                 if (knownLastPage > 1) {
                     // Start the next page whenever a slot is free; a slow page must not hold up
@@ -4993,13 +5196,25 @@ class PlatformAccountRepository @Inject internal constructor(
                         page(pageNumber).first
                     })
                 } else if (knownLastPage == 0) {
-                    // Older responses omit total. Preserve the proven short-page fallback rather
-                    // than guessing pages or dropping entries.
+                    // Older responses omit total. Walk sequentially with repeated-page protection.
                     var pageNumber = 2
-                    while (pageNumber <= 10) {
+                    var prevKeys = firstKeys
+                    while (pageNumber <= KUGOU_SONG_MAX_PAGES) {
                         val rows = page(pageNumber).first
+                        val pageKeys = kugouRawPageKeys(rows)
+                        if (rows.isEmpty() || (prevKeys.isNotEmpty() && pageKeys == prevKeys)) break
                         allRows.addAll(rows)
-                        if (rows.size < pageSize) break
+                        val more = shouldContinueKugouSongPagination(
+                            cursorEnd = pageNumber * pageSize,
+                            pageNum = pageNumber,
+                            pageSize = pageSize,
+                            pageRowsSize = rows.size,
+                            total = 0,
+                            previousPageKeys = prevKeys,
+                            currentPageKeys = pageKeys,
+                        )
+                        prevKeys = pageKeys
+                        if (!more) break
                         pageNumber++
                     }
                 }
@@ -5016,9 +5231,12 @@ class PlatformAccountRepository @Inject internal constructor(
                 // A collection identity is not a numeric legacy specialid. Keep the full ID.
                 val auth = kugouAuth(cookie)
                 val rows = mutableListOf<JsonElement>()
-                val pageSize = 300
+                val pageSize = KUGOU_SONG_PAGE_SIZE
                 var begin = 0
-                do {
+                var pageNum = 0
+                var prevKeys = emptyList<String>()
+                while (true) {
+                    pageNum++
                     val now = (System.currentTimeMillis() / 1000).toString()
                     val params = linkedMapOf(
                         "dfid" to auth.dfid, "mid" to auth.mid, "uuid" to "-", "appid" to auth.edition.appId,
@@ -5038,10 +5256,23 @@ class PlatformAccountRepository @Inject internal constructor(
                         .also { checkKugouApiSuccess(it, "酷狗收藏歌单加载失败") }
                     val data = root.obj("data") ?: error("酷狗收藏歌单返回格式无效")
                     val page = data.array("songs") ?: error("酷狗收藏歌单返回格式无效")
+                    val pageKeys = kugouRawPageKeys(page)
+                    if (page.isEmpty() || (prevKeys.isNotEmpty() && pageKeys == prevKeys)) break
                     rows.addAll(page)
                     begin += page.size
                     val total = data.numberOf("count", "total")
-                } while (page.size >= pageSize && (total == 0 || begin < total) && begin < 3000)
+                    val more = shouldContinueKugouSongPagination(
+                        cursorEnd = begin,
+                        pageNum = pageNum,
+                        pageSize = pageSize,
+                        pageRowsSize = page.size,
+                        total = total,
+                        previousPageKeys = prevKeys,
+                        currentPageKeys = pageKeys,
+                    )
+                    prevKeys = pageKeys
+                    if (!more) break
+                }
                 collectionRowCount = rows.size
                 rows.mapNotNull { (it as? JsonObject)?.let(::kugouSong) }
             } else if (specialId.startsWith("gcid_")) {
@@ -5058,16 +5289,44 @@ class PlatformAccountRepository @Inject internal constructor(
                 (json.parseToJsonElement(payload) as? JsonObject)?.obj("info")?.array("songs")
                     .orEmpty().mapNotNull { (it as? JsonObject)?.let(::kugouSong) }
             } else {
-                val url = Uri.parse("https://gateway.kugou.com/api/v3/special/song").buildUpon()
-                    .appendQueryParameter("specialid", specialId).appendQueryParameter("page", "1")
-                    .appendQueryParameter("pagesize", "500").appendQueryParameter("version", "9108")
-                    .appendQueryParameter("area_code", "1").build().toString()
-                executeKugouReadJson(Request.Builder().url(url).get()
-                    .header("Cookie", kugouRequestCookie(cookie)).header("Referer", "https://www.kugou.com/")
-                    .header("x-router", "mobilecdn.kugou.com").build(), "酷狗收藏歌单加载失败")
-                    .also { check(it.numberOf("status") == 1) { "酷狗收藏歌单暂时不可用，请重试" } }
-                    .obj("data")?.array("info")
-                    .orEmpty().mapNotNull { (it as? JsonObject)?.let(::kugouSong) }
+                val pageSize = KUGOU_SONG_PAGE_SIZE
+                val allRows = mutableListOf<JsonElement>()
+                var prevKeys = emptyList<String>()
+                var effectivePageSize = pageSize
+                for (pageNumber in 1..KUGOU_SONG_MAX_PAGES) {
+                    val url = Uri.parse("https://gateway.kugou.com/api/v3/special/song").buildUpon()
+                        .appendQueryParameter("specialid", specialId)
+                        .appendQueryParameter("page", pageNumber.toString())
+                        .appendQueryParameter("pagesize", pageSize.toString())
+                        .appendQueryParameter("version", "9108")
+                        .appendQueryParameter("area_code", "1").build().toString()
+                    val root = executeKugouReadJson(Request.Builder().url(url).get()
+                        .header("Cookie", kugouRequestCookie(cookie)).header("Referer", "https://www.kugou.com/")
+                        .header("x-router", "mobilecdn.kugou.com").build(), "酷狗收藏歌单加载失败")
+                        .also { check(it.numberOf("status") == 1) { "酷狗收藏歌单暂时不可用，请重试" } }
+                    val data = root.obj("data")
+                    val pageRows = data?.array("info").orEmpty()
+                    val pageKeys = kugouRawPageKeys(pageRows)
+                    if (pageRows.isEmpty() || (prevKeys.isNotEmpty() && pageKeys == prevKeys)) break
+                    allRows.addAll(pageRows)
+                    val total = data?.numberOf("total", "count") ?: 0
+                    // Kugou's legacy endpoint may cap pagesize server-side (e.g. 100 even when 300 is requested).
+                    if (pageNumber == 1 && total > pageRows.size && pageRows.size < effectivePageSize) {
+                        effectivePageSize = pageRows.size
+                    }
+                    val more = shouldContinueKugouSongPagination(
+                        cursorEnd = allRows.size,
+                        pageNum = pageNumber,
+                        pageSize = effectivePageSize,
+                        pageRowsSize = pageRows.size,
+                        total = total,
+                        previousPageKeys = prevKeys,
+                        currentPageKeys = pageKeys,
+                    )
+                    prevKeys = pageKeys
+                    if (!more) break
+                }
+                allRows.mapNotNull { (it as? JsonObject)?.let(::kugouSong) }
             }
         }
         // 云端歌单允许相同歌曲出现多次。这里必须保留服务端条目与顺序，
@@ -6451,9 +6710,7 @@ class PlatformAccountRepository @Inject internal constructor(
                 .header("User-Agent", QQ_PC_UA).build(),
         )
         val playlistProfile = runCatching { qqCreatedPlaylistProfile(cookie) }.getOrNull()
-        val nickname = (findText(root, setOf("nick", "nickname", "hostname", "Name"))
-            ?: playlistProfile?.let { findText(it, setOf("nick", "nickname", "Name")) })
-            ?.let(Uri::decode)?.trim().orEmpty()
+        val nickname = extractQqSessionNickname(root, playlistProfile, fallbackNickname = base.nickname)
         val avatar = (findText(root, setOf("headpic", "avatar", "avatarUrl", "Avatar"))
             ?: playlistProfile?.let { findText(it, setOf("headpic", "avatar", "avatarUrl", "Avatar")) })
             ?.let(::normalizeArtwork).orEmpty()
@@ -6601,36 +6858,66 @@ class PlatformAccountRepository @Inject internal constructor(
             }
         }
 
-        val createdData = bodianApi.get("service/playlist/userCreate", userParams, auth)
-        createdData.bodianArray("playLists", "list").forEach { wire ->
-            val rawId = wire.bodianLong("id", "playlistId", "playListId")?.takeIf { it > 0L }?.toString() ?: return@forEach
-            val isFond = rawId == fondRawId
-            if (isFond) {
-                val idx = result.indexOfFirst { it.favorite }
-                if (idx >= 0) {
-                    parseBodianPlaylist(wire, forcedSource = BODIAN_SOURCE_OWN, owned = true, favorite = true)?.let { enriched ->
-                        result[idx] = enriched.copy(
-                            name = result[idx].name.ifBlank { enriched.name },
-                            artworkUrl = result[idx].artworkUrl.ifBlank { enriched.artworkUrl },
-                            trackCount = maxOf(result[idx].trackCount, enriched.trackCount),
-                        )
+        var prevCreatedIds = emptyList<Long>()
+        for (pn in 1..10) {
+            val createdData = try {
+                bodianApi.get(
+                    path = "service/playlist/userCreate",
+                    params = userParams + mapOf("pn" to pn.toString(), "rn" to BODIAN_PLAYLIST_PAGE_SIZE.toString()),
+                    auth = auth,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (pn == 1) throw error else break
+            }
+            val createdRows = createdData.bodianArray("playLists", "list")
+            val createdIds = bodianRowIds(createdRows)
+            if (createdRows.isEmpty() || (prevCreatedIds.isNotEmpty() && createdIds == prevCreatedIds)) break
+            createdRows.forEach { wire ->
+                val rawId = wire.bodianLong("id", "playlistId", "playListId")?.takeIf { it > 0L }?.toString() ?: return@forEach
+                val isFond = rawId == fondRawId
+                if (isFond) {
+                    val idx = result.indexOfFirst { it.favorite }
+                    if (idx >= 0) {
+                        parseBodianPlaylist(wire, forcedSource = BODIAN_SOURCE_OWN, owned = true, favorite = true)?.let { enriched ->
+                            result[idx] = enriched.copy(
+                                name = result[idx].name.ifBlank { enriched.name },
+                                artworkUrl = result[idx].artworkUrl.ifBlank { enriched.artworkUrl },
+                                trackCount = maxOf(result[idx].trackCount, enriched.trackCount),
+                            )
+                        }
                     }
+                    return@forEach
                 }
-                return@forEach
+                if (seenRawIds.add(rawId)) {
+                    parseBodianPlaylist(wire, forcedSource = BODIAN_SOURCE_OWN, owned = true, favorite = false)?.let { result += it }
+                }
             }
-            if (seenRawIds.add(rawId)) {
-                parseBodianPlaylist(wire, forcedSource = BODIAN_SOURCE_OWN, owned = true, favorite = false)?.let { result += it }
-            }
+            val continueCreated = shouldContinueBodianPlaylistPagination(
+                pageNum = pn,
+                pageSize = BODIAN_PLAYLIST_PAGE_SIZE,
+                rawBatchSize = createdRows.size,
+                totalCount = createdData.bodianInt("total"),
+                previousPageIds = prevCreatedIds,
+                currentPageIds = createdIds,
+                maxPages = 10,
+            )
+            prevCreatedIds = createdIds
+            if (!continueCreated) break
         }
 
         runCatching {
-            for (pn in 1..10) {
+            var prevCollectedIds = emptyList<Long>()
+            for (pn in 1..20) {
                 val collected = bodianApi.get(
                     path = "service/collect/$BODIAN_SOURCE_OTHERS/list",
-                    params = userParams + mapOf("pn" to pn.toString(), "rn" to "100"),
+                    params = userParams + mapOf("pn" to pn.toString(), "rn" to BODIAN_PLAYLIST_PAGE_SIZE.toString()),
                     auth = auth,
                 )
                 val rows = collected.bodianArray("playLists", "list")
+                val rowIds = bodianRowIds(rows)
+                if (rows.isEmpty() || (prevCollectedIds.isNotEmpty() && rowIds == prevCollectedIds)) break
                 rows.forEach { wire ->
                     val rawId = wire.bodianLong("id", "playlistId", "playListId")?.takeIf { it > 0L }?.toString() ?: return@forEach
                     val st = wire.bodianInt("sourceType", "source") ?: BODIAN_SOURCE_OTHERS
@@ -6641,7 +6928,17 @@ class PlatformAccountRepository @Inject internal constructor(
                         }
                     }
                 }
-                if (rows.size < 100) break
+                val continueCollected = shouldContinueBodianPlaylistPagination(
+                    pageNum = pn,
+                    pageSize = BODIAN_PLAYLIST_PAGE_SIZE,
+                    rawBatchSize = rows.size,
+                    totalCount = collected.bodianInt("total"),
+                    previousPageIds = prevCollectedIds,
+                    currentPageIds = rowIds,
+                    maxPages = 20,
+                )
+                prevCollectedIds = rowIds
+                if (!continueCollected) break
             }
         }
         return result
@@ -6661,43 +6958,35 @@ class PlatformAccountRepository @Inject internal constructor(
         for (st in sourceOrder) {
             try {
                 val candidate = bodianApi.get("service/playlist/info/${parsed.rawId}", mapOf("source" to st.toString()), auth)
-                if (candidate.bodianText("name", "title").isNotBlank() || candidate.bodianLong("id") != null) {
+                val candidateName = candidate.bodianText("name", "title")
+                if (candidateName.isBlank()) continue
+                val candidateCount = candidate.bodianInt("musicCount", "musicCnt", "musicnum", "musicNum", "songCount", "total") ?: 0
+                if (infoObj == null || candidateCount > 0) {
                     infoObj = candidate
                     matchedSource = st
-                    break
                 }
+                if (candidateCount > 0) break
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: BodianApiException) {
                 continue
             }
         }
-        val songs = buildList {
-            for (pn in 1..20) {
-                val page = try {
-                    bodianApi.get(
-                        path = "service/playlist/${parsed.rawId}/musicList",
-                        params = mapOf("pn" to pn.toString(), "rn" to "100", "source" to matchedSource.toString()),
-                        auth = auth,
-                    )
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    if (pn == 1) throw error else break
-                }
-                val batch = page.bodianArray("list", "musicList").mapNotNull(::parseBodianSong)
-                if (batch.isEmpty()) break
-                addAll(batch)
-                val total = page.bodianInt("total") ?: 0
-                if ((total > 0 && size >= total) || batch.size < 100 || size >= 1000) break
-            }
-        }
+        val loaded = fetchAllBodianPlaylistSongs(
+            api = bodianApi,
+            rawId = parsed.rawId,
+            sourceOrder = sourceOrder,
+            preferredSource = matchedSource,
+            auth = auth,
+        )
+        val songs = loaded.songs
+        val resolvedSource = loaded.effectiveSource
         val updatedMeta = infoObj?.let { info ->
             val creatorId = info.bodianLong("creatorId", "creator_id")?.toString()
             val isOwned = playlist.owned || playlist.favorite || creatorId == auth.uid
             parseBodianPlaylist(
                 wire = info,
-                forcedSource = if (isOwned) BODIAN_SOURCE_OWN else matchedSource,
+                forcedSource = if (isOwned) BODIAN_SOURCE_OWN else resolvedSource,
                 owned = isOwned,
                 favorite = playlist.favorite,
             )?.copy(
@@ -6795,15 +7084,26 @@ class PlatformAccountRepository @Inject internal constructor(
         val auth = parseBodianAuth(cookie) ?: return false
         val fondId = bodianFondPlaylistId(auth)
         if (fondId.isBlank()) return false
-        for (pn in 1..50) {
+        var prevIds = emptyList<Long>()
+        for (pn in 1..BODIAN_PLAYLIST_MAX_PAGES) {
             val page = bodianApi.get(
                 path = "service/playlist/$fondId/musicList",
-                params = mapOf("pn" to pn.toString(), "rn" to "100", "source" to BODIAN_SOURCE_OWN.toString()),
+                params = mapOf("pn" to pn.toString(), "rn" to BODIAN_PLAYLIST_PAGE_SIZE.toString(), "source" to BODIAN_SOURCE_OWN.toString()),
                 auth = auth,
             )
             val batch = page.bodianArray("list", "musicList")
             if (batch.any { it.bodianLong("id", "musicId")?.toString() == trackId }) return true
-            if (batch.size < 100) break
+            val pageIds = bodianRowIds(batch)
+            val continueMore = shouldContinueBodianPlaylistPagination(
+                pageNum = pn,
+                pageSize = BODIAN_PLAYLIST_PAGE_SIZE,
+                rawBatchSize = batch.size,
+                totalCount = page.bodianInt("total"),
+                previousPageIds = prevIds,
+                currentPageIds = pageIds,
+            )
+            prevIds = pageIds
+            if (!continueMore) break
         }
         return false
     }
@@ -6913,8 +7213,6 @@ class PlatformAccountRepository @Inject internal constructor(
         return cookie
     }
 
-    private val decryptedCookieCache = java.util.concurrent.ConcurrentHashMap<MusicSource, Pair<String, String>>()
-
     private fun decryptCookie(prefs: Preferences, source: MusicSource): String {
         val encrypted = prefs[keyFor(source)] ?: run {
             decryptedCookieCache.remove(source)
@@ -6958,13 +7256,8 @@ class PlatformAccountRepository @Inject internal constructor(
             .removePrefix("o").trimStart('0').filter(Char::isDigit)
     }
 
-    private fun qqCookieNickname(values: Map<String, String>, uin: String): String {
-        val padded = uin.takeIf(String::isNotBlank)?.let { "0$it" }.orEmpty()
-        val keys = listOf("ptnick_$uin", "ptnick_$padded", "ptnick", "nick", "nickname", "qq_nickname")
-        val value = keys.firstNotNullOfOrNull { key -> values[key]?.takeIf(String::isNotBlank) }
-            ?: values.entries.firstOrNull { (key, value) -> key.startsWith("ptnick_", true) && value.isNotBlank() }?.value
-        return value?.let(Uri::decode)?.trim().orEmpty()
-    }
+    private fun qqCookieNickname(values: Map<String, String>, uin: String): String =
+        resolveQqCookieNickname(values, uin)
     private fun Song.platformKey() = stableKey
     private fun JsonObject.obj(key: String) = this[key] as? JsonObject
     private fun JsonObject.array(key: String) = this[key] as? JsonArray

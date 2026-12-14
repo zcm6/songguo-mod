@@ -17,6 +17,8 @@ import com.songguomusic.app.player.shouldRetryOnlinePlaybackResolution
 import com.songguomusic.app.ui.components.chrome.ArchiveRimConsumer
 import com.songguomusic.app.ui.components.chrome.ArchiveRimFootprint
 import com.songguomusic.app.ui.components.chrome.archiveRimOutsideSamples
+import com.songguomusic.app.ui.motion.resolveCoveredPagerSettleTarget
+import com.songguomusic.app.ui.screens.home.canProjectImmersiveEntryCard
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -65,6 +67,34 @@ class PerfAndBugFixesRegressionTest {
         assertFalse(archiveRimOutsideSamples(rim, listOf(account)))
         val overlappingMini = ArchiveRimFootprint(ArchiveRimConsumer.Mini, Any(), Rect(50f, 450f, 1200f, 650f))
         assertFalse(archiveRimOutsideSamples(rim, listOf(dock, account, overlappingMini)))
+    }
+
+    @Test
+    fun immersiveEntryOverlayRejectsChromeOverlapAndApron() {
+        val viewport = Rect(0f, 0f, 1440f, 3168f)
+        val topSafe = 480f
+        val miniTop = 2576f
+        val apron = 160f
+
+        // Default Home card partially behind MiniPlayer must stay inside root_body_backdrop_source
+        // so MiniPlayer continuously refracts the moon/stars and never flashes on transitions.
+        val behindMini = Rect(64f, 2514f, 1376f, 2802f)
+        assertFalse(canProjectImmersiveEntryCard(behindMini, viewport, topSafe, miniTop, true, apron))
+
+        // Card inside MiniPlayer's blur sampling apron must also stay in the backdrop source.
+        val insideMiniApron = Rect(64f, 2200f, 1376f, 2488f)
+        assertFalse(canProjectImmersiveEntryCard(insideMiniApron, viewport, topSafe, miniTop, true, apron))
+
+        // Card touching top search bar apron must stay in the backdrop source.
+        val insideTopApron = Rect(64f, 400f, 1376f, 688f)
+        assertFalse(canProjectImmersiveEntryCard(insideTopApron, viewport, topSafe, miniTop, true, apron))
+
+        // When MiniPlayer is shown but its bounds are not yet measured, reject projection.
+        val midScreen = Rect(64f, 1400f, 1376f, 1688f)
+        assertFalse(canProjectImmersiveEntryCard(midScreen, viewport, topSafe, null, true, apron))
+
+        // Completely unclipped mid-screen card strictly clear of top/bottom chrome & aprons may project.
+        assertTrue(canProjectImmersiveEntryCard(midScreen, viewport, topSafe, miniTop, true, apron))
     }
 
     @Test
@@ -190,6 +220,75 @@ class PerfAndBugFixesRegressionTest {
             shouldRetryOnlinePlaybackResolution(
                 RemoteMusicRepository.PlaybackResolution(null, "已交给 Spotify 播放", externalStarted = true),
                 MusicSource.SPOTIFY,
+            ),
+        )
+    }
+
+    @Test
+    fun coveredPagerSettleTargetFinishesInFlightTransitionWithoutFreezingHalfway() {
+        // Pending dock tap takes precedence while page switch is mid-flight.
+        assertEquals(
+            2,
+            resolveCoveredPagerSettleTarget(
+                currentPage = 0,
+                targetPage = 1,
+                settledPage = 0,
+                offsetFraction = 0.38f,
+                pageCount = 4,
+                pendingTargetPage = 2,
+            ),
+        )
+        // Active swipe fling settles cleanly onto fling targetPage instead of stopping halfway.
+        assertEquals(
+            2,
+            resolveCoveredPagerSettleTarget(
+                currentPage = 1,
+                targetPage = 2,
+                settledPage = 1,
+                offsetFraction = 0.28f,
+                pageCount = 4,
+            ),
+        )
+        // Fractional drag settles to nearest page (>= 0.5 -> next, < 0.5 -> current, <= -0.5 -> prev).
+        assertEquals(
+            2,
+            resolveCoveredPagerSettleTarget(
+                currentPage = 1,
+                targetPage = 1,
+                settledPage = 1,
+                offsetFraction = 0.62f,
+                pageCount = 4,
+            ),
+        )
+        assertEquals(
+            1,
+            resolveCoveredPagerSettleTarget(
+                currentPage = 1,
+                targetPage = 1,
+                settledPage = 1,
+                offsetFraction = 0.35f,
+                pageCount = 4,
+            ),
+        )
+        assertEquals(
+            0,
+            resolveCoveredPagerSettleTarget(
+                currentPage = 1,
+                targetPage = 1,
+                settledPage = 1,
+                offsetFraction = -0.58f,
+                pageCount = 4,
+            ),
+        )
+        // Already settled on target page -> resolves cleanly to the current settled page.
+        assertEquals(
+            1,
+            resolveCoveredPagerSettleTarget(
+                currentPage = 1,
+                targetPage = 1,
+                settledPage = 1,
+                offsetFraction = 0f,
+                pageCount = 4,
             ),
         )
     }

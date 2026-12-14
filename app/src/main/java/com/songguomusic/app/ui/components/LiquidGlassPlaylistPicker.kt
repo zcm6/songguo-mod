@@ -278,7 +278,6 @@ internal fun LiquidGlassDialogFrame(
     overlayHost: GlassDialogSiblingOverlayHost? = null,
     inlineInHostWindow: Boolean = false,
     overlayTag: String = GlassDialogSiblingOverlayTag,
-    showBackdropReplay: Boolean = false,
     buttonGlassExpansion: Boolean = false,
     refractCardContent: Boolean = true,
     motionSourceKey: String? = null,
@@ -453,8 +452,7 @@ internal fun LiquidGlassDialogFrame(
             effectiveInputHandoff?.returningToBrowse != true || !currentReopenAllowed ||
             !panelMotion.closing || !panelMotion.canReopen || activeTransfer != null ||
             painted.width <= 0f || painted.height <= 0f ||
-            (!sourceReturned && (!visual.available || visual.layer.isReleased ||
-                visual.layer.size.width <= 0 || visual.layer.size.height <= 0)) ||
+            (!sourceReturned && !visual.hasRecordedPixels) ||
             !panelMotion.holdExitForTransfer()) return false
 
         val held = if (sourceReturned) painted else expansion.paintedBoundsInScreen() ?: painted
@@ -568,7 +566,6 @@ internal fun LiquidGlassDialogFrame(
                 .then(pageCapture)
                 .then(if (fullWindowCard) Modifier else Modifier.navigationBarsPadding().imePadding()),
         ) {
-            if (showBackdropReplay) CardTransitionBackdrop({ panelMotion.visualProgress }, Modifier.matchParentSize())
             val pickerContent: @Composable BoxScope.() -> Unit = {
             if (dimBackdrop) {
                 Box(Modifier.matchParentSize().drawBehind {

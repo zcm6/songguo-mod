@@ -380,6 +380,6 @@ private fun moreComments(received: Int, page: Int, total: Long?): Boolean =
     received > 0 && if (total != null && total > 0) page * CommentsPageSize.toLong() < total
     else received >= CommentsPageSize
 
-private fun digest(value: String): ByteArray = MessageDigest.getInstance("MD5").digest(value.toByteArray())
+private fun digest(value: String): ByteArray = com.songguomusic.app.util.md5Bytes(value)
 
-private fun md5(value: String): String = digest(value).joinToString("") { "%02x".format(it) }
+private fun md5(value: String): String = com.songguomusic.app.util.md5Hex(value)

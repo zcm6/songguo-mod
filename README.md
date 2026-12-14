@@ -4,7 +4,7 @@ Android 原生多音源音乐播放器，基于 Kotlin、Jetpack Compose、Backd
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84.svg)](#下载与安装)
-[![Release](https://img.shields.io/badge/Release-v1.0.36-FF6B4A.svg)](../../releases)
+[![Release](https://img.shields.io/badge/Release-v1.0.38-FF6B4A.svg)](../../releases)
 
 ---
 
@@ -24,6 +24,7 @@ Android 原生多音源音乐播放器，基于 Kotlin、Jetpack Compose、Backd
 
 - **实时液态玻璃界面**：底栏、迷你播放条、搜索胶囊、顶栏圆钮与歌曲菜单均采用实时折射玻璃效果，适配高刷屏滑动。
 - **四页导航 + 单账号切换圆钮**：底部为主页、音乐库、藏馆、设置四页，支持左右滑切；右侧单账号圆钮用于切换音源与登录，切换浏览音源时不会打断当前播放。
+- **智能混音（实验性）** 支持本地音乐和网易云音乐，可在「设置 → 播放与搜索 → 音乐过渡」中选择「智能」。实际效果因曲目而异，后续将继续优化。
 - **每日推荐 3D CD 唱片架**：左右滑动翻阅 3D 专辑唱片，上滑查看歌曲列表。
 - **歌单封面拼图背景**：歌单、榜单与歌手页顶部呈现封面拼图波浪入场，长列表滚动流畅。
 - **沉浸舞台与逐字歌词**：从播放页或星月入口进入，由本地 PCM 音频驱动粒子舞台与逐字歌词。
@@ -36,7 +37,7 @@ Android 原生多音源音乐播放器，基于 Kotlin、Jetpack Compose、Backd
 
 ## 下载与安装
 
-前往本仓库 [Releases](../../releases) 页面下载最新正式安装包 `SONG-v1.0.36.apk` 安装即可（最低要求 Android 8.0 / API 26）。
+前往本仓库 [Releases](../../releases) 页面下载最新正式安装包 `SONG-v1.0.38.apk` 安装即可（最低要求 Android 8.0 / API 26）。
 
 - 公开安装包由正式证书签名，不含任何私有账号凭据、不预装第三方插件、不含广告或统计 SDK。
 - 软件内「设置 → 使用声明」与首次安装打开弹窗中均内置完整声明说明。

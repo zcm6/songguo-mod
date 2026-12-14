@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Album
@@ -16,12 +17,12 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -36,6 +37,7 @@ import com.songguomusic.app.ui.components.LocalGlassBackgroundBackdrop
 import com.songguomusic.app.ui.components.LocalGlassDarkInk
 import com.songguomusic.app.ui.components.PageCardMetrics
 import com.songguomusic.app.ui.components.PageHeaderMetrics
+import com.songguomusic.app.ui.components.chrome.ChromeBackdropHandoff
 import com.songguomusic.app.ui.components.chrome.ProvideSongChromePlaybackMaterial
 import com.songguomusic.app.ui.components.chrome.rememberSongChromeNavigationMaterial
 import com.songguomusic.app.ui.components.chrome.songChromePlaybackMaterial
@@ -50,13 +52,23 @@ private val RecommendationActionShape = RoundedCornerShape(percent = 50)
 internal val RecommendationHeaderHeight = 80.dp
 internal val RecommendationHorizontalPadding = PageCardMetrics.HorizontalPadding
 
+/** A change of input owner must not change the sampling weights, even on a reversal.
+ * The two pages have different fade durations. Normalize their visible contribution
+ * so the gap between the ramps never adds a black layer inside the glass. */
+internal fun dailyHeaderListWeight(shelfAlpha: Float, listAlpha: Float): Float {
+    val shelf = shelfAlpha.coerceIn(0f, 1f)
+    val list = listAlpha.coerceIn(0f, 1f)
+    return if (shelf + list > 0f) list / (shelf + list) else .5f
+}
+
 /** Match the body-only playback material without recording any new page or foreground. */
 @Composable
-private fun RecommendationChromeMaterial(content: @Composable () -> Unit) {
+private fun RecommendationChromeMaterial(handoff: ChromeBackdropHandoff?, content: @Composable () -> Unit) {
     ProvideSongChromePlaybackMaterial(
         source = LocalGlassBackgroundBackdrop.current ?: LocalCoverBackdrop.current,
         dark = !LocalGlassDarkInk.current,
         reducedMotion = !LocalSongMotion.current.spatialMotionEnabled,
+        backdropHandoff = handoff,
         content = content,
     )
 }
@@ -70,8 +82,10 @@ internal fun DailyRecommendationHeader(
     collection: NeteaseRecommendationCollection = NeteaseRecommendationCollection.DAILY,
     modifier: Modifier = Modifier,
     onReturnToShelf: (() -> Unit)? = null,
+    shelfExpansion: (() -> Float)? = null,
+    backdropHandoff: ChromeBackdropHandoff? = null,
 ) {
-    RecommendationChromeMaterial {
+    RecommendationChromeMaterial(backdropHandoff) {
         val material = rememberSongChromeNavigationMaterial()
         val title = when (source) {
             MusicSource.NETEASE -> collection.title
@@ -81,14 +95,10 @@ internal fun DailyRecommendationHeader(
         }
         val glassInk = if (LocalGlassDarkInk.current) Color(0xFF24272D) else Color.White
         RecommendationHeaderRow(title, modifier) {
-            if (onReturnToShelf != null) {
-                RecommendationGlassAction(materialAvailable = material != null,
-                    enabled = true, onClick = onReturnToShelf, tag = "recommendation_return_to_shelf",
-                    surfaceInset = PageHeaderMetrics.ButtonSurfaceInset, elasticTap = true) {
-                    Icon(Icons.Filled.Album, "返回唱片", Modifier.size(PageHeaderMetrics.IconSize), tint = glassInk)
-                }
-            }
-            RecommendationGlassAction(materialAvailable = material != null,
+            if (shelfExpansion != null) {
+                RecommendationShelfCapsule(material != null, glassInk, shelfExpansion,
+                    onReturnToShelf, refreshEnabled, onRefresh)
+            } else RecommendationGlassAction(materialAvailable = material != null,
                 enabled = refreshEnabled, onClick = onRefresh, tag = "recommendation_refresh",
                 surfaceInset = PageHeaderMetrics.ButtonSurfaceInset, elasticTap = true) {
                 Icon(Icons.Filled.Refresh, "刷新", Modifier.size(PageHeaderMetrics.IconSize),
@@ -98,18 +108,49 @@ internal fun DailyRecommendationHeader(
     }
 }
 
-/** The CD shelf supplies its existing glass material to the shared header layout. */
+/** Stable title and refresh anchors. Only the glass's leading edge and the album glyph travel. */
 @Composable
-internal fun DailyShelfHeader(
+private fun RecommendationShelfCapsule(
+    materialAvailable: Boolean,
+    ink: Color,
+    expansion: () -> Float,
+    onReturnToShelf: (() -> Unit)?,
     refreshEnabled: Boolean,
     onRefresh: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
-    RecommendationHeaderRow(NeteaseRecommendationCollection.DAILY.title, modifier) {
-        DailyShelfGlassAction("recommendation_refresh", onRefresh,
-            enabled = refreshEnabled, modifier = Modifier.size(PageHeaderMetrics.TouchSize), elasticTap = true) {
+    val touch = PageHeaderMetrics.TouchSize
+    val fraction = expansion().coerceIn(0f, 1f)
+    Box(Modifier.width(touch * 2).height(touch), contentAlignment = Alignment.CenterEnd) {
+        Box(Modifier.width(touch * (1f + fraction)).height(touch)
+            .padding(PageHeaderMetrics.ButtonSurfaceInset)
+            .shadow(6.dp, RecommendationActionShape, clip = false,
+                ambientColor = Color.Black.copy(alpha = .22f), spotColor = Color.Black.copy(alpha = .22f))
+            .then(if (Build.VERSION.SDK_INT >= 31 && materialAvailable)
+                Modifier.songChromePlaybackMaterial(RecommendationActionShape)
+                else Modifier.clearLiquidGlass(RecommendationActionShape, role = GlassRenderRole.CONTROL))
+            .clip(RecommendationActionShape))
+        if (fraction > 0f) {
+            val reveal = ((fraction - .2f) / .8f).coerceIn(0f, 1f)
+            val album = Modifier.align(Alignment.CenterStart).size(touch).graphicsLayer {
+                translationX = size.width * (1f - fraction)
+                alpha = reveal
+                scaleX = reveal
+                scaleY = reveal
+            }
+            if (onReturnToShelf != null) {
+                GlassIconButton(onClick = onReturnToShelf, elasticTap = true,
+                    modifier = album.testTag("recommendation_return_to_shelf")) {
+                    Icon(Icons.Filled.Album, "返回唱片", Modifier.size(PageHeaderMetrics.IconSize), tint = ink)
+                }
+            } else Box(album, contentAlignment = Alignment.Center) {
+                // Gesture preview and closing frames are decorative, never hidden touch targets.
+                Icon(Icons.Filled.Album, null, Modifier.size(PageHeaderMetrics.IconSize), tint = ink)
+            }
+        }
+        GlassIconButton(onClick = onRefresh, enabled = refreshEnabled, elasticTap = true,
+            modifier = Modifier.size(touch).testTag("recommendation_refresh")) {
             Icon(Icons.Filled.Refresh, "刷新", Modifier.size(PageHeaderMetrics.IconSize),
-                tint = Color.White.copy(alpha = if (refreshEnabled) 1f else .38f))
+                tint = ink.copy(alpha = if (refreshEnabled) 1f else .38f))
         }
     }
 }

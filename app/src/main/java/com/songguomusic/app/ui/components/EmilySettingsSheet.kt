@@ -690,7 +690,6 @@ private fun EmilyGlassSlider(
                     .then(if (showGlass && material != null && thumbBackdrop != null) Modifier.readyEmilySource(material.source).chromeReferenceGlass(
                         backdrop = thumbBackdrop, quality = material.quality, dark = material.dark,
                         shape = rectangle, role = ChromeMaterialRole.Lens,
-                        appearancePolicy = material.appearancePolicy, protectForeground = false,
                         thickness = { 1f + .32f * motion.pressure.coerceIn(0f, 1f) },
                         opticalSize = { opticalSize.value }, opticalShape = { capsule },
                     ) else if (showGlass) Modifier.clearLiquidGlass(capsule)

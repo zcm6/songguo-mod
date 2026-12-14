@@ -266,6 +266,7 @@ internal fun playlistBatchGlassShape(
     inset: Float,
     actionWidth: Float,
     density: Float,
+    locatorProgress: Float = 0f,
 ): AccountCardFusion {
     val radius = (touchSize / 2f - inset).coerceAtLeast(1f)
     val right = width - inset
@@ -273,7 +274,8 @@ internal fun playlistBatchGlassShape(
     val centerY = height / 2f
     val openingBounce = ((progress - 1f) * 30f).coerceIn(0f, 1f)
     val closingBounce = (-progress * 36f).coerceIn(0f, 1f)
-    val capsuleWidth = mix(radius * 2f, actionWidth - inset * 2f,
+    val restingWidth = radius * 2f + touchSize * locatorProgress.coerceIn(0f, 1.08f)
+    val capsuleWidth = mix(restingWidth, actionWidth - inset * 2f,
         referenceCardSmoothPhase(progress, 0f, .60f))
     val leadingEdge = right - capsuleWidth - openingBounce * 4f * density + closingBounce * 2f * density
     val discRadius = radius * referenceCardSmoothPhase(progress, .06f, .44f) + openingBounce * .7f * density

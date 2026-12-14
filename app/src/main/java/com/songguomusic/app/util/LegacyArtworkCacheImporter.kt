@@ -31,17 +31,23 @@ internal class LegacyArtworkCacheImporter(
     private val lane = ArtworkRequestGate()
     private val indexLock = Any()
     @Volatile private var index: Index? = null
+    @Volatile private var legacyJournalKnown: Boolean? = null
+
+    /** Non-blocking Main-thread check: avoids disk stat() syscalls after first IO verification. */
+    fun mayHaveLegacyJournal(): Boolean =
+        if (legacyDirectory == null) false else legacyJournalKnown != false
 
     fun hasLegacyJournal(): Boolean {
         val dir = legacyDirectory ?: return false
-        return File(dir, "journal").isFile
+        return File(dir, "journal").isFile.also { legacyJournalKnown = it }
     }
 
     /** True means a destination entry is now available; never returns a live stream. */
     suspend fun importIfAbsent(key: String): Boolean {
-        if (legacyDirectory == null || !isNetworkArtworkKey(key) || !hasLegacyJournal()) return false
+        if (legacyDirectory == null || legacyJournalKnown == false || !isNetworkArtworkKey(key)) return false
         return lane.withRequest(key) {
             withContext(Dispatchers.IO) {
+                if (!hasLegacyJournal()) return@withContext false
                 val context = currentCoroutineContext()
                 context.ensureActive()
                 val cache = destination() ?: return@withContext false

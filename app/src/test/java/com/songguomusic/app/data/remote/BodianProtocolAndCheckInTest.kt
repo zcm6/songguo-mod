@@ -353,4 +353,84 @@ class BodianProtocolAndCheckInTest {
         assertEquals(16_766L + 192L, lines.single().words[1].timeMs)
         assertEquals(290L, lines.single().words[1].durationMs)
     }
+
+    @Test
+    fun bodianPlaylistPaginationSurvivesPartialIntermediatePagesAndLargePlaylists() {
+        // Real observed bug: pn=9 of a 1,393-track Bodian playlist returned 99 rows (1 deleted track
+        // filtered after SQL LIMIT/OFFSET) while pages 10..14 still held 493 valid tracks.
+        assertTrue(
+            shouldContinueBodianPlaylistPagination(
+                pageNum = 9,
+                pageSize = 100,
+                rawBatchSize = 99,
+                totalCount = 1393,
+                previousPageIds = (801L..900L).toList(),
+                currentPageIds = (901L..999L).toList(),
+            ),
+        )
+        // Playlists exceeding the old 500/1000 cap continue cleanly past page 10.
+        assertTrue(
+            shouldContinueBodianPlaylistPagination(
+                pageNum = 11,
+                pageSize = 100,
+                rawBatchSize = 100,
+                totalCount = 1393,
+                previousPageIds = (1001L..1100L).toList(),
+                currentPageIds = (1101L..1200L).toList(),
+            ),
+        )
+        // Stop cleanly once pageNum * pageSize reaches totalCount.
+        assertFalse(
+            shouldContinueBodianPlaylistPagination(
+                pageNum = 14,
+                pageSize = 100,
+                rawBatchSize = 93,
+                totalCount = 1393,
+                previousPageIds = (1201L..1300L).toList(),
+                currentPageIds = (1301L..1393L).toList(),
+            ),
+        )
+        // Guard against endpoints that ignore pn and repeat the previous page identically.
+        assertFalse(
+            shouldContinueBodianPlaylistPagination(
+                pageNum = 2,
+                pageSize = 100,
+                rawBatchSize = 100,
+                totalCount = 300,
+                previousPageIds = listOf(1L, 2L, 3L),
+                currentPageIds = listOf(1L, 2L, 3L),
+            ),
+        )
+        // Stop immediately on empty page or unknown-total partial page.
+        assertFalse(
+            shouldContinueBodianPlaylistPagination(
+                pageNum = 2,
+                pageSize = 100,
+                rawBatchSize = 0,
+                totalCount = 500,
+                previousPageIds = listOf(1L, 2L),
+                currentPageIds = emptyList(),
+            ),
+        )
+        assertTrue(
+            shouldContinueBodianPlaylistPagination(
+                pageNum = 1,
+                pageSize = 100,
+                rawBatchSize = 100,
+                totalCount = null,
+                previousPageIds = emptyList(),
+                currentPageIds = (1L..100L).toList(),
+            ),
+        )
+        assertFalse(
+            shouldContinueBodianPlaylistPagination(
+                pageNum = 2,
+                pageSize = 100,
+                rawBatchSize = 42,
+                totalCount = null,
+                previousPageIds = (1L..100L).toList(),
+                currentPageIds = (101L..142L).toList(),
+            ),
+        )
+    }
 }
