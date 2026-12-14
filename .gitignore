@@ -30,5 +30,6 @@ releases/
 # Local multi-agent collaboration docs, scripts, reports & large media (excluded from Git uploads)
 .collab/
 AGENTS.md
+AGENTS.override.md
 docs/
 
