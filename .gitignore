@@ -24,6 +24,8 @@ private-playback-accounts.json
 *.iml
 .DS_Store
 Thumbs.db
+__pycache__/
+*.py[cod]
 .codex-work/
 releases/
 

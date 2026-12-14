@@ -1,0 +1,369 @@
+name: Release APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.37-mod1). Leave empty to only build a signed APK artifact without publishing a Release.'
+        required: false
+        default: ''
+        type: string
+      draft:
+        description: 'Create or keep GitHub Release as Draft (applies when tag is provided)'
+        required: false
+        default: true
+        type: boolean
+      release_notes:
+        description: 'Optional release notes (overrides tag annotation / auto-generated notes)'
+        required: false
+        default: ''
+        type: string
+      skip_unit_tests:
+        description: 'Skip :app:testDebugUnitTest before assembling Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Verify & Release APK
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+
+    steps:
+      - name: Resolve release parameters
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          RELEASE_AS_DRAFT_VAR: ${{ vars.RELEASE_AS_DRAFT }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            RELEASE_TAG="$REF_NAME"
+            PUBLISH_RELEASE="true"
+            if [ "${RELEASE_AS_DRAFT_VAR,,}" = "true" ]; then
+              IS_DRAFT="true"
+            else
+              IS_DRAFT="false"
+            fi
+          else
+            RELEASE_TAG="$(printf '%s' "$INPUT_TAG" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [ -n "$RELEASE_TAG" ]; then
+              if [[ "$RELEASE_TAG" != v* ]]; then
+                echo "ERROR: Release tag must start with 'v' (got: '$RELEASE_TAG')." >&2
+                exit 1
+              fi
+              PUBLISH_RELEASE="true"
+              if [ "${INPUT_DRAFT,,}" = "true" ]; then
+                IS_DRAFT="true"
+              else
+                IS_DRAFT="false"
+              fi
+            else
+              PUBLISH_RELEASE="false"
+              IS_DRAFT="true"
+            fi
+          fi
+
+          if [[ "${RELEASE_TAG,,}" =~ -(alpha|beta|rc)([0-9.]|$) ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          {
+            echo "release_tag=${RELEASE_TAG}"
+            echo "publish_release=${PUBLISH_RELEASE}"
+            echo "is_draft=${IS_DRAFT}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Mode: event=${EVENT_NAME}, tag=${RELEASE_TAG:-<artifact-only>}, publish=${PUBLISH_RELEASE}, draft=${IS_DRAFT}, prerelease=${IS_PRERELEASE}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate signing secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "$ANDROID_KEYSTORE_BASE64" ] || missing+=("ANDROID_KEYSTORE_BASE64")
+          [ -n "$ANDROID_KEYSTORE_PASSWORD" ] || missing+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -n "$ANDROID_KEY_ALIAS" ] || missing+=("ANDROID_KEY_ALIAS")
+          [ -n "$ANDROID_KEY_PASSWORD" ] || missing+=("ANDROID_KEY_PASSWORD")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "ERROR: Missing required secret(s) in GitHub Environment 'release': ${missing[*]}" >&2
+            echo "Configure them under Settings -> Environments -> release -> Environment secrets." >&2
+            exit 1
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Accept Android SDK licenses
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "ERROR: ANDROID_HOME / ANDROID_SDK_ROOT is not configured on runner." >&2
+            exit 1
+          fi
+          SDKMANAGER=""
+          if [ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          fi
+          if [ -n "$SDKMANAGER" ]; then
+            set +o pipefail
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            set -o pipefail
+          fi
+
+      - name: Run unit tests
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_unit_tests }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew :app:testDebugUnitTest --stacktrace -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8"
+
+      - name: Prepare temporary Release signing config
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import os
+          from pathlib import Path
+
+          def escape_java_prop_value(value: str) -> str:
+              if "\n" in value or "\r" in value:
+                  raise ValueError("Signing credential must not contain newline characters")
+              out = []
+              leading = True
+              for ch in value:
+                  if ch == "\\":
+                      out.append("\\\\")
+                      leading = False
+                  elif leading and ch in (" ", "\t", "\f"):
+                      out.append("\\" + ch)
+                  elif ord(ch) > 127:
+                      out.append(f"\\u{ord(ch):04x}")
+                      leading = False
+                  else:
+                      out.append(ch)
+                      leading = False
+              return "".join(out)
+
+          signing_dir = Path(os.environ["RUNNER_TEMP"]) / "signing"
+          signing_dir.mkdir(parents=True, exist_ok=True)
+          os.chmod(signing_dir, 0o700)
+
+          raw_b64 = "".join(os.environ["ANDROID_KEYSTORE_BASE64"].split())
+          ks_bytes = base64.b64decode(raw_b64, validate=True)
+          ks_path = signing_dir / "songguo-mod.keystore"
+          ks_path.write_bytes(ks_bytes)
+          os.chmod(ks_path, 0o600)
+
+          props_path = signing_dir / "keystore.properties"
+          props_lines = [
+              "storeFile=songguo-mod.keystore",
+              f"storePassword={escape_java_prop_value(os.environ['ANDROID_KEYSTORE_PASSWORD'])}",
+              f"keyAlias={escape_java_prop_value(os.environ['ANDROID_KEY_ALIAS'])}",
+              f"keyPassword={escape_java_prop_value(os.environ['ANDROID_KEY_PASSWORD'])}",
+          ]
+          props_path.write_text("\n".join(props_lines) + "\n", encoding="ascii")
+          os.chmod(props_path, 0o600)
+          PY
+
+      - name: Assemble signed Release APK
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew :app:assembleRelease \
+            -Psong.keystoreProperties="${RUNNER_TEMP}/signing/keystore.properties" \
+            -Psong.embedPlaybackAccounts=false \
+            --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8"
+
+      - name: Wipe temporary signing files
+        if: always()
+        run: |
+          rm -rf "${RUNNER_TEMP}/signing"
+
+      - name: Resolve release notes and generate verified update manifest
+        id: manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          PUBLISH_RELEASE: ${{ steps.meta.outputs.publish_release }}
+          INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="${RUNNER_TEMP}/release_notes.txt"
+          OUT_DIR="${RUNNER_TEMP}/release-out"
+
+          python3 - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          notes_file = Path(os.environ["RUNNER_TEMP"]) / "release_notes.txt"
+          release_tag = os.environ.get("RELEASE_TAG", "").strip()
+          publish_release = os.environ.get("PUBLISH_RELEASE", "false") == "true"
+          manual_notes = os.environ.get("INPUT_RELEASE_NOTES", "").strip()
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          def run_capture(cmd: list[str]) -> str:
+              proc = subprocess.run(cmd, text=True, encoding="utf-8", errors="replace", capture_output=True)
+              return proc.stdout.strip() if proc.returncode == 0 else ""
+
+          def truncate_utf16(text: str, max_units: int = 11_500) -> str:
+              units = len(text.encode("utf-16-le")) // 2
+              if units <= max_units:
+                  return text
+              suffix = "\n\n...（完整更新日志请查看 GitHub Release 页面）"
+              budget = max_units - (len(suffix.encode("utf-16-le")) // 2)
+              acc = []
+              used = 0
+              for ch in text:
+                  w = 2 if ord(ch) > 0xFFFF else 1
+                  if used + w > budget:
+                      break
+                  acc.append(ch)
+                  used += w
+              return "".join(acc).rstrip() + suffix
+
+          notes = ""
+          auto_generated = False
+
+          if manual_notes:
+              notes = manual_notes
+          elif release_tag:
+              existing_body = run_capture(["gh", "release", "view", release_tag, "--json", "body", "--jq", ".body"])
+              if existing_body:
+                  notes = existing_body
+              else:
+                  obj_type = run_capture(["git", "for-each-ref", "--format=%(objecttype)", f"refs/tags/{release_tag}"])
+                  if obj_type == "tag":
+                      tag_msg = run_capture(["git", "for-each-ref", "--format=%(contents)", f"refs/tags/{release_tag}"])
+                      if tag_msg:
+                          notes = tag_msg
+              if not notes:
+                  notes = run_capture([
+                      "gh", "api", f"repos/{repo}/releases/generate-notes",
+                      "-f", f"tag_name={release_tag}",
+                      "-f", f"target_commitish={os.environ['GITHUB_SHA']}",
+                      "--jq", ".body",
+                  ])
+                  auto_generated = bool(notes)
+              if not notes:
+                  notes = "常规更新与稳定性优化。"
+          else:
+              notes = "CI 签名测试包（未公开发布）。"
+
+          if auto_generated:
+              notes = truncate_utf16(notes)
+
+          notes_file.write_text(notes.strip() + "\n", encoding="utf-8")
+          PY
+
+          CMD=(
+            python3 scripts/generate_update_manifest.py
+            --apk app/build/outputs/apk/release/app-release.apk
+            --notes-file "$NOTES_FILE"
+            --out-dir "$OUT_DIR"
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [ "$PUBLISH_RELEASE" = "true" ] && [ -n "$RELEASE_TAG" ]; then
+            CMD+=(--expected-tag "$RELEASE_TAG")
+          fi
+          "${CMD[@]}"
+
+      - name: Upload signed APK and manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: songguo-mod-${{ steps.manifest.outputs.tag_name }}
+          path: ${{ steps.manifest.outputs.out_dir }}
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish or update GitHub Release
+        if: ${{ steps.meta.outputs.publish_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          IS_DRAFT: ${{ steps.meta.outputs.is_draft }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          APK_PATH: ${{ steps.manifest.outputs.apk_path }}
+          MANIFEST_PATH: ${{ steps.manifest.outputs.manifest_path }}
+          NOTES_FILE: ${{ runner.temp }}/release_notes.txt
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          TITLE="松果 SONG ${RELEASE_TAG}"
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Updating existing GitHub Release ${RELEASE_TAG}..."
+            gh release upload "$RELEASE_TAG" "$APK_PATH" "$MANIFEST_PATH" --clobber
+            EDIT_ARGS=(--title "$TITLE" --notes-file "$NOTES_FILE")
+            if [ "$IS_DRAFT" = "true" ]; then
+              EDIT_ARGS+=(--draft)
+            else
+              EDIT_ARGS+=(--draft=false)
+            fi
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              EDIT_ARGS+=(--prerelease)
+            else
+              EDIT_ARGS+=(--prerelease=false)
+            fi
+            if [ "$IS_DRAFT" != "true" ] && [ "$IS_PRERELEASE" != "true" ]; then
+              EDIT_ARGS+=(--latest)
+            fi
+            gh release edit "$RELEASE_TAG" "${EDIT_ARGS[@]}"
+          else
+            echo "Creating GitHub Release ${RELEASE_TAG}..."
+            CREATE_ARGS=(--target "$TARGET_SHA" --title "$TITLE" --notes-file "$NOTES_FILE")
+            if [ "$IS_DRAFT" = "true" ]; then
+              CREATE_ARGS+=(--draft)
+            fi
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            if [ "$IS_DRAFT" != "true" ] && [ "$IS_PRERELEASE" != "true" ]; then
+              CREATE_ARGS+=(--latest)
+            fi
+            gh release create "$RELEASE_TAG" "$APK_PATH" "$MANIFEST_PATH" "${CREATE_ARGS[@]}"
+          fi
