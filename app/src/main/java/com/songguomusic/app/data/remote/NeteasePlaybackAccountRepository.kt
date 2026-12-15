@@ -23,7 +23,7 @@ enum class DedicatedRefreshOutcome { REFRESHED, EXPIRED, NETWORK_UNAVAILABLE, NO
 
 internal fun NeteaseSession.knownSvip() = profile.svipActive.takeIf { profile.svipKnown }
 
-private fun sha256Hex(value: String): String =
+internal fun playbackCookieFingerprint(value: String): String =
     MessageDigest.getInstance("SHA-256")
         .digest(value.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
@@ -33,8 +33,9 @@ internal data class DedicatedPlaybackPolicyKey(
     val userId: Long?,
     val cookieFingerprint: String?,
     val vipType: Int?,
-    private val svipKnown: Boolean?,
+    val svipKnown: Boolean?,
     private val rawSvipActive: Boolean?,
+    val svipExpireTime: Long? = null,
 ) {
     val svipActive: Boolean? get() = rawSvipActive.takeIf { svipKnown == true }
     val hasActiveDedicatedAccount: Boolean get() = enabled && userId != null && cookieFingerprint != null
@@ -45,10 +46,11 @@ internal data class DedicatedPlaybackPolicyKey(
             return DedicatedPlaybackPolicyKey(
                 enabled = enabled,
                 userId = active?.profile?.userId,
-                cookieFingerprint = active?.cookie?.let(::sha256Hex),
+                cookieFingerprint = active?.cookie?.let(::playbackCookieFingerprint),
                 vipType = active?.profile?.vipType,
                 svipKnown = active?.profile?.svipKnown,
                 rawSvipActive = active?.profile?.svipActive,
+                svipExpireTime = active?.profile?.svipExpireTime,
             )
         }
     }

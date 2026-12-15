@@ -20,6 +20,9 @@ import com.songguomusic.app.data.plugins.PluginAppRepository
 import com.songguomusic.app.data.plugins.PluginAppSource
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.NeteasePlaybackAccountRepository
+import com.songguomusic.app.data.remote.DedicatedPlaybackPolicyKey
+import com.songguomusic.app.data.remote.QishuiDedicatedPlaybackPolicyKey
+import com.songguomusic.app.data.remote.QishuiPlaybackAccountRepository
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.QISHUI_DIRECTORY_GENERATION
@@ -206,6 +209,30 @@ data class StagePlaylistDetail(
     }
 }
 
+// Consume one policy snapshot. Combining independent session, enabled and VIP flows can
+// transiently give a new credential the rights of the previous one.
+internal fun effectiveNeteaseAnalysisScope(
+    primary: EmilyAnalysisSourceScope, policy: DedicatedPlaybackPolicyKey,
+): EmilyAnalysisSourceScope = with(policy) {
+    if (!hasActiveDedicatedAccount) return primary
+    val rights = "dedicated:$vipType:$svipKnown:$svipActive:$svipExpireTime"
+    val stamp = analysisScopeDigest("dedicated", userId.toString(), cookieFingerprint, rights)
+    analysisSourceScope("NETEASE", stamp, userId?.takeIf { it > 0 }?.toString(),
+        loggedIn = true, rightsKnown = svipKnown == true && vipType != null && vipType >= 0,
+        rightsTag = rights, rightsDeadlineMs = if (svipActive == true) svipExpireTime ?: 0L else Long.MAX_VALUE)
+}
+
+internal fun effectiveQishuiAnalysisScope(
+    primary: EmilyAnalysisSourceScope, policy: QishuiDedicatedPlaybackPolicyKey,
+): EmilyAnalysisSourceScope = with(policy) {
+    if (!hasActiveDedicatedAccount) return primary
+    val rights = "dedicated:$vipKnown:$vipType:$vipExpireTime"
+    val stamp = analysisScopeDigest("dedicated", userId, cookieFingerprint, rights)
+    analysisSourceScope("QISHUI", stamp, userId, loggedIn = true,
+        rightsKnown = vipKnown == true && vipType != null && vipType in 0..2, rightsTag = rights,
+        rightsDeadlineMs = vipExpireTime?.takeIf { it > 0 } ?: Long.MAX_VALUE)
+}
+
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
@@ -217,6 +244,7 @@ class ImmersiveViewModel @Inject constructor(
     private val downloadRepository: SongDownloadRepository,
     private val netease: NeteaseAccountRepository,
     private val neteasePlayback: NeteasePlaybackAccountRepository,
+    private val qishuiPlayback: QishuiPlaybackAccountRepository,
     private val platforms: PlatformAccountRepository,
     private val plugins: PluginAppRepository,
     mineLayout: MineLayoutRepository,
@@ -281,40 +309,16 @@ class ImmersiveViewModel @Inject constructor(
             rightsTag = "${session?.vipKnown}:${session?.vipType}:${session?.writeReady}")
     }
     // Optional analysis identity only. Store/session failures cannot alter the original player/catalog.
-    private val effectiveNeteaseAnalysisScope = combine(
-        neteaseAnalysisScope,
-        neteasePlayback.isDedicatedPlaybackActive,
-        neteasePlayback.session,
-        neteasePlayback.effectiveNeteaseSvipActive,
-    ) { primaryScope, dedicatedActive, dedicatedSession, effectiveSvip ->
-        if (!dedicatedActive || dedicatedSession == null) {
-            primaryScope
-        } else {
-            val profile = dedicatedSession.profile
-            val deadline = if (effectiveSvip == true) profile.svipExpireTime.takeIf { it > 0 } ?: 0L else Long.MAX_VALUE
-            val stamp = analysisScopeDigest(
-                "dedicated",
-                profile.userId.toString(),
-                profile.vipType.toString(),
-                profile.svipKnown.toString(),
-                effectiveSvip?.toString(),
-                profile.svipExpireTime.toString(),
-            )
-            analysisSourceScope(
-                source = "NETEASE",
-                credentialStamp = stamp,
-                accountId = profile.userId.takeIf { it > 0 }?.toString(),
-                loggedIn = dedicatedSession.cookie.isNotBlank(),
-                rightsKnown = profile.svipKnown && profile.vipType >= 0,
-                rightsTag = "dedicated:${profile.vipType}:${profile.svipKnown}:${effectiveSvip}:${profile.svipExpireTime}",
-                rightsDeadlineMs = deadline,
-            )
-        }
+    private val effectiveNeteaseAnalysisScope = combine(neteaseAnalysisScope, neteasePlayback.policy) { primary, policy ->
+        effectiveNeteaseAnalysisScope(primary, policy)
     }.distinctUntilChanged()
+    private val effectiveQishuiAnalysisScope = combine(
+        platformAnalysisScope(MusicSource.QISHUI), qishuiPlayback.policy,
+    ) { primary, policy -> effectiveQishuiAnalysisScope(primary, policy) }.distinctUntilChanged()
     private val analysisAuthorityTracker = EmilyAnalysisAuthorityTracker()
     internal val emilyAnalysisAuthority = combine(effectiveNeteaseAnalysisScope,
         platformAnalysisScope(MusicSource.KUGOU), platformAnalysisScope(MusicSource.QQ),
-        platformAnalysisScope(MusicSource.QISHUI), platformAnalysisScope(MusicSource.BODIAN)) { n, k, q, s, b ->
+        effectiveQishuiAnalysisScope, platformAnalysisScope(MusicSource.BODIAN)) { n, k, q, s, b ->
         analysisAuthorityTracker.update(listOf(n, k, q, s, b))
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L),
         com.songguomusic.app.visual.emily.EmilyAnalysisAuthority(

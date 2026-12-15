@@ -190,7 +190,8 @@ internal object QishuiSongProvider {
                             429 -> "汽水音乐请求频率受限，请稍后重试"
                             else -> "汽水音乐播放地址获取失败（HTTP $code）"
                         }
-                        return@readCancellable RemoteMusicRepository.PlaybackResolution(null, message)
+                        return@readCancellable RemoteMusicRepository.PlaybackResolution(null, message,
+                            sessionExpired = code == 401 && endpoint == authorizedPlaybackEndpoint && endpointCookie != null)
                     }
                     val body = response.body.string()
                     val root = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()

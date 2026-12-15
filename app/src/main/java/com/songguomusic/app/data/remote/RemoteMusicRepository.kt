@@ -59,6 +59,7 @@ class RemoteMusicRepository @Inject constructor(
     private val settingsRepository: SettingsRepository,
     private val privateAccounts: PrivatePlaybackAccounts,
     private val dedicatedAccounts: NeteasePlaybackAccountRepository,
+    private val dedicatedQishuiAccounts: QishuiPlaybackAccountRepository,
     private val platformAccounts: PlatformAccountRepository,
     private val musicPlugins: MusicPluginRepository,
     private val networkQualityAdvisor: NetworkQualityAdvisor,
@@ -73,6 +74,7 @@ class RemoteMusicRepository @Inject constructor(
         val observedSong: Song? = null,
         /** The provider confirmed that this account lacks the subscription needed for this recording. */
         val vipRequired: Boolean = false,
+        val sessionExpired: Boolean = false,
     )
 
     data class QueuePlaybackResolution(
@@ -200,6 +202,13 @@ class RemoteMusicRepository @Inject constructor(
     suspend fun resolvePlayback(
         song: Song,
         qualityOverride: PlaybackQuality? = null,
+    ): PlaybackResolution = resolvePlayback(song, qualityOverride, neighbor = false)
+
+    internal suspend fun resolveNeighborPlayback(song: Song): PlaybackResolution =
+        resolvePlayback(song, null, neighbor = true)
+
+    private suspend fun resolvePlayback(
+        song: Song, qualityOverride: PlaybackQuality?, neighbor: Boolean,
     ): PlaybackResolution {
         if (song.source == MusicSource.PLUGIN) {
             val quality = when (qualityOverride) {
@@ -223,6 +232,8 @@ class RemoteMusicRepository @Inject constructor(
         if (song.source == MusicSource.SPOTIFY || song.isLocal) return resolvePlaybackUncoordinated(song, qualityOverride)
         return playbackRequests.executeCurrent(
             capture = { capturePlaybackSnapshot(song, qualityOverride) },
+            // Check every capture, including retries after a login raced an anonymous neighbor read.
+            allowed = { !neighbor || song.source != MusicSource.QISHUI || it.primaryCookie == null },
             keyOf = { it.identity },
             load = { snapshot ->
                 val identity = snapshot.identity
@@ -296,6 +307,20 @@ class RemoteMusicRepository @Inject constructor(
     }
 
     private suspend fun capturePlaybackSnapshot(song: Song, qualityOverride: PlaybackQuality?): PlaybackResolutionSnapshot {
+        if (song.source == MusicSource.QISHUI) {
+            val dedicated = dedicatedQishuiAccounts.activeSession()
+            val primary = if (dedicated == null) platformAccounts.qishuiAuthenticatedSession(requireIdentity = false) else null
+            val user = dedicated?.profile?.userId ?: primary?.userId
+            val cookie = dedicated?.cookie ?: primary?.cookie
+            val generation = dedicated?.credentialGeneration ?: primary?.credentialGeneration
+            val vip = dedicated?.profile?.takeIf { it.vipKnown }?.vipType ?: primary?.takeIf { it.vipKnown }?.vipType
+            val auth = PlaybackAuthorizationScope(user, cookie, null, false, null, null,
+                dedicated = dedicated != null, platformCredentialGeneration = generation, platformVipType = vip,
+                platformVipExpireTime = dedicated?.profile?.vipExpireTime)
+            val identity = PlaybackRequestIdentity(song.withoutAccountPlaybackResolution(),
+                effectiveRequestedQuality(song.source, qualityOverride), qualityOverride != null, auth)
+            return PlaybackResolutionSnapshot(identity, user, cookie, null, generation, false, null, dedicated != null)
+        }
         val isNetease = song.source == MusicSource.NETEASE
         val netease = if (isNetease) dedicatedAccounts.playbackSession() else null
         val dedicated = netease?.dedicated == true
@@ -317,7 +342,7 @@ class RemoteMusicRepository @Inject constructor(
         val generation = activePlatform?.credentialGenerationOrNull
         val platformVipType = activePlatform?.takeIf {
             when (it.source) {
-                MusicSource.QQ, MusicSource.QISHUI -> it.vipKnown
+                MusicSource.QQ -> it.vipKnown
                 MusicSource.KUGOU, MusicSource.BODIAN -> it.loggedIn
                 else -> false
             }
@@ -349,6 +374,12 @@ class RemoteMusicRepository @Inject constructor(
             else song.copy(remoteStreamUrl = null)
         val primary = resolvePrimaryPlayback(clean, qualityOverride, snapshot)
         if (snapshot?.dedicated == true) {
+            if (song.source == MusicSource.QISHUI) {
+                return primary.dedicatedQishuiResult {
+                    dedicatedQishuiAccounts.markExpiredIfMatching(requireNotNull(snapshot.primaryCookie),
+                        snapshot.platformCredentialGeneration)
+                }
+            }
             val playable = primary.song
             if (playable != null) {
                 return primary.copy(song = playable.copy(platformData = playable.platformData + (PRIVATE_PLAYBACK_MARKER to "dedicated")))
@@ -416,7 +447,9 @@ class RemoteMusicRepository @Inject constructor(
         val strictQuality = qualityOverride != null && supportsQuality
         val requestedQuality = snapshot?.identity?.quality ?: effectiveRequestedQuality(song.source, qualityOverride)
         if (song.source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN)) {
-            val resolution = experimentalProviders.resolve(song, requestedQuality, strictQuality = strictQuality)
+            val resolution = experimentalProviders.resolve(song, requestedQuality, strictQuality = strictQuality,
+                playbackCookie = snapshot?.primaryCookie,
+                pinAnonymousCookie = song.source == MusicSource.QISHUI && snapshot != null)
             return if (strictQuality) {
                 resolution.requireExactQuality(song.source, requestedQuality)
             } else {

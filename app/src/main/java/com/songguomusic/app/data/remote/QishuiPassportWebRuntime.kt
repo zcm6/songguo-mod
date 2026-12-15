@@ -22,6 +22,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
@@ -36,7 +37,66 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okio.Buffer
 import org.json.JSONObject
 
-internal data class QishuiPassportWebResponse(
+internal enum class QishuiPassportOwner(val preferencesName: String) {
+    MAIN("qishui_passport_web_runtime"),
+    DEDICATED("qishui_dedicated_passport_web_runtime"),
+}
+
+// CookieManager exposes a request header, without the Path attributes. Expire every
+// matching prefix of the two Passport endpoints, including their default directory.
+internal val passportCookiePaths = listOf(
+    "/passport", "/passport/", "/passport/web", "/passport/web/",
+    "/passport/web/get_qrcode", "/passport/web/get_qrcode/",
+    "/passport/web/check_qrconnect", "/passport/web/check_qrconnect/",
+)
+private val cookieName = Regex("[A-Za-z0-9_.-]+")
+private val deviceCookies = setOf("msToken", "ttwid", "s_v_web_id")
+
+internal fun passportCookiesToClear(header: String?, clearIdentity: Boolean): Set<String> =
+    header.orEmpty().splitToSequence(';').map { it.substringBefore('=').trim() }
+        .filter { cookieName.matches(it) && (clearIdentity || it !in deviceCookies) }.toSet()
+
+/** Covers a complete Passport operation, including the visible challenge and its continuation. */
+internal class QishuiPassportGate(
+    private val switchOwner: suspend (QishuiPassportOwner) -> Unit,
+    private val clearSessionCookies: suspend (clearIdentity: Boolean) -> Unit,
+    private val stopBrowser: suspend () -> Unit,
+) {
+    private val passportMutex = Mutex()
+    private var currentOwner: QishuiPassportOwner? = null
+    val busy get() = passportMutex.isLocked
+
+    suspend fun <T> login(owner: QishuiPassportOwner, beginning: Boolean, block: suspend () -> T): T =
+        passportMutex.withLock {
+            val dedicated = owner == QishuiPassportOwner.DEDICATED
+            try {
+                val switching = currentOwner != owner
+                if (switching) {
+                    currentOwner = null
+                    switchOwner(owner)
+                }
+                if (switching || beginning || dedicated) clearSessionCookies(switching)
+                currentOwner = owner
+                block()
+            } catch (failure: Throwable) {
+                // A cancelled XHR must not set new cookies after the final cleanup.
+                withContext(NonCancellable) { stopBrowser() }
+                throw failure
+            } finally {
+                if (dedicated) withContext(NonCancellable) { clearSessionCookies(false) }
+            }
+        }
+
+    suspend fun logout(block: suspend () -> Unit) = passportMutex.withLock {
+        try {
+            block()
+        } finally {
+            withContext(NonCancellable) { clearSessionCookies(false) }
+        }
+    }
+}
+
+internal class QishuiPassportWebResponse(
     val status: Int,
     val body: String,
     val responseUrl: String,
@@ -55,7 +115,7 @@ internal data class QishuiPassportWebResponse(
 class QishuiPassportWebRuntime @Inject constructor(
     @ApplicationContext private val context: Context,
 ) {
-    private data class Identity(
+    internal class Identity(
         val deviceId: String,
         val installId: String,
         val verifyPortraitId: String,
@@ -72,11 +132,21 @@ class QishuiPassportWebRuntime @Inject constructor(
     private val initMutex = Mutex()
     private val requestMutex = Mutex()
     private val callbacks = ConcurrentHashMap<String, CompletableDeferred<String>>()
-    private val preferences by lazy { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
-    private val identity by lazy(::loadOrCreateIdentity)
+    private val identities = ConcurrentHashMap<QishuiPassportOwner, Identity>()
+    internal fun identityFor(owner: QishuiPassportOwner): Identity = identities.computeIfAbsent(owner, ::loadOrCreateIdentity)
+    private lateinit var identity: Identity
+    private val gate = QishuiPassportGate(
+        switchOwner = { owner ->
+            stopBrowser()
+            identity = identityFor(owner)
+        },
+        clearSessionCookies = ::clearSessionCookies,
+        stopBrowser = { stopBrowser() },
+    )
+    private suspend fun stopBrowser() = withContext(Dispatchers.Main.immediate) { destroyWebViewOnMain() }
     private val idleHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val releaseIdleWebView = Runnable {
-        if (!requestMutex.isLocked && !initMutex.isLocked) {
+        if (!gate.busy && !requestMutex.isLocked && !initMutex.isLocked) {
             destroyWebViewOnMain()
         }
     }
@@ -96,7 +166,7 @@ class QishuiPassportWebRuntime @Inject constructor(
         @JavascriptInterface
         fun onError(requestId: String, message: String) {
             callbacks.remove(requestId)?.completeExceptionally(
-                IllegalStateException(message.ifBlank { "汽水登录安全请求失败" }),
+                IllegalStateException("汽水登录安全请求失败"),
             )
         }
     }
@@ -189,7 +259,7 @@ class QishuiPassportWebRuntime @Inject constructor(
             status = status,
             body = result.optString("body"),
             responseUrl = responseUrl,
-            cookieHeader = collectCookies(),
+            cookieHeader = collectCookies(pathname),
         )
         } finally {
             idleHandler.removeCallbacks(releaseIdleWebView)
@@ -212,8 +282,17 @@ class QishuiPassportWebRuntime @Inject constructor(
         }
     }
 
-    internal suspend fun beginQrLogin(trace: String) = withContext(Dispatchers.Main.immediate) {
-        clearSessionCookies()
+    internal suspend fun <T> beginQrLogin(
+        owner: QishuiPassportOwner, trace: String, beginning: Boolean, block: suspend () -> T,
+    ): T = gate.login(owner, beginning) {
+        // A ticket can resume after the other owner used Chromium. Restore its trace every time.
+        setTrace(trace)
+        block()
+    }
+
+    internal suspend fun withLogout(block: suspend () -> Unit) = gate.logout(block)
+
+    private suspend fun setTrace(trace: String) = withContext(Dispatchers.Main.immediate) {
         val stored = CompletableDeferred<Boolean>()
         CookieManager.getInstance().setCookie(
             API_BASE, "biz_trace_id=$trace; Path=/; Domain=qishui.com; Secure; SameSite=Lax",
@@ -221,23 +300,30 @@ class QishuiPassportWebRuntime @Inject constructor(
         check(stored.await()) { "汽水登录窗口无法保存本次扫码状态" }
     }
 
-    /** Removes only Qishui account-session cookies; device identity and BDMS state stay stable. */
-    suspend fun clearSessionCookies() = withContext(Dispatchers.Main.immediate) {
-        val manager = CookieManager.getInstance()
-        val pending = COOKIE_ORIGINS.flatMap { origin ->
-            SESSION_COOKIE_NAMES.flatMap { name ->
-                listOf(
-                    "$name=; Max-Age=0; Path=/; Secure",
-                    "$name=; Max-Age=0; Path=/; Domain=.qishui.com; Secure",
-                ).map { expiredCookie ->
-                    CompletableDeferred<Unit>().also { completion ->
-                        manager.setCookie(origin, expiredCookie) { completion.complete(Unit) }
+    /** Only Qishui origins are affected. Never clear another provider's Chromium cookies. */
+    private suspend fun clearSessionCookies(clearIdentity: Boolean) {
+        val manager = withContext(Dispatchers.Main.immediate) { CookieManager.getInstance() }
+        withContext(Dispatchers.IO) {
+            fun names(url: String) = passportCookiesToClear(manager.getCookie(url), clearIdentity)
+            val probes = COOKIE_ORIGINS + passportCookiePaths.map { API_BASE + it }
+            // Keep synchronous Chromium reads and disk flushes off the UI thread.
+            val removals = probes.associateWith { names(it) }
+            if (removals.values.all { it.isEmpty() }) return@withContext
+            withContext(Dispatchers.Main.immediate) {
+                val pending = mutableListOf<CompletableDeferred<Unit>>()
+                for ((url, names) in removals) {
+                    val path = url.toHttpUrl().encodedPath
+                    for (name in names) for (domain in listOf("", "Domain=.qishui.com; ")) {
+                        val done = CompletableDeferred<Unit>()
+                        pending += done
+                        manager.setCookie(url, "$name=; Max-Age=0; Path=$path; ${domain}Secure") { done.complete(Unit) }
                     }
                 }
+                pending.awaitAll()
             }
+            manager.flush()
+            check(probes.all { names(it).isEmpty() }) { "汽水登录窗口未能清除上次会话，请重试" }
         }
-        pending.awaitAll()
-        manager.flush()
     }
 
     private suspend fun ensureReady(): Unit = initMutex.withLock {
@@ -261,10 +347,11 @@ class QishuiPassportWebRuntime @Inject constructor(
         }
         createWebViewIfNeeded()
         loadPage(SEED_URL)
-        evaluateJavascript(
-            "localStorage.setItem('xmst', ${JSONObject.quote(identity.msToken)});" +
+        check(evaluateJavascript(
+            "localStorage.removeItem('xmst');localStorage.removeItem('xmsty');" +
+                "localStorage.setItem('xmst', ${JSONObject.quote(identity.msToken)});" +
                 "localStorage.setItem('xmsty', ${JSONObject.quote(identity.msToken)});true;",
-        )
+        ) == "true") { "汽水登录设备初始化失败，请重试" }
         loadPage(HOST_URL)
         withTimeout(SECURITY_READY_TIMEOUT_MS) {
             while (evaluateJavascript("Boolean(window.__songguoSecurityReady && window.__songguoSecurityReady())") != "true") {
@@ -309,7 +396,7 @@ class QishuiPassportWebRuntime @Inject constructor(
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     val current = pageWaiter
-                    if (current != null && url == current.expectedUrl) {
+                    if (view === webView && current != null && url == current.expectedUrl) {
                         pageWaiter = null
                         current.deferred.complete(Unit)
                     }
@@ -391,10 +478,10 @@ class QishuiPassportWebRuntime @Inject constructor(
         }
     }
 
-    private suspend fun collectCookies(): String = withContext(Dispatchers.Main.immediate) {
+    private suspend fun collectCookies(pathname: String): String = withContext(Dispatchers.IO) {
         val manager = CookieManager.getInstance()
         val merged = linkedMapOf<String, String>()
-        COOKIE_ORIGINS.forEach { origin ->
+        (COOKIE_ORIGINS + (API_BASE + pathname)).forEach { origin ->
             manager.getCookie(origin).orEmpty().split(';').forEach { part ->
                 val index = part.indexOf('=')
                 if (index > 0) {
@@ -404,11 +491,11 @@ class QishuiPassportWebRuntime @Inject constructor(
                 }
             }
         }
-        manager.flush()
         merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
     }
 
-    private fun loadOrCreateIdentity(): Identity {
+    private fun loadOrCreateIdentity(owner: QishuiPassportOwner): Identity {
+        val preferences = context.getSharedPreferences(owner.preferencesName, Context.MODE_PRIVATE)
         fun value(key: String, create: () -> String): String = preferences.getString(key, null)
             ?.takeIf(String::isNotBlank)
             ?: create().also { preferences.edit().putString(key, it).apply() }
@@ -420,7 +507,9 @@ class QishuiPassportWebRuntime @Inject constructor(
             deviceId = value(KEY_DEVICE_ID) { randomDigits(16, 8) },
             installId = value(KEY_INSTALL_ID) { randomDigits(15, 8) },
             verifyPortraitId = value(KEY_VERIFY_PORTRAIT) { "${UUID.randomUUID()}.login" },
-            computerName = value(KEY_COMPUTER_NAME) { "SONG" },
+            computerName = value(KEY_COMPUTER_NAME) {
+                if (owner == QishuiPassportOwner.MAIN) "SONG" else "SONG-${randomHex(4)}"
+            },
             msToken = msToken,
         )
     }
@@ -446,7 +535,6 @@ class QishuiPassportWebRuntime @Inject constructor(
 
     private companion object {
         const val LOG_TAG = "QishuiPassport"
-        const val PREFS_NAME = "qishui_passport_web_runtime"
         const val KEY_DEVICE_ID = "device_id"
         const val KEY_INSTALL_ID = "install_id"
         const val KEY_VERIFY_PORTRAIT = "verify_portrait_id"
@@ -475,8 +563,5 @@ class QishuiPassportWebRuntime @Inject constructor(
             "AppleWebKit/537.36 (KHTML, like Gecko) SodaMusic/3.2.1 Chrome/136.0.7103.59 " +
             "Electron/36.4.0-rs.22.release.main.1 TTElectron/36.4.0-rs.22.release.main.1 Safari/537.36"
         val COOKIE_ORIGINS = listOf(API_BASE, "https://qishui.com", "https://www.qishui.com")
-        val SESSION_COOKIE_NAMES = listOf(
-            "sessionid", "sessionid_ss", "sid_guard", "sid_tt", "uid_tt", "uid_tt_ss",
-        )
     }
 }

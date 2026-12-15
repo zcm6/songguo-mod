@@ -344,6 +344,8 @@ internal fun SettingsScreen(
     debugOpenCategory: SettingsCategory? = null,
     debugOpenCategoryToken: Int = 0,
     debugOpenDedicatedLoginToken: Int = 0,
+    debugDedicatedAction: DedicatedDebugAction? = null,
+    debugDedicatedActionToken: Int = 0,
 ) {
     val context = LocalContext.current
     val rootCardSlot = LocalRootCardSlotBridge.current.takeUnless { topLevelPage }
@@ -460,6 +462,8 @@ internal fun SettingsScreen(
             showDialogs = dedicatedDialogsAllowed,
             onOpenDownloads = onOpenDownloads,
             debugOpenLoginToken = debugOpenDedicatedLoginToken,
+            debugDedicatedAction = debugDedicatedAction,
+            debugDedicatedActionToken = debugDedicatedActionToken,
         ) else null
         val listeningRecordContent: @Composable () -> Unit = if (listeningPrepared) rememberListeningRecordSectionContent(
             palette, updateButtonContainerColor, updateButtonBorderColor)

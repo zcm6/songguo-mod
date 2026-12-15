@@ -112,10 +112,10 @@ internal fun qishuiArtwork(value: JsonElement?): String? {
 }
 
 /** User-facing messages are application text. Only numeric provider status codes may be included. */
-internal class QishuiBusinessRejection private constructor(message: String) : IllegalStateException(message) {
+internal class QishuiBusinessRejection private constructor(message: String, val code: Long? = null) : IllegalStateException(message) {
     companion object {
         fun declined(code: Long? = null) = QishuiBusinessRejection(
-            if (code == null) "汽水音乐未接受该请求" else "汽水音乐未接受该请求（业务码 $code）")
+            if (code == null) "汽水音乐未接受该请求" else "汽水音乐未接受该请求（业务码 $code）", code)
 
         fun httpDenied(code: Int) = QishuiBusinessRejection(when (code) {
             401 -> "汽水音乐登录授权失效，请重新登录（HTTP 401）"
@@ -193,32 +193,46 @@ private fun qishuiPayload(root: JsonObject): JsonObject {
     return root["data"]?.let { it as? JsonObject ?: error("汽水音乐响应数据无效") } ?: root
 }
 
+internal class QishuiGuestProfile : IllegalStateException("汽水账号资料缺少用户 ID")
+
 internal fun parseQishuiProfile(root: JsonObject, generation: String): QishuiProfile {
     val data = qishuiPayload(root)
-    val envelope = listOf("my_info", "myInfo", "user", "user_info", "userInfo", "account", "me")
-        .firstNotNullOfOrNull { key -> data[key]?.let { it as? JsonObject ?: error("汽水账号资料无效") } }
-    val profile = (envelope?.get("user_info") as? JsonObject) ?: (envelope?.get("user") as? JsonObject) ?: envelope ?: data
-    val userIds = listOfNotNull(profile, envelope, data).flatMap { obj ->
-        listOf("user_id", "userId", "uid").mapNotNull { obj.id(it) }
-    }.distinct()
+    fun JsonObject.profileObject(key: String) = get(key)?.takeUnless { it === JsonNull }
+        ?.let { it as? JsonObject ?: error("汽水账号资料无效") }
+    val candidates = listOf("my_info", "myInfo", "user", "user_info", "userInfo", "account", "me")
+        .mapNotNull { data.profileObject(it) }
+        .flatMap { listOfNotNull(it.profileObject("user_info"), it.profileObject("user"), it) }
+    // A bare payload id, open_id and sec_uid are not playlist owner IDs.
+    val userKeys = listOf("user_id", "userId", "uid")
+    val profileKeys = userKeys + "id"
+    val fields = candidates.flatMap { obj -> profileKeys.mapNotNull { obj[it] } } +
+        userKeys.mapNotNull { data[it] }
+    val userIds = fields.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(::validQishuiId) }.distinct()
     check(userIds.size <= 1) { "汽水账号资料标识不一致" }
-    // The signed-in profile and playlist owner share an ID namespace. open_id and sec_uid use other namespaces.
-    val nativeId = profile.id("id")?.takeIf { envelope != null }
-    check(nativeId == null || userIds.isEmpty() || userIds.single() == nativeId) { "汽水账号资料标识不一致" }
-    val id = nativeId ?: userIds.singleOrNull() ?: error("汽水账号资料缺少用户 ID")
+    val id = userIds.singleOrNull() ?: run {
+        // A broken envelope or an arbitrary JSON object is not proof of logout.
+        check(data["is_login"].flag() != true)
+        check(fields.all { it is JsonPrimitive && it.content in setOf("", "0", "-1", "null") })
+        check(candidates.isNotEmpty() || fields.isNotEmpty() || qishuiBusinessSuccess(root) ||
+            data["is_login"].flag() == false || data["is_guest"].flag() == true)
+        throw QishuiGuestProfile()
+    }
+    val profile = candidates.firstOrNull { obj -> profileKeys.any { obj.id(it) == id } }
+        ?: candidates.firstOrNull { it.isNotEmpty() } ?: data
     val nickname = profile.text("nickname", "nick_name", "nickName", "display_name", "displayName", "name", "public_name", "douyin_id")
     val avatar = listOf("larger_avatar_url", "medium_avatar_url", "avatar_url", "thumb_avatar_url", "url_avatar", "avatarUrl", "avatar", "user_avatar", "pic", "icon")
         .firstNotNullOfOrNull { qishuiArtwork(profile[it]) }
-    val vip = listOfNotNull(profile, profile["vip_info"] as? JsonObject, profile["member_info"] as? JsonObject)
+    val vip = listOfNotNull(profile, profile["vip_info"] as? JsonObject, profile["member_info"] as? JsonObject,
+        profile["vip"] as? JsonObject, data["vip"] as? JsonObject, data)
         .firstNotNullOfOrNull { obj ->
             val explicitType = obj.text("vip_type", "vipType", "vip_level", "vipLevel", "member_type", "memberType")
                 ?.toIntOrNull()?.takeIf { it >= 0 }
-            val explicitFlag = obj["is_vip"].flag()
+            val explicitFlag = obj["is_vip"].flag() ?: obj["vip"].flag()
             when {
                 explicitType != null -> explicitType
                 explicitFlag == true -> qishuiVipStageToType(obj.text("vip_stage", "vipStage")) ?: 1
                 explicitFlag == false -> 0
-                else -> null
+                else -> qishuiVipStageToType(obj.text("vip")) ?: obj.text("vip")?.toIntOrNull()?.takeIf { it in 0..2 }
             }
         }
     return QishuiProfile(generation, id, nickname.orEmpty(), avatar.orEmpty(), vip, verifiedDirectoryId = true)
@@ -1273,17 +1287,25 @@ internal fun parseQishuiCreatedPlaylistId(root: JsonObject): String? {
 internal fun parseQishuiCommerceVip(
     root: JsonObject,
     nowEpochSec: Long = Instant.now().epochSecond,
-): Int? {
+): Int? = parseQishuiCommerceMembership(root, nowEpochSec)?.vipType
+
+internal data class QishuiCommerceMembership(val vipType: Int, val expireTimeMs: Long)
+
+internal fun parseQishuiCommerceMembership(
+    root: JsonObject,
+    nowEpochSec: Long = Instant.now().epochSecond,
+): QishuiCommerceMembership? {
     val data = qishuiPayload(root)
     val membership = (data["membership"] as? JsonObject) ?: (root["membership"] as? JsonObject) ?: return null
     val active = membership["is_membership"]?.flag() ?: return null
-    if (!active) return 0
+    val inactive = QishuiCommerceMembership(0, 0L)
+    if (!active) return inactive
     val expireRaw = membership["expire_time"]?.takeUnless { it === JsonNull }
-    if (expireRaw != null) {
-        val expireSec = (expireRaw as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: return 0
-        if (expireSec < 0L || (expireSec > 0L && expireSec <= nowEpochSec)) return 0
-    }
-    return qishuiVipStageToType(membership.text("membership_type", "membershipType")) ?: 0
+    val seconds = if (expireRaw == null) 0L else
+        (expireRaw as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: return inactive
+    if (seconds < 0L || (seconds > 0L && seconds <= nowEpochSec)) return inactive
+    val type = qishuiVipStageToType(membership.text("membership_type", "membershipType")) ?: return inactive
+    return QishuiCommerceMembership(type, seconds.takeIf { it <= Long.MAX_VALUE / 1000L }?.times(1000L) ?: 0L)
 }
 
 internal fun parseQishuiFeedTracks(root: JsonObject): List<Song> {

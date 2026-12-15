@@ -79,6 +79,9 @@ import com.songguomusic.app.data.remote.RemoteMusicRepository
 import com.songguomusic.app.data.remote.allowsAccountScopedMediaTools
 import com.songguomusic.app.data.remote.usesDedicatedPlaybackAccount
 import com.songguomusic.app.data.remote.DedicatedPlaybackPolicyKey
+import com.songguomusic.app.data.remote.QishuiDedicatedPlaybackPolicyKey
+import com.songguomusic.app.data.remote.QishuiPlaybackAccountRepository
+import com.songguomusic.app.data.remote.playbackCookieFingerprint
 import com.songguomusic.app.data.remote.NeteasePlaybackAccountRepository
 import com.songguomusic.app.data.remote.withoutAccountPlaybackResolution
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -207,6 +210,7 @@ class PlayerController @Inject constructor(
     private val listeningRecords: ListeningRecordRepository,
     private val neteaseAccounts: NeteaseAccountRepository,
     private val dedicatedAccounts: NeteasePlaybackAccountRepository,
+    private val dedicatedQishuiAccounts: QishuiPlaybackAccountRepository,
     private val platformAccounts: PlatformAccountRepository,
     private val musicRepository: MusicRepository,
     private val remoteMusicRepository: RemoteMusicRepository,
@@ -255,6 +259,7 @@ class PlayerController @Inject constructor(
     private var lastManualSeekAtElapsedMs: Long = 0L
     private var lastManualResumeAtElapsedMs: Long = 0L
     private var prewarmOnlineUrlKey: String? = null
+    private var prewarmSource: MusicSource? = null
     private var prewarmOnlineUrlJob: Job? = null
     private var stallWatchStartMs: Long = 0L
     private var stallWatchKey: String = ""
@@ -593,7 +598,9 @@ class PlayerController @Inject constructor(
     private val lazyOnlineQueueRequest get() = primaryPlayback.request
     private var qqVipAdvance: QqVipQueueAdvance? = null
     private var qqPlaybackAccount: PlatformSession? = null
-    private var qishuiLoginActive = false
+    private var primaryQishuiLoggedIn = false
+    private val effectiveQishuiLoginActive get() = effectiveQishuiLoginActive(
+        primaryQishuiLoggedIn, dedicatedQishuiAccounts.isDedicatedPlaybackActive.value)
     private var qqPlaybackAccountObserved = false
     private val qqPlaybackReads = playbackAuthorities.qqReads
     private val qqPlaybackAccountRevision get() = qqPlaybackReads.revision
@@ -602,7 +609,7 @@ class PlayerController @Inject constructor(
     private var pendingQueueResolution: Job? = null
     private var pendingQueueResolutionKey: String? = null
     private var pendingQueueResolutionSharesFlight = false
-    private val pendingQueuePrefetch = mutableMapOf<Job, Pair<String, Boolean>>()
+    private val pendingQueuePrefetch = mutableMapOf<Job, Pair<String, MusicSource>>()
     private var firstOnlineQueuePrefetchUid: String? = null
     private var firstStreamReconnect: Job? = null
     private var suppressPlayNextCheckpoint = false
@@ -764,10 +771,9 @@ class PlayerController @Inject constructor(
         cancelFusion = { cancelFusion(realign = true) },
         forgetFusion = { fusionPreparation.forget() },
         cancelPrefetch = { affected ->
-            cancelPrewarmOnlineUrl()
-            neighborAudioRevision.value++
+            if (prewarmSource in affected) cancelPrewarmOnlineUrl()
             neighborAudioResolutions.values.removeAll { it.owner.source in affected }
-            cancelQueuePrefetch()
+            cancelQueuePrefetch(affected = affected)
         },
     )
 
@@ -785,6 +791,12 @@ class PlayerController @Inject constructor(
         }
         scope.launch {
             dedicatedAccounts.policy.collectPlaybackChanges { affected ->
+                mutableRecentAccountRevision.value++
+                invalidateSourcePlaybackStreams(affected)
+            }
+        }
+        scope.launch {
+            dedicatedQishuiAccounts.policy.collectQishuiPlaybackChanges { affected ->
                 mutableRecentAccountRevision.value++
                 invalidateSourcePlaybackStreams(affected)
             }
@@ -906,10 +918,12 @@ class PlayerController @Inject constructor(
                 platformAccounts.session(source).flowOn(Dispatchers.IO).collect { session ->
                     if (source == MusicSource.QISHUI) {
                         val changed = observedQishui && !sameQishuiPlaybackAccount(previousQishui, session)
-                        qishuiLoginActive = session?.loggedIn == true
+                        primaryQishuiLoggedIn = session?.loggedIn == true
                         previousQishui = session
                         observedQishui = true
-                        if (changed) invalidateSourcePlaybackStreams(setOf(source))
+                        if (changed) playbackInvalidation.primaryQishuiChanged(
+                            dedicatedQishuiAccounts.isDedicatedPlaybackActive.value,
+                        ) { invalidateSourcePlaybackStreams(it) }
                     }
                     if (source == MusicSource.QQ) {
                         val changed = qqPlaybackAccountObserved && !sameQqPlaybackAccount(qqPlaybackAccount, session)
@@ -1540,10 +1554,10 @@ class PlayerController @Inject constructor(
     }
 
     // A waiter for the next selection may share an existing same-song resolution.
-    private fun cancelQueuePrefetch(preserveNeteaseKey: String? = null) {
+    private fun cancelQueuePrefetch(preserveNeteaseKey: String? = null, affected: Set<MusicSource>? = null) {
         val stalePrefetch = pendingQueuePrefetch
-            .filterValues { (key, sharesFlight) ->
-                !sharesFlight || preserveNeteaseKey == null || key != preserveNeteaseKey
+            .filterValues { (key, source) ->
+                (affected == null || source in affected) && key != preserveNeteaseKey
             }
             .keys.toList()
         stalePrefetch.forEach { job -> pendingQueuePrefetch.remove(job); job.cancel() }
@@ -1991,11 +2005,11 @@ class PlayerController @Inject constructor(
                         if (itemUid in conflictingQishuiItemUids || !supportsCancelableQueueResolution(target.source) ||
                             target.source == MusicSource.PLUGIN || target.remoteStreamUrl != null) return@launch
                         // Account-bound Qishui licenses are acquired only for a selected item.
-                        if (target.source == MusicSource.QISHUI && qishuiLoginActive) return@launch
+                        if (target.source == MusicSource.QISHUI && effectiveQishuiLoginActive) return@launch
 
                         val myJob = coroutineContext[Job] ?: prefetchJob
-                        pendingQueuePrefetch[myJob] = target.stableKey to true
-                        val playable = try { remoteMusicRepository.resolvePlayback(target).song }
+                        pendingQueuePrefetch[myJob] = target.stableKey to target.source
+                        val playable = try { remoteMusicRepository.resolveNeighborPlayback(target).song }
                             finally { pendingQueuePrefetch.remove(myJob) } ?: return@launch
                         if (!stillCurrent()) return@launch
                         // The row can move during a read, and another QQ row may have the same stored key.
@@ -2046,6 +2060,7 @@ class PlayerController @Inject constructor(
         prewarmOnlineUrlJob?.cancel()
         prewarmOnlineUrlJob = null
         prewarmOnlineUrlKey = null
+        prewarmSource = null
     }
 
     private fun takeFreshPrewarmedOnlineUrl(itemUid: String?, song: Song): Song? {
@@ -2089,6 +2104,7 @@ class PlayerController @Inject constructor(
         if (prewarmOnlineUrlKey == key && prewarmOnlineUrlJob?.isActive == true) return
         cancelPrewarmOnlineUrl()
         prewarmOnlineUrlKey = key
+        prewarmSource = song.source
         val target = song.restoredQueueMetadata().copy(remoteStreamUrl = null)
         prewarmOnlineUrlJob = scope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -2118,6 +2134,7 @@ class PlayerController @Inject constructor(
                 if (prewarmOnlineUrlJob === coroutineContext[Job]) {
                     prewarmOnlineUrlJob = null
                     prewarmOnlineUrlKey = null
+                    prewarmSource = null
                 }
             }
         }
@@ -4235,7 +4252,7 @@ class PlayerController @Inject constructor(
 
     internal suspend fun prefetchNeighborAudio(song: Song): Boolean = withContext(Dispatchers.Main.immediate) {
         if (!song.canPrefetchNeighborAudio() || changingQualityFor == song.source ||
-            (song.source == MusicSource.QISHUI && qishuiLoginActive)) {
+            (song.source == MusicSource.QISHUI && effectiveQishuiLoginActive)) {
             return@withContext false
         }
         val neighbors = readPlaybackPrefetchNeighbors()
@@ -4279,7 +4296,7 @@ class PlayerController @Inject constructor(
         // Queue streaming URLs carry no credential provenance. Resolve the exact same source under
         // today's account before we store its bytes; the resulting scoped URL is reused on arrival.
         val playable = try {
-            remoteMusicRepository.resolvePlayback(song).song
+            remoteMusicRepository.resolveNeighborPlayback(song).song
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -4447,14 +4464,14 @@ class PlayerController @Inject constructor(
                         session?.vipType?.toString().orEmpty(), session?.loggedIn.toString())
                 }
                 MusicSource.QISHUI -> {
-                    val session = platformAccounts.session(song.source).first()
-                    accountFingerprint(
-                        session?.userId.orEmpty(),
-                        session?.credentialGeneration.orEmpty(),
-                        session?.loggedIn.toString(),
-                        session?.vipKnown.toString(),
-                        session?.vipType?.toString().orEmpty(),
-                    )
+                    val active = dedicatedQishuiAccounts.activeSession()
+                    dedicated = active != null
+                    if (!song.remoteStreamUrl.isNullOrBlank() && song.usesDedicatedPlaybackAccount != dedicated) return null
+                    val primary = if (active == null) platformAccounts.qishuiAuthenticatedSession(requireIdentity = false) else null
+                    qishuiAudioFingerprint(dedicated, active?.profile?.userId ?: primary?.userId,
+                        active?.cookieFingerprint ?: primary?.cookie?.let(::playbackCookieFingerprint),
+                        active?.profile?.vipKnown ?: primary?.vipKnown, active?.profile?.vipType ?: primary?.vipType,
+                        active?.profile?.vipExpireTime, active?.credentialGeneration ?: primary?.credentialGeneration)
                 }
                 else -> return null
             }
@@ -4643,7 +4660,7 @@ class PlayerController @Inject constructor(
     private class FusionPair(
         val player: ExoPlayer, val port: FusionPort,
         val from: String, val to: String, val index: Int, val next: Int, val online: Boolean,
-        val mode: PlayMode, val accountRevision: Long, val attempt: Int, val owners: CrossfadeOwners,
+        val mode: PlayMode, val attempt: Int, val owners: CrossfadeOwners,
     ) {
         var work: Job? = null
         var appended: Song? = null
@@ -4677,7 +4694,6 @@ class PlayerController @Inject constructor(
             queueItemUids.getOrNull(pair.index) == pair.from && queueItemUids.getOrNull(pair.next) == pair.to &&
             audioFadeController.transitionMode == AudioTransitionMode.SMART &&
             _playMode.value == pair.mode && pair.mode != PlayMode.REPEAT_ONE &&
-            (!pair.online || mutableRecentAccountRevision.value == pair.accountRevision) &&
             !_sleepTimerState.value.waitingForTrackEnd
 
     private fun prepareFusion(
@@ -4726,7 +4742,7 @@ class PlayerController @Inject constructor(
         if (p.currentPosition < 1_000L || (online && p.totalBufferedDuration < 8_000L &&
                 p.bufferedPosition < p.duration - 1_000L)) return false
         val pair = FusionPair(p, port, from, to, index, nextIndex, online, _playMode.value,
-            mutableRecentAccountRevision.value, attempt,
+            attempt,
             CrossfadeOwners(playbackAuthorities.owner(current), playbackAuthorities.owner(next)))
         fusionPair = pair
         port.renderedMs = 0L
@@ -5744,6 +5760,12 @@ internal suspend fun Flow<DedicatedPlaybackPolicyKey>.collectPlaybackChanges(inv
     }
 }
 
+internal fun effectiveQishuiLoginActive(primary: Boolean, dedicated: Boolean) = primary || dedicated
+
+internal suspend fun Flow<QishuiDedicatedPlaybackPolicyKey>.collectQishuiPlaybackChanges(
+    invalidate: (Set<MusicSource>) -> Unit,
+) = distinctUntilChanged().drop(1).collect { invalidate(setOf(MusicSource.QISHUI)) }
+
 internal class PlaybackInvalidation(
     private val cache: ScopedPlaybackCache,
     private val primary: PrimaryPlaybackController,
@@ -5754,6 +5776,11 @@ internal class PlaybackInvalidation(
     private val forgetFusion: () -> Unit,
     private val cancelPrefetch: (Set<MusicSource>) -> Unit = {},
 ) {
+    fun primaryQishuiChanged(dedicatedActive: Boolean, replaceStreams: (Set<MusicSource>) -> Unit) {
+        val affected = setOf(MusicSource.QISHUI)
+        if (dedicatedActive) invalidateMediaTools(affected) else replaceStreams(affected)
+    }
+
     fun invalidateMediaTools(affected: Set<MusicSource>) {
         cache.invalidate(affected)
         cancelPrefetch(affected)
@@ -5828,6 +5855,12 @@ private fun neighborAudioKey(song: Song, authority: String): String? {
     )
     return STREAM_AUDIO_CACHE_KEY_PREFIX + fingerprint
 }
+
+internal fun qishuiAudioFingerprint(
+    dedicated: Boolean, userId: String?, cookieFingerprint: String?, vipKnown: Boolean?, vipType: Int?,
+    vipExpireTime: Long?, generation: String?,
+): String = accountFingerprint(if (dedicated) "dedicated" else "primary", userId.orEmpty(),
+    cookieFingerprint.orEmpty(), vipKnown.toString(), vipType.toString(), vipExpireTime.toString(), generation.orEmpty())
 
 internal fun neteaseAudioFingerprint(
     dedicated: Boolean, userId: String, cookie: String, vipType: String, svipActive: String,

@@ -1668,6 +1668,25 @@ class PlatformAccountRepository @Inject internal constructor(
             QishuiLogin(login.encrypted, login.cookie, requireQishuiLogin(login))
         }
 
+    private val qishuiProfileClient by lazy {
+        albumCollectionWriteClient.newBuilder().cookieJar(okhttp3.CookieJar.NO_COOKIES).cache(null).build()
+    }
+
+    /** No main account, WebView or cookie jar is consulted by either request. */
+    internal suspend fun identifyQishuiProfileAndMembership(
+        cookie: String, clientParams: Map<String, String>, previous: QishuiDedicatedSessionProfile? = null,
+    ): QishuiDedicatedSessionProfile? {
+        suspend fun read(request: Request) = qishuiProfileClient.newCall(request).readCancellable { response ->
+            parseQishuiAccountResponse(response.code, if (response.code == 200) response.body.string() else "")
+        }
+        return readQishuiMembership(previous, me = {
+            read(qishuiRequest("/luna/pc/me", mapOf("aid" to "386088"), cookie).get().build())
+        }, commerce = {
+            read(qishuiPostRequest("/luna/pc/commerce/v2/commerce_info", """{"includes":["membership"]}""",
+                cookie, clientParams = clientParams))
+        })
+    }
+
     private suspend fun fetchQishuiCommerceVip(login: QishuiLogin): Int? = try {
         requireQishuiLogin(login)
         val body = buildJsonObject {
@@ -2167,7 +2186,13 @@ class PlatformAccountRepository @Inject internal constructor(
         return if (source == MusicSource.KUGOU) kugouSessionCookie(cookie) else cookie
     }
 
-    suspend fun logout(source: MusicSource): Unit = withMetadataCredentialChange(source) {
+    suspend fun logout(source: MusicSource) {
+        // QR confirmation takes Passport before the account lock. Never invert that order on logout.
+        if (source == MusicSource.QISHUI) qishuiPassport.withLogout { logoutAccount(source) }
+        else logoutAccount(source)
+    }
+
+    private suspend fun logoutAccount(source: MusicSource): Unit = withMetadataCredentialChange(source) {
         val accountId = session(source).first()?.userId.orEmpty()
         dailyPreviewState(source).clear()
         if (source == MusicSource.SPOTIFY) spotify.logout()
@@ -2180,7 +2205,6 @@ class PlatformAccountRepository @Inject internal constructor(
                     it.remove(Keys.KUGOU_CONCEPT)
                 }
             }
-            if (source == MusicSource.QISHUI) qishuiPassport.clearSessionCookies()
         }
         dailyCacheKey(source)?.let { key ->
             context.platformAccountStore.edit { it.remove(key) }
@@ -6167,7 +6191,11 @@ class PlatformAccountRepository @Inject internal constructor(
             ?: "7412345678901234"
         val installId = prefs.getString("install_id", null)?.takeIf { it.matches(Regex("^\\d{15}$")) }
             ?: "741234567890123"
-        return mapOf(
+        return qishuiPcClientParams(deviceId, installId)
+    }
+
+    internal fun qishuiPcClientParams(deviceId: String, installId: String): Map<String, String> =
+        mapOf(
             "ac" to "wifi",
             "aid" to "386088",
             "app_name" to "luna_pc",
@@ -6190,7 +6218,6 @@ class PlatformAccountRepository @Inject internal constructor(
             "version_code" to "30070000",
             "version_name" to "3.7.0",
         )
-    }
 
     private fun qishuiPostRequest(
         path: String,
@@ -6198,10 +6225,11 @@ class PlatformAccountRepository @Inject internal constructor(
         cookie: String,
         extra: Map<String, String> = emptyMap(),
         localUserHeader: String = "0",
+        clientParams: Map<String, String> = qishuiPcClientParams(),
     ): Request {
         val bytes = jsonBody.toByteArray(Charsets.UTF_8)
         val params = sortedMapOf<String, String>().apply {
-            putAll(qishuiPcClientParams())
+            putAll(clientParams)
             putAll(extra)
         }
         val stub = MessageDigest.getInstance("MD5").digest(bytes)

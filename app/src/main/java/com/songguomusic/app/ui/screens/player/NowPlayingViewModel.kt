@@ -19,6 +19,7 @@ import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.prefs.EmilyVisualSettings
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.NeteasePlaybackAccountRepository
+import com.songguomusic.app.data.remote.QishuiPlaybackAccountRepository
 import com.songguomusic.app.data.remote.NeteaseCommentPage
 import com.songguomusic.app.data.remote.NeteaseCommentReply
 import com.songguomusic.app.data.remote.NeteaseCommentSort
@@ -110,6 +111,7 @@ class NowPlayingViewModel @Inject constructor(
     private val playlistRepository: PlaylistRepository,
     private val neteaseAccountRepository: NeteaseAccountRepository,
     private val neteasePlaybackAccountRepository: NeteasePlaybackAccountRepository,
+    private val qishuiPlaybackAccountRepository: QishuiPlaybackAccountRepository,
     private val platformAccountRepository: PlatformAccountRepository,
     private val musicPlugins: MusicPluginRepository,
     private val settingsRepository: SettingsRepository,
@@ -233,6 +235,7 @@ class NowPlayingViewModel @Inject constructor(
             kotlinx.coroutines.delay(1_800L)
             runCatching { neteaseAccountRepository.refreshSvipStatus() }
             runCatching { neteasePlaybackAccountRepository.refreshSessionAndSvip() }
+            runCatching { qishuiPlaybackAccountRepository.refreshSessionAndVip() }
         }
     }
 

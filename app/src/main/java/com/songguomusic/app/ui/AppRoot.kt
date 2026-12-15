@@ -165,6 +165,7 @@ import com.songguomusic.app.ui.screens.catalog.CatalogRoutes
 import com.songguomusic.app.ui.screens.catalog.CatalogArtistScreen
 import com.songguomusic.app.ui.screens.catalog.CatalogAlbumScreen
 import com.songguomusic.app.ui.screens.settings.AppStatementViewModel
+import com.songguomusic.app.ui.screens.settings.DedicatedDebugAction
 import com.songguomusic.app.ui.screens.settings.FirstLaunchStatementDialog
 import com.songguomusic.app.ui.screens.settings.SettingsCategory
 import com.songguomusic.app.ui.screens.settings.SettingsScreen
@@ -394,6 +395,8 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
     var debugSettingsCategory by remember { mutableStateOf<SettingsCategory?>(null) }
     var debugSettingsCategoryToken by remember { mutableStateOf(0) }
     var debugOpenDedicatedLoginToken by remember { mutableStateOf(0) }
+    var debugDedicatedAction by remember { mutableStateOf<DedicatedDebugAction?>(null) }
+    var debugDedicatedActionToken by remember { mutableStateOf(0) }
     val navController = rememberNavController()
     val queueBackDispatcherOwner = checkNotNull(androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current)
     val queueNavigationEventDispatcherOwner = checkNotNull(
@@ -1764,6 +1767,33 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                     kotlinx.coroutines.delay(350L)
                                     debugOpenDedicatedLoginToken++
                                 }
+                                "settings_dedicated_qishui_login" -> {
+                                    navController.popBackStack(Routes.ROOT, inclusive = false)
+                                    topLevelPagerState.requestScrollToPage(SongChromeDestination.Settings.ordinal)
+                                    debugSettingsCategory = SettingsCategory.DEDICATED_SOURCE_DOWNLOAD
+                                    debugSettingsCategoryToken++
+                                    kotlinx.coroutines.delay(350L)
+                                    debugDedicatedAction = DedicatedDebugAction.LOGIN_QISHUI
+                                    debugDedicatedActionToken++
+                                }
+                                "settings_dedicated_manage_demo" -> {
+                                    navController.popBackStack(Routes.ROOT, inclusive = false)
+                                    topLevelPagerState.requestScrollToPage(SongChromeDestination.Settings.ordinal)
+                                    debugSettingsCategory = SettingsCategory.DEDICATED_SOURCE_DOWNLOAD
+                                    debugSettingsCategoryToken++
+                                    kotlinx.coroutines.delay(350L)
+                                    debugDedicatedAction = DedicatedDebugAction.MANAGE_DEMO_QISHUI
+                                    debugDedicatedActionToken++
+                                }
+                                "settings_dedicated_netease_manage_demo" -> {
+                                    navController.popBackStack(Routes.ROOT, inclusive = false)
+                                    topLevelPagerState.requestScrollToPage(SongChromeDestination.Settings.ordinal)
+                                    debugSettingsCategory = SettingsCategory.DEDICATED_SOURCE_DOWNLOAD
+                                    debugSettingsCategoryToken++
+                                    kotlinx.coroutines.delay(350L)
+                                    debugDedicatedAction = DedicatedDebugAction.MANAGE_DEMO_NETEASE
+                                    debugDedicatedActionToken++
+                                }
                                 "download_sheet_demo" -> {
                                     downloadFlowViewModel.requestDownload(
                                         listOf(
@@ -2504,6 +2534,8 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                     debugOpenCategory = if (com.songguomusic.app.BuildConfig.DEBUG) debugSettingsCategory else null,
                                     debugOpenCategoryToken = if (com.songguomusic.app.BuildConfig.DEBUG) debugSettingsCategoryToken else 0,
                                     debugOpenDedicatedLoginToken = if (com.songguomusic.app.BuildConfig.DEBUG) debugOpenDedicatedLoginToken else 0,
+                                    debugDedicatedAction = if (com.songguomusic.app.BuildConfig.DEBUG) debugDedicatedAction else null,
+                                    debugDedicatedActionToken = if (com.songguomusic.app.BuildConfig.DEBUG) debugDedicatedActionToken else 0,
                                     onDismiss = { showTopLevelPage(SongChromeDestination.Home.ordinal) },
                                 )
 

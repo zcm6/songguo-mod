@@ -92,11 +92,13 @@ internal class PlaybackRequestCoordinator<K : Any, V : Any>(private val capacity
         load: suspend (S) -> V,
         scopeChanged: () -> V,
         maxAttempts: Int = 3,
+        allowed: (S) -> Boolean = { true },
     ): V {
         require(maxAttempts in 1..3)
         repeat(maxAttempts) {
             coroutineContext.ensureActive()
             val snapshot = capture()
+            if (!allowed(snapshot)) return scopeChanged()
             val key = keyOf(snapshot)
             val value = execute(key) { load(snapshot) }
             coroutineContext.ensureActive()
