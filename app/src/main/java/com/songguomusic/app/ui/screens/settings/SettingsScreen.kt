@@ -1103,6 +1103,14 @@ internal fun PlaybackSettingSwitch(
             interactionSource = interaction,
             settingsStyle = true,
             onDragToggle = toggleWithFeedback,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color(0xFFFFFCF7),
+                checkedTrackColor = palette.accent,
+                checkedBorderColor = palette.todayOutline,
+                uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .74f),
+                uncheckedTrackColor = palette.comparisonTrack,
+                uncheckedBorderColor = palette.accentMuted.copy(alpha = .72f),
+            ),
         )
     }
 }

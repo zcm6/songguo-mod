@@ -370,7 +370,7 @@ private fun PluginManagerRow(plugin: InstalledMusicPlugin, busy: Boolean, onOpen
             if (plugin.error != null) Text(plugin.error.orEmpty(), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        GlassSwitch(checked = plugin.enabled, onCheckedChange = onEnabled, enabled = !busy, settingsStyle = true,
+        GlassSwitch(checked = plugin.enabled, onCheckedChange = onEnabled, enabled = !busy, settingsStyle = true, steadyThumb = true,
             modifier = Modifier.testTag("plugin_enable_${plugin.manifest.id}"))
     }
 }
