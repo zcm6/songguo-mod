@@ -241,6 +241,16 @@ internal class SharedAudioFocusManager(
         }
     }
 
+    @androidx.media3.common.util.UnstableApi
+    fun handleDelayedFocus(active: Player, fade: PlaybackAudioFadeController, handler: PlaybackInterruptionHandler?) {
+        // DELAYED runs inside acquireFocus. Retire the old pause before checking the new Play intent.
+        if (fade.isFadingOutToPause) fade.cancelAll(active, restoreVolume = false)
+        handler?.onDelayedFocus()
+        if (fade.isOverlapPrimary(active)) fade.cancelAll(active, restoreVolume = true)
+        active.pause()
+        if (handler?.isWatching != true) cancelPendingResume()
+    }
+
     fun describeState(): String =
         "hasFocus=${state.hasFocus} transient=${state.transientlyPaused} duck=${state.duckScale} concurrent=$allowConcurrentPlayback"
 

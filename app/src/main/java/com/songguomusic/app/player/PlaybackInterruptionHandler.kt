@@ -136,7 +136,7 @@ internal fun shouldContinueInterruptionWatch(
 
 @UnstableApi
 internal class PlaybackInterruptionHandler(
-    private val context: Context,
+    private val audio: InterruptionAudio,
     private val player: ExoPlayer,
     private val scope: CoroutineScope,
     initialSettings: PlaybackInterruptionSettings,
@@ -144,20 +144,14 @@ internal class PlaybackInterruptionHandler(
     private val onFocusInterrupted: () -> Unit = {},
     private val shouldIgnoreFocusLoss: () -> Boolean = { false },
     private val isRecoveryInFlight: () -> Boolean = { false },
-    private val isDelayedFocusPending: () -> Boolean = { false },
+    private val focus: SharedAudioFocusManager,
     private val currentTrackKey: () -> String? = { null },
     private val resume: (stillAuthorized: () -> Boolean) -> Unit,
 ) : Player.Listener {
-    private val audioManager = context.getSystemService(AudioManager::class.java)
-    private val mainHandler = HandlerCompat.createAsync(Looper.getMainLooper())
     private val gate = InterruptionResumeGate()
     private var settings = initialSettings
     private var watch: Job? = null
     private var watchWakeups: Channel<Unit>? = null
-    private var receiverRegistered = false
-    private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
-    private var deviceCallback: AudioDeviceCallback? = null
-    private var modeListener: Any? = null
     private val session = InterruptionResumeSession()
     private var recoveringInternally = false
     private var recoveryAttemptActive = false
@@ -173,12 +167,6 @@ internal class PlaybackInterruptionHandler(
             watchWakeups?.trySend(Unit)
         }
     }
-    private val noisyReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) cancelResume()
-        }
-    }
-
     init { player.addListener(this) }
 
     fun updateSettings(value: PlaybackInterruptionSettings) {
@@ -207,7 +195,7 @@ internal class PlaybackInterruptionHandler(
     }
 
     fun onExternalFocusLoss(transient: Boolean) {
-        Log.i("SongInterruption", "externalFocusLoss transient=$transient ignoring=${shouldIgnoreFocusLoss()}")
+        audio.log("externalFocusLoss transient=$transient ignoring=${shouldIgnoreFocusLoss()}")
         if (shouldIgnoreFocusLoss()) {
             cancelResume()
             return
@@ -233,7 +221,7 @@ internal class PlaybackInterruptionHandler(
     }
 
     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-        Log.i("SongInterruption", "ready=$playWhenReady reason=$reason suppression=${player.playbackSuppressionReason}")
+        audio.log("ready=$playWhenReady reason=$reason suppression=${player.playbackSuppressionReason}")
         if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
             cancelResume()
             return
@@ -272,91 +260,42 @@ internal class PlaybackInterruptionHandler(
     private fun isTransientlySuppressed() =
         player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
 
-    private fun hasExternalAudioOutput(): Boolean = runCatching {
-        audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            .any { isExternalPlaybackDeviceType(it.type) }
-    }.getOrDefault(false)
-
     private fun canResume(permit: InterruptionResumeAuthorization): Boolean =
         settings.resumeAfterInterruption && !settings.allowConcurrentPlayback &&
-            session.canResume(permit, activeTrackId(), SystemClock.elapsedRealtime(),
-                shouldIgnoreFocusLoss(), ::hasExternalAudioOutput)
-
-    private fun isAudioBusy(elapsedSinceInterruptMs: Long): Pair<Boolean, Boolean> {
-        val communicationActive = audioManager.mode != AudioManager.MODE_NORMAL
-        // Non-music interrupting streams (calls, alarms, ringtones, assistants) may not route on
-        // STREAM_MUSIC, so inspect activePlaybackConfigurations specifically for them.
-        val nonMusicConfigActive = runCatching {
-            audioManager.activePlaybackConfigurations.any(::isNonMusicInterruptingAudioConfig)
-        }.getOrDefault(false)
-        // For USAGE_MEDIA / USAGE_GAME (which always route on STREAM_MUSIC), use real-time
-        // AudioFlinger `isMusicActive` so stale PAUSED/IDLE AudioTracks kept open by video/social
-        // apps (or our own suppressed ExoPlayer) never block recovery until the user switches apps.
-        val musicActive = elapsedSinceInterruptMs >= InterruptionResumeGate.OWN_AUDIO_DRAIN_MS &&
-            !player.isPlaying && runCatching { audioManager.isMusicActive }.getOrDefault(false)
-        return (nonMusicConfigActive || musicActive) to communicationActive
-    }
+            session.canResume(permit, activeTrackId(), audio.nowMs(),
+                shouldIgnoreFocusLoss(), audio::hasExternalAudioOutput)
 
     private fun watchInterruption(transient: Boolean, previous: InterruptionResumeAuthorization? = null) {
         if (isWatching) {
-            gate.onAdditionalFocusLoss(SystemClock.elapsedRealtime(), transient)
+            gate.onAdditionalFocusLoss(audio.nowMs(), transient)
             nudgeWatcher()
             return
         }
         val id = activeTrackId() ?: return
-        val nowMs = SystemClock.elapsedRealtime()
+        val nowMs = audio.nowMs()
         val watchStartMs = previous?.startedAtMs ?: nowMs
-        val permit = session.begin(id, watchStartMs, previous?.requiresExternalOutput == true || hasExternalAudioOutput())
+        val permit = session.begin(id, watchStartMs, previous?.requiresExternalOutput == true || audio.hasExternalAudioOutput())
         val request = permit.generation
         gate.arm(id, nowMs, transient = transient)
         onPendingChanged(true)
-        receiverRegistered = runCatching {
-            ContextCompat.registerReceiver(context, noisyReceiver,
-                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_NOT_EXPORTED)
-        }.isSuccess
-
         val changes = Channel<Unit>(Channel.CONFLATED)
         watchWakeups = changes
-        val callback = object : AudioManager.AudioPlaybackCallback() {
-            override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
-                if (request == generation) changes.trySend(Unit)
-            }
-        }
-        playbackCallback = callback
-        runCatching { audioManager.registerAudioPlaybackCallback(callback, mainHandler) }
-
-        // Guard against headphone/BT unplug while already paused in a phone call (where Android
-        // often skips ACTION_AUDIO_BECOMING_NOISY because our stream wasn't actively outputting).
-        val devCb = object : AudioDeviceCallback() {
-            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
-                if (request != generation) return
-                if (permit.requiresExternalOutput &&
-                    removedDevices.any { it.isSink && isExternalPlaybackDeviceType(it.type) }
-                ) {
-                    Log.i("SongInterruption", "external output disconnected during interruption; cancelling auto-resume")
+        audio.observe(
+            wake = { if (request == generation) changes.trySend(Unit) },
+            unplug = {
+                if (request == generation && permit.requiresExternalOutput) {
+                    audio.log("external output disconnected during interruption; cancelling auto-resume")
                     cancelResume()
                 }
-            }
-        }
-        deviceCallback = devCb
-        runCatching { audioManager.registerAudioDeviceCallback(devCb, mainHandler) }
-
-        if (Build.VERSION.SDK_INT >= 31) {
-            val listener = AudioManager.OnModeChangedListener {
-                if (request == generation) changes.trySend(Unit)
-            }
-            modeListener = listener
-            runCatching {
-                audioManager.addOnModeChangedListener(ContextCompat.getMainExecutor(context), listener)
-            }
-        }
-
+            },
+            noisy = { if (request == generation) cancelResume() },
+        )
         watch = scope.launch {
             try {
                 var lastActivity: Pair<Boolean, Boolean>? = null
                 var retryCount = 0
                 while (gate.pending && request == generation) {
-                    val now = SystemClock.elapsedRealtime()
+                    val now = audio.nowMs()
                     val remaining = InterruptionResumeAuthorization.MAX_WATCH_MS - (now - watchStartMs)
                     if (remaining <= 0) break
                     val pollMs = when {
@@ -375,10 +314,10 @@ internal class PlaybackInterruptionHandler(
                         )
                     ) break
 
-                    val sampleNow = SystemClock.elapsedRealtime()
-                    val activity = isAudioBusy(sampleNow - watchStartMs)
+                    val sampleNow = audio.nowMs()
+                    val activity = audio.activity(sampleNow - watchStartMs, player.isPlaying)
                     if (activity != lastActivity) {
-                        Log.i("SongInterruption", "activeAudio=${activity.first} communication=${activity.second} transient=$transient")
+                        audio.log("activeAudio=${activity.first} communication=${activity.second} transient=$transient")
                         lastActivity = activity
                     }
                     // Real ongoing interrupting audio resets quiet-failure retries so a long call or
@@ -386,13 +325,13 @@ internal class PlaybackInterruptionHandler(
                     if (activity.first || activity.second) {
                         retryCount = 0
                     }
-                    if (isDelayedFocusPending()) continue
+                    if (focus.isDelayedFocusPending) continue
                     val gained = focusGranted && !activity.first && !activity.second
                     if (gained || gate.sample(liveTrackId, sampleNow, activity.first, activity.second)) {
                         focusGranted = false
                         gate.cancel()
                         if (!canResume(permit)) break
-                        Log.i("SongInterruption", "quiet recovery attempt=${retryCount + 1} transient=${isTransientlySuppressed()}")
+                        audio.log("quiet recovery attempt=${retryCount + 1} transient=${isTransientlySuppressed()}")
                         focusReStolenDuringVerify = false
                         recoveryAttemptActive = true
                         recoveringInternally = true
@@ -416,9 +355,9 @@ internal class PlaybackInterruptionHandler(
                             (player.playWhenReady && !isTransientlySuppressed() &&
                                 player.playbackState == Player.STATE_BUFFERING))
                         if (recovered) break
-                        val delayedByOs = isDelayedFocusPending()
+                        val delayedByOs = focus.isDelayedFocusPending
                         if (!delayedByOs && !focusReStolenDuringVerify && retryCount >= RECOVERY_RETRY_DELAYS_MS.size) {
-                            Log.i("SongInterruption", "recovery did not stick after ${retryCount + 1} quiet attempts")
+                            audio.log("recovery did not stick after ${retryCount + 1} quiet attempts")
                             break
                         }
                         val retryWaitMs = when {
@@ -429,9 +368,9 @@ internal class PlaybackInterruptionHandler(
                         if (!delayedByOs) retryCount++
                         val retryId = permit.mediaId
                         val rearmTransient = !focusReStolenDuringVerify && delayedByOs
-                        gate.arm(retryId, SystemClock.elapsedRealtime() - InterruptionResumeGate.OWN_AUDIO_DRAIN_MS, transient = rearmTransient)
+                        gate.arm(retryId, audio.nowMs() - InterruptionResumeGate.OWN_AUDIO_DRAIN_MS, transient = rearmTransient)
                         gate.rearmAfterRetry(
-                            SystemClock.elapsedRealtime(),
+                            audio.nowMs(),
                             transient = rearmTransient,
                             heardMedia = !delayedByOs,
                         )
@@ -496,21 +435,11 @@ internal class PlaybackInterruptionHandler(
         focusGranted = false
         if (!isWatching) return
         session.cancel()
-        if (!replacing) onPendingChanged(false)
-        playbackCallback?.let { runCatching { audioManager.unregisterAudioPlaybackCallback(it) } }
-        playbackCallback = null
-        deviceCallback?.let { runCatching { audioManager.unregisterAudioDeviceCallback(it) } }
-        deviceCallback = null
-        if (Build.VERSION.SDK_INT >= 31) {
-            (modeListener as? AudioManager.OnModeChangedListener)?.let { listener ->
-                runCatching { audioManager.removeOnModeChangedListener(listener) }
-            }
+        if (!replacing) {
+            focus.cancelPendingResume()
+            onPendingChanged(false)
         }
-        modeListener = null
-        if (receiverRegistered) {
-            runCatching { context.unregisterReceiver(noisyReceiver) }
-            receiverRegistered = false
-        }
+        audio.stopObserving()
     }
 
     fun release() { cancelResume(); player.removeListener(this) }
@@ -554,7 +483,112 @@ internal class PlaybackInterruptionHandler(
                 else -> false
             }
 
-        private fun isNonMusicInterruptingAudioConfig(config: AudioPlaybackConfiguration): Boolean =
+        internal fun isNonMusicInterruptingAudioConfig(config: AudioPlaybackConfiguration): Boolean =
             isNonMusicInterruptingAudioUsage(config.audioAttributes.usage)
+    }
+}
+
+internal interface InterruptionAudio {
+    fun nowMs(): Long
+    fun log(message: String)
+    fun hasExternalAudioOutput(): Boolean
+    fun activity(elapsedMs: Long, playing: Boolean): Pair<Boolean, Boolean>
+    fun observe(wake: () -> Unit, unplug: () -> Unit, noisy: () -> Unit)
+    fun stopObserving()
+}
+
+@UnstableApi
+internal class AndroidInterruptionAudio(private val context: Context) : InterruptionAudio {
+    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private val mainHandler = HandlerCompat.createAsync(Looper.getMainLooper())
+    private var receiverRegistered = false
+    private var playbackCallback: AudioManager.AudioPlaybackCallback? = null
+    private var deviceCallback: AudioDeviceCallback? = null
+    private var modeListener: Any? = null
+
+    override fun nowMs() = SystemClock.elapsedRealtime()
+    override fun log(message: String) { Log.i("SongInterruption", message) }
+
+    override fun hasExternalAudioOutput(): Boolean = runCatching {
+        audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .any { isExternalPlaybackDeviceType(it.type) }
+    }.getOrDefault(false)
+
+    override fun activity(elapsedMs: Long, playing: Boolean): Pair<Boolean, Boolean> {
+        val communicationActive = audioManager.mode != AudioManager.MODE_NORMAL
+        // Non-music interrupting streams (calls, alarms, ringtones, assistants) may not route on
+        // STREAM_MUSIC, so inspect activePlaybackConfigurations specifically for them.
+        val nonMusicConfigActive = runCatching {
+            audioManager.activePlaybackConfigurations.any(PlaybackInterruptionHandler::isNonMusicInterruptingAudioConfig)
+        }.getOrDefault(false)
+        // For USAGE_MEDIA / USAGE_GAME (which always route on STREAM_MUSIC), use real-time
+        // AudioFlinger `isMusicActive` so stale PAUSED/IDLE AudioTracks kept open by video/social
+        // apps (or our own suppressed ExoPlayer) never block recovery until the user switches apps.
+        val musicActive = elapsedMs >= InterruptionResumeGate.OWN_AUDIO_DRAIN_MS &&
+            !playing && runCatching { audioManager.isMusicActive }.getOrDefault(false)
+        return (nonMusicConfigActive || musicActive) to communicationActive
+    }
+
+    private var noisyReceiver: BroadcastReceiver? = null
+
+    override fun observe(wake: () -> Unit, unplug: () -> Unit, noisy: () -> Unit) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) noisy()
+            }
+        }
+        noisyReceiver = receiver
+        receiverRegistered = runCatching {
+            ContextCompat.registerReceiver(context, receiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_NOT_EXPORTED)
+        }.isSuccess
+
+        val callback = object : AudioManager.AudioPlaybackCallback() {
+            override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
+                wake()
+            }
+        }
+        playbackCallback = callback
+        runCatching { audioManager.registerAudioPlaybackCallback(callback, mainHandler) }
+
+        // Guard against headphone/BT unplug while already paused in a phone call (where Android
+        // often skips ACTION_AUDIO_BECOMING_NOISY because our stream wasn't actively outputting).
+        val devCb = object : AudioDeviceCallback() {
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                if (removedDevices.any { it.isSink && isExternalPlaybackDeviceType(it.type) }) {
+                    unplug()
+                }
+            }
+        }
+        deviceCallback = devCb
+        runCatching { audioManager.registerAudioDeviceCallback(devCb, mainHandler) }
+
+        if (Build.VERSION.SDK_INT >= 31) {
+            val listener = AudioManager.OnModeChangedListener {
+                wake()
+            }
+            modeListener = listener
+            runCatching {
+                audioManager.addOnModeChangedListener(ContextCompat.getMainExecutor(context), listener)
+            }
+        }
+    }
+
+    override fun stopObserving() {
+        playbackCallback?.let { runCatching { audioManager.unregisterAudioPlaybackCallback(it) } }
+        playbackCallback = null
+        deviceCallback?.let { runCatching { audioManager.unregisterAudioDeviceCallback(it) } }
+        deviceCallback = null
+        if (Build.VERSION.SDK_INT >= 31) {
+            (modeListener as? AudioManager.OnModeChangedListener)?.let { listener ->
+                runCatching { audioManager.removeOnModeChangedListener(listener) }
+            }
+        }
+        modeListener = null
+        if (receiverRegistered) {
+            runCatching { context.unregisterReceiver(noisyReceiver) }
+            receiverRegistered = false
+        }
+        noisyReceiver = null
     }
 }

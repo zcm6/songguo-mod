@@ -83,6 +83,34 @@ internal class PrimaryPlaybackController(
     fun matches(selected: Song?, queueItemUid: Long?): Boolean =
         selected != null && queueItemUid != null && installed() == identity(selected, queueItemUid)
 
+    fun manualFadeOwners(selected: Song?, uid: Long?, target: Song, removedUid: Long?): CrossfadeOwners? {
+        // Removal advances the queue first. Only the exact removed occurrence may supply its tail.
+        val outgoing = installed() ?: return null
+        val expectedUid = removedUid ?: uid ?: return null
+        if (selected == null || outgoing != identity(selected, expectedUid)) return null
+        return CrossfadeOwners(outgoing.owner, authorities.owner(target))
+    }
+
+    fun fadeOutgoing(active: Player, fade: PlaybackAudioFadeController, generation: Long) {
+        val outgoing = installed()
+        fade.fadeOutOutgoingAsync(active, AUDIO_FADE_MANUAL_SWITCH_OUT_MS) {
+            // A replacement installs a fresh tag, even for another occurrence of the same song.
+            if (generation == request && player() === active && installed() === outgoing && active.mediaItemCount > 0) {
+                detach()
+                releaseFailedFocusIfIdle()
+            }
+        }
+    }
+
+    fun finishQueueResolution(generation: Long, mediaInstalled: Boolean, target: Song, uid: Long) {
+        if (generation != request) return
+        finishStart(generation)
+        if (mediaInstalled) return
+        // A terminal failure may beat (or interrupt) the outgoing ramp. Never leave its timeline live.
+        if ((player()?.mediaItemCount ?: 0) > 0 && !matches(target, uid)) detach()
+        resolutionFailed(generation)
+    }
+
     fun refreshPosition(
         active: Player, selected: Song, queueItemUid: Long?, shownMs: Long, overrideMs: Long?,
     ): Long {

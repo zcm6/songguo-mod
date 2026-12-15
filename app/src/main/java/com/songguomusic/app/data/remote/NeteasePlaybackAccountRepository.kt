@@ -32,8 +32,11 @@ internal data class DedicatedPlaybackPolicyKey(
     val enabled: Boolean,
     val userId: Long?,
     val cookieFingerprint: String?,
-    val svipActive: Boolean?,
+    val vipType: Int?,
+    private val svipKnown: Boolean?,
+    private val rawSvipActive: Boolean?,
 ) {
+    val svipActive: Boolean? get() = rawSvipActive.takeIf { svipKnown == true }
     val hasActiveDedicatedAccount: Boolean get() = enabled && userId != null && cookieFingerprint != null
 
     companion object {
@@ -43,11 +46,19 @@ internal data class DedicatedPlaybackPolicyKey(
                 enabled = enabled,
                 userId = active?.profile?.userId,
                 cookieFingerprint = active?.cookie?.let(::sha256Hex),
-                svipActive = active?.knownSvip(),
+                vipType = active?.profile?.vipType,
+                svipKnown = active?.profile?.svipKnown,
+                rawSvipActive = active?.profile?.svipActive,
             )
         }
     }
 }
+
+internal fun dedicatedPlaybackPolicy(
+    enabled: Flow<Boolean>, sessions: Flow<NeteaseSession?>,
+): Flow<DedicatedPlaybackPolicyKey> = combine(enabled, sessions) { active, session ->
+    DedicatedPlaybackPolicyKey.from(active, session)
+}.distinctUntilChanged()
 
 internal suspend fun resolveDedicatedRefreshOutcome(
     current: NeteaseSession?,
@@ -119,9 +130,7 @@ class NeteasePlaybackAccountRepository @Inject constructor(
     val session = observed.map { it.session }.stateIn(scope, SharingStarted.Eagerly, null)
     val status = observed.map { it.status }.stateIn(scope, SharingStarted.Eagerly, DedicatedPlaybackAccountStatus.UNCONFIGURED)
     val svipActive = observed.map { it.session?.knownSvip() }.stateIn(scope, SharingStarted.Eagerly, null)
-    internal val policy: Flow<DedicatedPlaybackPolicyKey> = combine(settings.privatePlaybackAccountEnabled, observed) { enabled, stored ->
-        DedicatedPlaybackPolicyKey.from(enabled, stored.session)
-    }.distinctUntilChanged()
+    internal val policy = dedicatedPlaybackPolicy(settings.privatePlaybackAccountEnabled, observed.map { it.session })
     val isDedicatedPlaybackActive = policy.map { it.hasActiveDedicatedAccount }.stateIn(scope, SharingStarted.Eagerly, false)
     val effectiveNeteaseSvipActive = combine(policy, primary.svipActive) { key, main ->
         if (!key.hasActiveDedicatedAccount) main else key.svipActive
