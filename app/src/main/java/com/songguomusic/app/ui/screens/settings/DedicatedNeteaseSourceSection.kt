@@ -137,6 +137,7 @@ import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -267,16 +268,31 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
 
     private var qrPollingJob: Job? = null
     private var qishuiQrPollingJob: Job? = null
+    private var cookieImportJob: Job? = null
+    private var cookieImportScopeGeneration: Long = 0L
+    private var cookieImportAttemptGeneration: Long = 0L
 
     fun setEnabled(value: Boolean) {
         viewModelScope.launch {
-            settingsRepository.setPrivatePlaybackAccountEnabled(value)
+            try {
+                settingsRepository.setPrivatePlaybackAccountEnabled(value)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                AppNoticeCenter.post("切换开关失败，请稍后重试", failure = true)
+            }
         }
     }
 
     fun setQishuiEnabled(value: Boolean) {
         viewModelScope.launch {
-            settingsRepository.setQishuiDedicatedPlaybackAccountEnabled(value)
+            try {
+                settingsRepository.setQishuiDedicatedPlaybackAccountEnabled(value)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                AppNoticeCenter.post("切换开关失败，请稍后重试", failure = true)
+            }
         }
     }
 
@@ -349,6 +365,9 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
             }
             val ticket = try {
                 qishuiPlaybackAccountRepository.createQrTicket()
+            } catch (_: TimeoutCancellationException) {
+                stopAttempt("汽水二维码生成超时，请点击刷新重试")
+                return@launch
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -367,6 +386,8 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
                 delay(nextPollDelay)
                 val result = try {
                     qishuiPlaybackAccountRepository.checkQrLogin(ticket)
+                } catch (_: TimeoutCancellationException) {
+                    PlatformQrLoginResult.Failed("汽水登录请求超时，请点击刷新重试", retryable = false)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -426,32 +447,49 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
         _cookieError.value = null
     }
 
+    fun resetCookieImportScope() {
+        cookieImportScopeGeneration++
+        cookieImportJob?.cancel()
+        cookieImportJob = null
+        _importingCookie.value = false
+        _cookieError.value = null
+    }
+
     fun importCookie(source: MusicSource, rawCookie: String, onSuccess: () -> Unit) {
         if (_importingCookie.value) return
+        val scopeGeneration = cookieImportScopeGeneration
+        val attemptGeneration = ++cookieImportAttemptGeneration
         _importingCookie.value = true
         _cookieError.value = null
-        viewModelScope.launch {
+        cookieImportJob = viewModelScope.launch {
+            fun isCurrentImport(): Boolean =
+                cookieImportScopeGeneration == scopeGeneration &&
+                    cookieImportAttemptGeneration == attemptGeneration
             try {
                 when (source) {
                     MusicSource.QISHUI -> {
                         qishuiPlaybackAccountRepository.importCookie(rawCookie)
                             .onSuccess { session ->
+                                if (!isCurrentImport()) return@onSuccess
                                 val nick = session.profile.nickname.ifBlank { "汽水音乐" }
                                 AppNoticeCenter.post("已绑定专属汽水音源：$nick")
                                 onSuccess()
                             }
                             .onFailure { error ->
+                                if (!isCurrentImport()) return@onFailure
                                 _cookieError.value = error.message ?: "汽水音乐凭据无效或账号服务暂不可用"
                             }
                     }
                     else -> {
                         playbackAccountRepository.importCookie(rawCookie)
                             .onSuccess { profile ->
+                                if (!isCurrentImport()) return@onSuccess
                                 val nick = profile.nickname.ifBlank { "网易云音乐" }
                                 AppNoticeCenter.post("已绑定专属音源：$nick")
                                 onSuccess()
                             }
                             .onFailure { error ->
+                                if (!isCurrentImport()) return@onFailure
                                 _cookieError.value = error.message ?: "网易云凭据无效或账号服务暂不可用"
                             }
                     }
@@ -459,7 +497,10 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } finally {
-                _importingCookie.value = false
+                if (isCurrentImport()) {
+                    _importingCookie.value = false
+                    cookieImportJob = null
+                }
             }
         }
     }
@@ -489,12 +530,18 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
 
     fun clearSession(source: MusicSource) {
         viewModelScope.launch {
-            if (source == MusicSource.QISHUI) {
-                qishuiPlaybackAccountRepository.clearSession()
-                AppNoticeCenter.post("已退出专属汽水音源账号")
-            } else {
-                playbackAccountRepository.clearSession()
-                AppNoticeCenter.post("已退出专属网易云音源账号")
+            try {
+                if (source == MusicSource.QISHUI) {
+                    qishuiPlaybackAccountRepository.clearSession()
+                    AppNoticeCenter.post("已退出专属汽水音源账号")
+                } else {
+                    playbackAccountRepository.clearSession()
+                    AppNoticeCenter.post("已退出专属网易云音源账号")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                AppNoticeCenter.post("退出专属账号失败，请稍后重试", failure = true)
             }
         }
     }
@@ -517,6 +564,7 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
     override fun onCleared() {
         cancelQrLogin()
         cancelQishuiQrLogin()
+        resetCookieImportScope()
         super.onCleared()
     }
 }
@@ -589,6 +637,7 @@ internal fun rememberPlaybackSourceAndDownloadSections(
         if (!showDialogs) {
             viewModel.cancelQrLogin()
             viewModel.cancelQishuiQrLogin()
+            viewModel.resetCookieImportScope()
         }
     }
 
@@ -747,8 +796,10 @@ internal fun rememberPlaybackSourceAndDownloadSections(
                     onDismiss = {
                         viewModel.cancelQrLogin()
                         viewModel.cancelQishuiQrLogin()
-                        viewModel.clearCookieError()
-                        loginDialogSource = null
+                        viewModel.resetCookieImportScope()
+                        if (loginDialogSource == activeLoginSource) {
+                            loginDialogSource = null
+                        }
                     },
                 )
             }
@@ -1642,6 +1693,7 @@ private fun DedicatedSourceLoginDialog(
 
     LaunchedEffect(source, activeTab) {
         if (activeTab == DedicatedLoginTab.QR) {
+            viewModel.resetCookieImportScope()
             startQrForSource()
         } else {
             viewModel.cancelQrLogin()
@@ -1649,11 +1701,12 @@ private fun DedicatedSourceLoginDialog(
         }
     }
     DisposableEffect(source) {
+        viewModel.resetCookieImportScope()
         onDispose {
             cookieInput = ""
             viewModel.cancelQrLogin()
             viewModel.cancelQishuiQrLogin()
-            viewModel.clearCookieError()
+            viewModel.resetCookieImportScope()
         }
     }
 
