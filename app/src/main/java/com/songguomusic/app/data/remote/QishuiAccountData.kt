@@ -199,26 +199,26 @@ internal fun parseQishuiProfile(root: JsonObject, generation: String): QishuiPro
     val data = qishuiPayload(root)
     fun JsonObject.profileObject(key: String) = get(key)?.takeUnless { it === JsonNull }
         ?.let { it as? JsonObject ?: error("汽水账号资料无效") }
-    val envelope = listOf("my_info", "myInfo", "user", "user_info", "userInfo", "account", "me")
-        .firstNotNullOfOrNull { key -> data.profileObject(key) }
-    val profile = envelope?.profileObject("user_info") ?: envelope?.profileObject("user") ?: envelope ?: data
-    val userIds = listOfNotNull(profile, envelope, data).flatMap { obj ->
-        listOf("user_id", "userId", "uid").mapNotNull { obj.id(it) }
-    }.distinct()
+    val candidates = listOf("my_info", "myInfo", "user", "user_info", "userInfo", "account", "me")
+        .mapNotNull { data.profileObject(it) }
+        .flatMap { listOfNotNull(it.profileObject("user_info"), it.profileObject("user"), it) }
+    // A bare payload id, open_id and sec_uid are not playlist owner IDs.
+    val userKeys = listOf("user_id", "userId", "uid")
+    val profileKeys = userKeys + "id"
+    val fields = candidates.flatMap { obj -> profileKeys.mapNotNull { obj[it] } } +
+        userKeys.mapNotNull { data[it] }
+    val userIds = fields.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(::validQishuiId) }.distinct()
     check(userIds.size <= 1) { "汽水账号资料标识不一致" }
-    // The signed-in profile and playlist owner share an ID namespace. open_id and sec_uid use other namespaces.
-    val nativeId = profile.id("id")?.takeIf { envelope != null }
-    check(nativeId == null || userIds.isEmpty() || userIds.single() == nativeId) { "汽水账号资料标识不一致" }
-    val id = nativeId ?: userIds.singleOrNull() ?: run {
+    val id = userIds.singleOrNull() ?: run {
         // A broken envelope or an arbitrary JSON object is not proof of logout.
-        val fields = listOfNotNull(profile, envelope, data).flatMap { obj ->
-            listOf("user_id", "userId", "uid").mapNotNull { obj[it] }
-        } + listOfNotNull(profile["id"].takeIf { envelope != null })
+        check(data["is_login"].flag() != true)
         check(fields.all { it is JsonPrimitive && it.content in setOf("", "0", "-1", "null") })
-        check(envelope != null || fields.isNotEmpty() || qishuiBusinessSuccess(root) ||
+        check(candidates.isNotEmpty() || fields.isNotEmpty() || qishuiBusinessSuccess(root) ||
             data["is_login"].flag() == false || data["is_guest"].flag() == true)
         throw QishuiGuestProfile()
     }
+    val profile = candidates.firstOrNull { obj -> profileKeys.any { obj.id(it) == id } }
+        ?: candidates.firstOrNull { it.isNotEmpty() } ?: data
     val nickname = profile.text("nickname", "nick_name", "nickName", "display_name", "displayName", "name", "public_name", "douyin_id")
     val avatar = listOf("larger_avatar_url", "medium_avatar_url", "avatar_url", "thumb_avatar_url", "url_avatar", "avatarUrl", "avatar", "user_avatar", "pic", "icon")
         .firstNotNullOfOrNull { qishuiArtwork(profile[it]) }

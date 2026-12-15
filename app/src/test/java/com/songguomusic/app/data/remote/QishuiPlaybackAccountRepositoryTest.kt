@@ -161,11 +161,35 @@ class QishuiPlaybackAccountRepositoryTest {
         assertNull(repo.activeSession())
     }
 
+    @Test fun emptyFirstProfileDoesNotExpireLaterSignedInUser() = exercise {
+        repo.importCookie("sid_tt=test").getOrThrow()
+        val original = auth.data.first()
+        me = { """{"status_code":0,"data":{"is_login":true,"my_info":{},"user":{"id":"42"}}}""" }
+        assertEquals(DedicatedRefreshOutcome.REFRESHED, repo.refreshSessionAndVipOutcome())
+        assertEquals("42", repo.activeSession()?.profile?.userId)
+        assertEquals(original, auth.data.first())
+    }
+
+    @Test fun conflictingProfilesOrIncompleteLoginKeepCredentials() = exercise {
+        repo.importCookie("sid_tt=test").getOrThrow()
+        val original = auth.data.first()
+        for (data in listOf(
+            """{"my_info":{"id":"42"},"user":{"id":"43"}}""",
+            """{"my_info":{"user_info":{"uid":"42"},"user":{"id":"43"}}}""",
+            """{"is_login":true,"my_info":{},"user":{}}""",
+        )) {
+            me = { """{"status_code":0,"data":$data}""" }
+            assertEquals(DedicatedRefreshOutcome.NETWORK_UNAVAILABLE, repo.refreshSessionAndVipOutcome())
+            assertEquals(original, auth.data.first())
+        }
+    }
+
     @Test fun refreshExpiresOnlyForDefinitiveAccountDenial() = exercise {
         val normal = me
         assertEquals(DedicatedRefreshOutcome.NOT_CONFIGURED, repo.refreshSessionAndVipOutcome())
         for ((code, body) in listOf(401 to "", 200 to """{"status_code":0,"user":{}}""",
             200 to """{"status_code":0,"data":{"user":null,"is_login":false}}""",
+            200 to """{"status_code":0,"data":{"my_info":{},"user":{"id":"0"},"is_login":false}}""",
             200 to """{"data":{"user":{"id":"0"}}}""", 200 to """{"status_code":401}""")) {
             http = 200
             me = normal

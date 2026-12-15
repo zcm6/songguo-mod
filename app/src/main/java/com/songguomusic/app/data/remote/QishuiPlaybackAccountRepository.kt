@@ -2,15 +2,18 @@ package com.songguomusic.app.data.remote
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.songguomusic.app.data.cache.MetadataResponseException
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.prefs.SettingsRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.io.IOException
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -22,7 +25,10 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 
-private val Context.qishuiPlaybackAuth by preferencesDataStore("qishui_playback_auth")
+internal val qishuiAuthCorruptionHandler = ReplaceFileCorruptionHandler<Preferences> { emptyPreferences() }
+private val Context.qishuiPlaybackAuth by preferencesDataStore(
+    "qishui_playback_auth", corruptionHandler = qishuiAuthCorruptionHandler,
+)
 internal const val QISHUI_PLAYBACK_KEY_ALIAS = "songguo_qishui_playback_v1"
 internal val qishuiSessionKeys = setOf("sessionid", "sessionid_ss", "sid_guard", "sid_tt", "uid_tt", "uid_tt_ss")
 
@@ -179,7 +185,13 @@ class QishuiPlaybackAccountRepository internal constructor(
         return Stored(session, status).also { decoded = prefs to it }
     }
 
-    private val state = store.data.map(::decode).flowOn(Dispatchers.IO)
+    private val state = store.data.retryWhen { error, attempt ->
+        if (error !is IOException) return@retryWhen false
+        // A one-shot read can safely stop here. Keep observers alive for recovery and re-binding.
+        emit(emptyPreferences())
+        delay(1_000L shl attempt.coerceAtMost(5).toInt())
+        true
+    }.map(::decode).flowOn(Dispatchers.IO)
     private val observed = state.shareIn(scope, SharingStarted.Eagerly, replay = 1)
     val session = observed.map { it.session }.stateIn(scope, SharingStarted.Eagerly, null)
     val status = observed.map { it.status }.stateIn(scope, SharingStarted.Eagerly, DedicatedPlaybackAccountStatus.UNCONFIGURED)
