@@ -224,6 +224,7 @@ internal class PlaybackAuthorizationScope(
     primaryVipType: Int? = null,
     platformEdition: String? = null,
     platformDailyCheckIn: Boolean? = null,
+    platformVipExpireTime: Long? = null,
 ) {
     private val proof: ByteArray = MessageDigest.getInstance("SHA-256").run {
         update(playbackScopeNonce)
@@ -241,6 +242,7 @@ internal class PlaybackAuthorizationScope(
         field(dedicated.toString())
         field(platformCredentialGeneration); field(platformVipType?.toString())
         field(primaryVipType?.toString()); field(platformEdition); field(platformDailyCheckIn?.toString())
+        field(platformVipExpireTime?.toString())
         digest()
     }
 
@@ -274,6 +276,19 @@ internal class PlaybackRequestIdentity(
 internal fun pinnedNeteaseTransportCookie(cookie: String?): String = cookie.orEmpty()
 
 internal const val PRIVATE_PLAYBACK_MARKER = "private_playback_account"
+
+internal suspend fun RemoteMusicRepository.PlaybackResolution.dedicatedQishuiResult(
+    expire: suspend () -> Unit,
+): RemoteMusicRepository.PlaybackResolution {
+    if (sessionExpired) {
+        // executeCurrent re-captures the new authority and retries once under its own cache key.
+        expire()
+        return this
+    }
+    val playable = song ?: return this
+    return copy(song = playable.copy(platformData = playable.platformData + (PRIVATE_PLAYBACK_MARKER to "dedicated")))
+}
+
 internal val Song.usesDedicatedPlaybackAccount: Boolean get() = platformData[PRIVATE_PLAYBACK_MARKER] == "dedicated"
 internal val Song.usesPrivatePlaybackAccount: Boolean get() = usesDedicatedPlaybackAccount || platformData[PRIVATE_PLAYBACK_MARKER] == "1"
 internal val Song.allowsAccountScopedMediaTools: Boolean get() = !usesPrivatePlaybackAccount || usesDedicatedPlaybackAccount

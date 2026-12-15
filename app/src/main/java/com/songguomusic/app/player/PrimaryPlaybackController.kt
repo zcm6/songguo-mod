@@ -61,6 +61,7 @@ internal class PrimaryPlaybackController(
     }
 
     fun replacementStart(livePlayback: Boolean): PlaybackStart? {
+        if (focus.isDelayedFocusPending) return null
         val pending = pendingStart
         if (pending != null) return pending.takeIf { it.isAuthorized() }
         return if (livePlayback) PlaybackStart(focus) else null

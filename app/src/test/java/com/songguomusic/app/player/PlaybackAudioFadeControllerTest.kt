@@ -139,7 +139,7 @@ class PlaybackAudioFadeControllerTest {
     }
 
     /** The fake deck intentionally sends no isPlaying callback when play() repeats. */
-    private class Deck(var playing: Boolean = true) : PlaybackDeckBundle {
+    internal class Deck(var playing: Boolean = true) : PlaybackDeckBundle {
         override val renderer: PreferredAudioRenderer get() = error("A fade must not interact with the renderer")
         var playCalls = 0
         var stopCalls = 0
@@ -177,7 +177,7 @@ class PlaybackAudioFadeControllerTest {
         } as ExoPlayer
     }
 
-    private class Overlap(scope: CoroutineScope, ready: Boolean = true) {
+    internal class Overlap(scope: CoroutineScope, ready: Boolean = true) {
         var now = 0L
         val accounts = PlaybackAuthorities()
         val fade = PlaybackAudioFadeController(scope, nowMs = { now }, logOverlapStart = {}, authorities = accounts)

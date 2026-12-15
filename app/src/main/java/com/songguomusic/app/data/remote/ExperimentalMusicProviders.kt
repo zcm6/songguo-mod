@@ -351,6 +351,7 @@ class ExperimentalMusicProviders @Inject internal constructor(
         requestedQuality: PlaybackQuality,
         playbackCookie: String? = null,
         strictQuality: Boolean = false,
+        pinAnonymousCookie: Boolean = false,
     ): RemoteMusicRepository.PlaybackResolution = when (song.source) {
         MusicSource.QQ -> resolveQq(song, requestedQuality)
         MusicSource.KUGOU -> resolveKugou(
@@ -364,7 +365,8 @@ class ExperimentalMusicProviders @Inject internal constructor(
             json = json,
             song = song,
             requestedQuality = requestedQuality,
-            cookie = accounts.cookieOrNull(MusicSource.QISHUI),
+            cookie = if (pinAnonymousCookie || playbackCookie != null) playbackCookie
+                else accounts.cookieOrNull(MusicSource.QISHUI),
         )
         MusicSource.BODIAN -> bodianSongs.resolvePlayback(
             song = song,

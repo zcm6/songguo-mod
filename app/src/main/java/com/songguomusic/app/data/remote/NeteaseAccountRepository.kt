@@ -2242,27 +2242,34 @@ private class NeteaseCryptoClient(
 }
 
 /** Cookie 只以 AES/GCM 密文落盘；密钥由 Android Keystore 持有且不可导出。 */
-internal class NeteaseSessionCrypto(private val alias: String = "songguo_netease_session_v1") {
-    private val keyStore by lazy { KeyStore.getInstance("AndroidKeyStore").apply { load(null) } }
-    @Volatile
-    private var cachedKey: SecretKey? = null
+internal class NeteaseSessionCrypto(alias: String = "songguo_netease_session_v1") :
+    AccountSessionCipher(AndroidSessionKey(alias)::getOrCreateKey)
 
+internal open class AccountSessionCipher(private val getOrCreateKey: () -> SecretKey) {
     fun encrypt(value: String): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
-        return Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)
+        check(cipher.iv.size == 12)
+        return java.util.Base64.getEncoder().encodeToString(cipher.iv + encrypted)
     }
 
     fun decrypt(value: String): String {
-        val bytes = Base64.decode(value, Base64.NO_WRAP)
-        require(bytes.size > 12) { "Invalid encrypted session" }
+        val bytes = java.util.Base64.getDecoder().decode(value)
+        require(bytes.size >= 12 + 16) { "Invalid encrypted session" }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
         return String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), Charsets.UTF_8)
     }
 
-    private fun getOrCreateKey(): SecretKey {
+}
+
+internal class AndroidSessionKey(private val alias: String) {
+    private val keyStore by lazy { KeyStore.getInstance("AndroidKeyStore").apply { load(null) } }
+    @Volatile
+    private var cachedKey: SecretKey? = null
+
+    fun getOrCreateKey(): SecretKey {
         cachedKey?.let { return it }
         return synchronized(this) {
             cachedKey?.let { return@synchronized it }
@@ -2270,6 +2277,7 @@ internal class NeteaseSessionCrypto(private val alias: String = "songguo_netease
                 val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
                 generator.init(
                     KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                        .setKeySize(256)
                         .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                         .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                         .build(),

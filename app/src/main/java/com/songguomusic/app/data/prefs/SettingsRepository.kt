@@ -116,6 +116,7 @@ class SettingsRepository internal constructor(
         val DOWNLOAD_LABEL = stringPreferencesKey("download_tree_label")
         val DOWNLOAD_QUALITY = stringPreferencesKey("download_quality")
         val PRIVATE_PLAYBACK_ACCOUNT = booleanPreferencesKey("private_playback_account_enabled")
+        val QISHUI_DEDICATED_PLAYBACK_ACCOUNT = booleanPreferencesKey("qishui_dedicated_playback_account_enabled")
         val RESUME_AFTER_INTERRUPTION = booleanPreferencesKey("resume_after_interruption")
         val ALLOW_CONCURRENT_PLAYBACK = booleanPreferencesKey("allow_concurrent_playback")
         val AUTO_ADAPT_QUALITY_BY_NETWORK = booleanPreferencesKey("auto_adapt_quality_by_network_v1")
@@ -299,6 +300,14 @@ class SettingsRepository internal constructor(
 
     suspend fun setDefaultDownloadQuality(quality: PlaybackQuality) {
         store.edit { it[Keys.DOWNLOAD_QUALITY] = normalizePlaybackQuality(MusicSource.NETEASE, quality).name }
+    }
+
+    val qishuiDedicatedPlaybackAccountEnabled: Flow<Boolean> = store.data.map {
+        it[Keys.QISHUI_DEDICATED_PLAYBACK_ACCOUNT] ?: false
+    }.distinctUntilChanged()
+
+    suspend fun setQishuiDedicatedPlaybackAccountEnabled(enabled: Boolean) {
+        store.edit { it[Keys.QISHUI_DEDICATED_PLAYBACK_ACCOUNT] = enabled }
     }
 
     /** An untouched install uses its configured feature; explicit user choices stay intact. */

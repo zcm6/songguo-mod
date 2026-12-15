@@ -551,6 +551,8 @@ internal data class CrossfadeOwners(val outgoing: PlaybackAuthority, val incomin
     fun involves(sources: Set<MusicSource>) = outgoing.source in sources || incoming.source in sources
 }
 
+private val dedicatedSources = setOf(MusicSource.NETEASE, MusicSource.QISHUI)
+
 /** Main-thread only. Never retain raw credentials or persist the short-lived playback URL. */
 internal class PrewarmedOnlineUrl(
     val song: Song,
@@ -561,6 +563,7 @@ internal class PrewarmedOnlineUrl(
     fun matches(target: Song, authorities: PlaybackAuthorities, quality: PlaybackQuality?, nowMs: Long): Boolean =
         authorities.isCurrent(owner) && owner == authorities.owner(target) && requestedQuality == quality &&
             song.source == target.source && song.stableKey == target.stableKey && !song.isTrial &&
+            (song.source !in dedicatedSources || song.usesDedicatedPlaybackAccount == target.usesDedicatedPlaybackAccount) &&
             song.allowsAccountScopedMediaTools && !song.remoteStreamUrl.isNullOrBlank() &&
             (song.requestedPlaybackQuality == null || song.requestedPlaybackQuality == quality) &&
             song.qishuiPlayback?.matches(song.stableKey, song.remoteStreamUrl) != false &&
@@ -592,7 +595,7 @@ internal class ScopedPlaybackCache(private val authorities: PlaybackAuthorities)
         val entry = cachedAudioAuthorityBySource[song.source] ?: return null
         return entry.digest.takeIf {
             entry.owner == authorities.owner(song) && entry.quality == quality &&
-                (song.source != MusicSource.NETEASE || entry.dedicated == song.usesDedicatedPlaybackAccount)
+                (song.source !in dedicatedSources || entry.dedicated == song.usesDedicatedPlaybackAccount)
         }
     }
 
@@ -601,7 +604,7 @@ internal class ScopedPlaybackCache(private val authorities: PlaybackAuthorities)
             revisions[source] = revision(source) + 1
             cachedAudioAuthorityBySource.remove(source)
         }
-        prewarmedOnlineUrls.clear()
+        prewarmedOnlineUrls.values.removeAll { it.owner.source in sources }
         // The single writer's cancellation handler interrupts CacheWriter and the current OkHttp call.
         transfer?.takeIf { it.first in sources }?.second?.cancel()
     }

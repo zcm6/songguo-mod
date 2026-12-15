@@ -19,8 +19,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -213,7 +212,9 @@ data class PlatformQrLoginTicket(
     val image: ByteArray? = null,
     val qrContent: String? = null,
     val expiresAt: Long,
-)
+) {
+    override fun toString() = "PlatformQrLoginTicket(type=$type, redacted)"
+}
 
 sealed interface PlatformQrLoginResult {
     data object Waiting : PlatformQrLoginResult
@@ -221,6 +222,24 @@ sealed interface PlatformQrLoginResult {
     data class Success(val session: PlatformSession) : PlatformQrLoginResult
     data object Expired : PlatformQrLoginResult
     data class Failed(val message: String, val retryable: Boolean = true) : PlatformQrLoginResult
+}
+
+internal enum class QishuiLoginScope(val owner: QishuiPassportOwner) {
+    MAIN(QishuiPassportOwner.MAIN), DEDICATED(QishuiPassportOwner.DEDICATED);
+
+    suspend fun saveVerified(
+        cookie: String,
+        main: suspend (String) -> PlatformSession,
+        dedicated: (suspend (String) -> PlatformSession)?,
+    ): PlatformSession = when (this) {
+        MAIN -> main(cookie)
+        DEDICATED -> requireNotNull(dedicated)(cookie)
+    }
+}
+
+internal class QishuiVerificationSlots<T : Any> {
+    private val slots = QishuiLoginScope.entries.associateWith { MutableStateFlow<T?>(null) }
+    operator fun get(scope: QishuiLoginScope) = slots.getValue(scope)
 }
 
 /** Direct QR protocols used by the official QQ/WeChat and Kugou login clients. */
@@ -240,6 +259,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
         data class Wechat(val uuid: String, val state: String) : Pending
         data class Kugou(val key: String, val edition: KugouClientEdition, val cookies: MutableMap<String, String>) : Pending
         class Qishui(
+            val scope: QishuiLoginScope,
             val token: String,
             val isFrontier: Boolean,
             val cookies: MutableMap<String, String>,
@@ -254,42 +274,61 @@ class PlatformQrLoginRepository @Inject internal constructor(
         ) : Pending
     }
 
-    private val passportMutex = Mutex()
-    private val verificationPrompt = MutableStateFlow<QishuiVerificationPrompt?>(null)
-    internal val qishuiVerification = verificationPrompt.asStateFlow()
+    private val verificationPrompts = QishuiVerificationSlots<QishuiVerificationPrompt>()
+    internal val qishuiVerification = verificationPrompts[QishuiLoginScope.MAIN].asStateFlow()
+    internal val dedicatedQishuiVerification = verificationPrompts[QishuiLoginScope.DEDICATED].asStateFlow()
     private val pending = ConcurrentHashMap<String, Pending>()
+
+    internal val dedicatedQr = object : DedicatedQishuiQr {
+        override val verification = dedicatedQishuiVerification
+        override suspend fun create() = withContext(Dispatchers.IO) { createQishui(QishuiLoginScope.DEDICATED) }
+        override suspend fun check(ticket: PlatformQrLoginTicket, save: suspend (String) -> PlatformSession) =
+            checkScoped(ticket, QishuiLoginScope.DEDICATED, save)
+        override fun discard(ticket: PlatformQrLoginTicket) {
+            val state = pending[ticket.id] as? Pending.Qishui ?: return
+            if (state.scope == QishuiLoginScope.DEDICATED) pending.remove(ticket.id, state)
+        }
+    }
 
     suspend fun create(type: PlatformQrLoginType): PlatformQrLoginTicket = withContext(Dispatchers.IO) {
         when (type) {
             PlatformQrLoginType.QQ -> createQq()
             PlatformQrLoginType.QQ_WECHAT -> createWechat()
             PlatformQrLoginType.KUGOU, PlatformQrLoginType.KUGOU_CONCEPT -> createKugou(type)
-            PlatformQrLoginType.QISHUI -> passportMutex.withLock {
-                pending.entries.removeIf { it.value is Pending.Qishui }
-                createQishui()
-            }
+            PlatformQrLoginType.QISHUI -> createQishui(QishuiLoginScope.MAIN)
             PlatformQrLoginType.BODIAN -> createBodian()
         }
     }
 
-    suspend fun check(ticket: PlatformQrLoginTicket): PlatformQrLoginResult = withContext(Dispatchers.IO) {
+    suspend fun check(ticket: PlatformQrLoginTicket) = checkScoped(ticket, QishuiLoginScope.MAIN, null)
+
+    private suspend fun checkScoped(
+        ticket: PlatformQrLoginTicket, scope: QishuiLoginScope,
+        onVerifiedCookie: (suspend (String) -> PlatformSession)?,
+    ): PlatformQrLoginResult = withContext(Dispatchers.IO) {
+        val state = pending[ticket.id] ?: return@withContext PlatformQrLoginResult.Expired
+        if (((state as? Pending.Qishui)?.scope ?: QishuiLoginScope.MAIN) != scope) {
+            return@withContext PlatformQrLoginResult.Expired
+        }
         if (System.currentTimeMillis() >= ticket.expiresAt) {
             pending.remove(ticket.id)
             return@withContext PlatformQrLoginResult.Expired
         }
-        when (val state = pending[ticket.id] ?: return@withContext PlatformQrLoginResult.Expired) {
+        when (state) {
             is Pending.Qq -> checkQq(ticket, state)
             is Pending.Wechat -> checkWechat(ticket, state)
             is Pending.Kugou -> checkKugou(ticket, state)
-            is Pending.Qishui -> passportMutex.withLock {
-                if (pending[ticket.id] !== state) PlatformQrLoginResult.Expired else checkQishui(ticket, state)
+            is Pending.Qishui -> qishuiPassport.beginQrLogin(scope.owner, state.verification.trace, beginning = false) {
+                if (pending[ticket.id] !== state || System.currentTimeMillis() >= ticket.expiresAt) expired(ticket)
+                else checkQishui(ticket, state, onVerifiedCookie)
             }
             is Pending.Bodian -> checkBodian(ticket, state)
         }
     }
 
     fun discard(ticket: PlatformQrLoginTicket?) {
-        ticket?.let { pending.remove(it.id) }
+        val state = ticket?.let { pending[it.id] } ?: return
+        if (state !is Pending.Qishui || state.scope == QishuiLoginScope.MAIN) pending.remove(ticket.id, state)
     }
 
     private fun createQq(): PlatformQrLoginTicket {
@@ -622,6 +661,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
 
     // passportMutex keeps the original Passport session and this UI request together.
     private suspend fun qishuiRequest(
+        scope: QishuiLoginScope,
         method: String,
         pathname: String,
         params: Map<String, String> = emptyMap(),
@@ -639,23 +679,31 @@ class PlatformQrLoginRepository @Inject internal constructor(
             verify = { challenge ->
                 val prompt = qishuiPassport.verificationPrompt(challenge)
                 val remaining = ticket?.let { it.expiresAt - System.currentTimeMillis() } ?: QISHUI_VERIFY_TIMEOUT_MS
+                val verificationPrompt = verificationPrompts[scope]
                 verificationPrompt.value = prompt
                 try {
                     withTimeoutOrNull(remaining) { prompt.await() }
                         ?: throw QishuiVerificationException("汽水安全验证已超时，请重新获取二维码")
                 } finally {
                     verificationPrompt.compareAndSet(prompt, null)
-                    prompt.cancel()
+                    withContext(NonCancellable + Dispatchers.Main.immediate) { prompt.stopVerification() }
                 }
             },
         )
     }
 
     // Use one official Passport browser session from creation through confirmation.
-    private suspend fun createQishui(): PlatformQrLoginTicket {
+    private suspend fun createQishui(scope: QishuiLoginScope): PlatformQrLoginTicket {
         val step = QishuiVerificationStep()
-        qishuiPassport.beginQrLogin(step.trace)
+        return qishuiPassport.beginQrLogin(scope.owner, step.trace, beginning = true) {
+            pending.entries.removeIf { (it.value as? Pending.Qishui)?.scope == scope }
+            requestQishuiTicket(scope, step)
+        }
+    }
+
+    private suspend fun requestQishuiTicket(scope: QishuiLoginScope, step: QishuiVerificationStep): PlatformQrLoginTicket {
         val response = qishuiRequest(
+            scope = scope,
             step = step,
             method = "GET",
             pathname = "/passport/web/get_qrcode/",
@@ -673,11 +721,11 @@ class PlatformQrLoginRepository @Inject internal constructor(
         check(pollToken.isNotBlank()) { "汽水二维码缺少确认凭据" }
         val scanUrl = qishuiScanUrl(data.text("qrcode_index_url").orEmpty(), pollToken)
         val frontier = parseQishuiFrontierFlag(data)
-        Log.i(LOGIN_LOG_TAG, "Qishui QR created browser=true dedicated=true frontier=$frontier")
+        Log.i(LOGIN_LOG_TAG, "Qishui QR created browser=true frontier=$frontier")
         currentCoroutineContext().ensureActive()
         return ticket(
             PlatformQrLoginType.QISHUI,
-            Pending.Qishui(token = pollToken, isFrontier = frontier, cookies = linkedMapOf(), verification = step),
+            Pending.Qishui(scope, token = pollToken, isFrontier = frontier, cookies = linkedMapOf(), verification = step),
             image = null,
             content = scanUrl,
             life = 4 * 60_000L,
@@ -687,10 +735,11 @@ class PlatformQrLoginRepository @Inject internal constructor(
     private suspend fun checkQishui(
         ticket: PlatformQrLoginTicket,
         state: Pending.Qishui,
+        onVerifiedCookie: (suspend (String) -> PlatformSession)?,
     ): PlatformQrLoginResult {
         // A confirmed QR may be single-use. If profile verification was interrupted,
         // retry verification on this ticket without consuming the QR again.
-        if (state.confirmedSession) return finishQishui(ticket, state)
+        if (state.confirmedSession) return finishQishui(ticket, state, onVerifiedCookie)
         val now = System.currentTimeMillis()
         if (now < state.cooldownUntilMs) {
             return if (state.everScanned) PlatformQrLoginResult.Scanned else PlatformQrLoginResult.Waiting
@@ -704,6 +753,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
             "next" to QISHUI_API_BASE,
         )
         val response = qishuiRequest(
+            scope = state.scope,
             step = state.verification,
             method = "POST",
             pathname = "/passport/web/check_qrconnect/",
@@ -749,7 +799,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
                     PlatformQrLoginResult.Failed("汽水授权完成，但未返回账号会话，请刷新二维码重试")
                 } else {
                     state.confirmedSession = true
-                    finishQishui(ticket, state)
+                    finishQishui(ticket, state, onVerifiedCookie)
                 }
             }
             status in setOf("2", "scanned") -> {
@@ -760,10 +810,14 @@ class PlatformQrLoginRepository @Inject internal constructor(
         }
     }
 
-    private suspend fun finishQishui(ticket: PlatformQrLoginTicket, state: Pending.Qishui): PlatformQrLoginResult {
-        val session = accounts.saveVerifiedQishuiQrCookies(joinCookies(state.cookies)) {
-            pending[ticket.id] === state && System.currentTimeMillis() < ticket.expiresAt
-        }
+    private suspend fun finishQishui(
+        ticket: PlatformQrLoginTicket, state: Pending.Qishui, onVerifiedCookie: (suspend (String) -> PlatformSession)?,
+    ): PlatformQrLoginResult {
+        fun current() = pending[ticket.id] === state && System.currentTimeMillis() < ticket.expiresAt
+        if (!current()) return expired(ticket)
+        val session = state.scope.saveVerified(joinCookies(state.cookies),
+            main = { cookie -> accounts.saveVerifiedQishuiQrCookies(cookie, ::current) },
+            dedicated = onVerifiedCookie)
         pending.remove(ticket.id)
         return PlatformQrLoginResult.Success(session)
     }
@@ -772,7 +826,8 @@ class PlatformQrLoginRepository @Inject internal constructor(
         initialUrl: String,
         cookies: MutableMap<String, String>,
     ) {
-        val noRedirectClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
+        val noRedirectClient = client.newBuilder().cookieJar(okhttp3.CookieJar.NO_COOKIES).cache(null)
+            .followRedirects(false).followSslRedirects(false).build()
         var currentUrl = initialUrl
         repeat(3) {
             if (!isSafeQishuiRedirectUrl(currentUrl) || currentUrl.toHttpUrl().host != "api.qishui.com") return

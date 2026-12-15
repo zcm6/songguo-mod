@@ -29,7 +29,7 @@ private const val VERIFY_LOAD_ERROR = "汽水官方验证暂时无法加载，�
 internal const val QISHUI_VERIFY_TIMEOUT_MS = 180_000L
 
 /** A single visible verification surface. Neither the challenge nor the input enters saved state. */
-internal class QishuiVerificationPrompt(
+class QishuiVerificationPrompt internal constructor(
     private val arguments: JSONObject,
     private val userAgent: String,
 ) {
@@ -52,6 +52,7 @@ internal class QishuiVerificationPrompt(
     @SuppressLint("SetJavaScriptEnabled")
     fun createView(context: Context): WebView {
         val view = WebView(context)
+        if (result.isCompleted) return view
         current = view
         busy.value = true
         view.setBackgroundColor(Color.WHITE)
@@ -149,6 +150,17 @@ internal class QishuiVerificationPrompt(
                 }
                 else -> fail(VERIFY_LOAD_ERROR)
             }
+        }
+    }
+
+    internal fun stopVerification() {
+        cancel()
+        current?.let { view ->
+            current = null
+            view.stopLoading()
+            view.settings.javaScriptEnabled = false
+            view.webViewClient = WebViewClient()
+            view.loadUrl("about:blank")
         }
     }
 
