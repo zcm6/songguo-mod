@@ -64,6 +64,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.InterceptPlatformTextInput
@@ -110,7 +111,6 @@ import com.songguomusic.app.ui.components.AppNoticeCenter
 import com.songguomusic.app.ui.components.GlassSwitch as Switch
 import com.songguomusic.app.ui.components.LiquidGlassConfirmDialog
 import com.songguomusic.app.ui.components.LiquidGlassDialogFrame
-import com.songguomusic.app.ui.components.LocalGlassDarkInk
 import com.songguomusic.app.ui.components.LocalSettingsDetailStyle
 import com.songguomusic.app.ui.components.NeteaseQrCode
 import com.songguomusic.app.ui.components.PlatformLogo
@@ -669,7 +669,7 @@ internal fun rememberPlaybackSourceAndDownloadSections(
     if (showDialogs) {
         CompositionLocalProvider(LocalSettingsDetailStyle provides false) {
             val activeManageSource = manageDialogSource
-            if (activeManageSource != null) {
+            if (activeManageSource != null && logoutConfirmSource == null) {
                 val isDemo = BuildConfig.DEBUG && manageDialogDebugDemo
                 val neteaseEnabled by viewModel.enabled.collectAsStateWithLifecycle()
                 val neteaseSession by viewModel.session.collectAsStateWithLifecycle()
@@ -1054,7 +1054,7 @@ private fun DedicatedSourceOverviewRow(
 ) {
     val switchInteraction = remember { MutableInteractionSource() }
     val haptic = LocalHapticFeedback.current
-    val darkInk = LocalGlassDarkInk.current
+    val darkInk = MaterialTheme.colorScheme.onSurface.luminance() < 0.5f
     val warningColor = if (darkInk) Color(0xFFC94135) else Color(0xFFFF9B93)
     val toggleWithFeedback: (Boolean) -> Unit = { next ->
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1235,7 +1235,7 @@ private fun DedicatedSourceManageDialog(
         showHeader = false,
         motionKind = SourceSurfaceKind.PANEL,
     ) {
-        val darkInk = LocalGlassDarkInk.current
+        val darkInk = MaterialTheme.colorScheme.onSurface.luminance() < 0.5f
         val positiveInk = if (darkInk) PineGreen else Color(0xFF8BE0A4)
         val destructiveInk = if (darkInk) Color(0xFFC94135) else Color(0xFFFF968E)
         val destructiveBg = if (darkInk) Color(0xFFC94135).copy(alpha = 0.12f) else Color(0xFFC94135).copy(alpha = 0.22f)
@@ -1319,6 +1319,7 @@ private fun DedicatedSourceManageDialog(
                                     text = model.nickname,
                                     style = MaterialTheme.typography.bodyLarge,
                                     fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier
@@ -1664,7 +1665,7 @@ private fun DedicatedSourceLoginDialog(
         showHeader = false,
         motionKind = SourceSurfaceKind.PANEL,
     ) {
-        val darkInk = LocalGlassDarkInk.current
+        val darkInk = MaterialTheme.colorScheme.onSurface.luminance() < 0.5f
         val errorTint = if (darkInk) Color(0xFFC94135) else Color(0xFFFF8E85)
         val secondaryBtnBg = if (darkInk) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f) else Color.White.copy(alpha = 0.14f)
         val secondaryBtnBorder = if (darkInk) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.28f)
