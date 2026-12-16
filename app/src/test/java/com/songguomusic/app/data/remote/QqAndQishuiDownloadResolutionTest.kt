@@ -192,6 +192,66 @@ class QqAndQishuiDownloadResolutionTest {
         assertEquals("$media/full.flac", full.song?.remoteStreamUrl)
     }
 
+    private fun videoRow(main: String, backup: String? = null, marked: Boolean = false): String {
+        val alias = backup?.let { ""","backup_url":"$media/$it"""" }.orEmpty()
+        val flag = if (marked) ""","is_preview":true""" else ""
+        return """{"main_url":"$media/$main"$alias$flag,"video_meta":{"codec_type":"flac","quality":"lossless","size":4321}}"""
+    }
+
+    private fun clipTrack(vararg rows: String, info: Boolean = false): String {
+        val link = if (info) """"url_player_info":"https://player.douyinvod.com/info",""" else ""
+        return """{"status_code":0,"track":{"id":"82001","duration":30000},"track_player":{
+            $link "video_model_type":1,"video_model":{"video_duration":30,"video_list":[${rows.joinToString()}]}}}"""
+    }
+
+    private suspend fun assertPreviewResponses(vararg responses: Pair<String, String>) {
+        val fixtures = responses.toMap()
+        val result = resolve(song = qishui.copy(durationMs = 0)) { request ->
+            200 to (fixtures[request.url.encodedPath] ?: "{}")
+        }
+        assertNull(fixtures.toString(), result.song)
+        assertEquals("该曲目当前仅提供试听片段，不支持离线下载", result.message)
+    }
+
+    @Test fun videoAliasesRejectBothRowOrders() = runBlocking {
+        val marked = videoRow("A", marked = true)
+        val pair = videoRow("B", "A")
+        assertPreviewResponses("/luna/track" to clipTrack(marked, pair))
+        assertPreviewResponses("/luna/track" to clipTrack(pair, marked))
+    }
+
+    @Test fun playerInfoAliasesRejectBothRowOrders() = runBlocking {
+        val fields = """"Format":"flac","Quality":"lossless","Duration":30"""
+        val marked = """{"MainPlayUrl":"$media/A","IsPreview":true,$fields}"""
+        val pair = """{"MainPlayUrl":"$media/B","BackupPlayUrl":"$media/A",$fields}"""
+        for (rows in listOf("$marked,$pair", "$pair,$marked")) {
+            assertPreviewResponses("/luna/track" to clipTrack(info = true),
+                "/info" to """{"Result":{"Data":{"PlayInfoList":[$rows]}}}""")
+        }
+    }
+
+    @Test fun losslessAliasesRejectBothEndpointOrders() = runBlocking {
+        val marked = clipTrack(videoRow("A", marked = true))
+        for (pair in listOf(videoRow("B", "A"), videoRow("A", "B"))) {
+            assertPreviewResponses("/luna/track" to marked, "/luna/h5/track_v2" to clipTrack(pair))
+            assertPreviewResponses("/luna/track" to clipTrack(pair), "/luna/h5/track_v2" to marked)
+        }
+    }
+
+    @Test fun latePlayerInfoPreviewInvalidatesTransitiveAliasesButKeepsIndependentTrack() = runBlocking {
+        val result = resolve(song = qishui.copy(durationMs = 0)) { request ->
+            200 to when (request.url.encodedPath) {
+                "/luna/track" -> clipTrack(videoRow("full"), videoRow("C", "B"))
+                "/luna/h5/track_v2" -> clipTrack(videoRow("B", "A"), info = true)
+                "/info" -> """{"Result":{"Data":{"PlayInfoList":[{"MainPlayUrl":"$media/A?new","IsPreview":true,
+                    "Format":"flac","Quality":"lossless","Duration":30}]}}}"""
+                else -> "{}"
+            }
+        }
+        assertEquals("$media/full", result.song?.remoteStreamUrl)
+        assertEquals(PlaybackQuality.LOSSLESS, result.song?.resolvedPlaybackQuality)
+    }
+
     @Test fun previewRowPreservesFullDurationAndBlocksReusedMediaAcrossEndpoints() = runBlocking {
         val preview = track("flac", "lossless", 30, extra = ""","is_preview":true""")
         val clip = track("flac", "lossless", 30, millis = 30000)

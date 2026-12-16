@@ -156,7 +156,7 @@ internal object QishuiSongProvider {
         }
         var best: RemoteMusicRepository.PlaybackResolution? = null
         var downloadSong = song
-        val previewPaths = mutableSetOf<String>()
+        val scan = if (plainOnly) DownloadScan() else null
         var receivedTrack = false
         var encrypted = false
         var trial = false
@@ -173,10 +173,6 @@ internal object QishuiSongProvider {
         }
         if (plainOnly) confirmDuration(song.platformData[QISHUI_FULL_DURATION_MS_KEY]?.toLongOrNull())
         fun consider(result: RemoteMusicRepository.PlaybackResolution?) {
-            if (best?.song?.remoteStreamUrl?.let(::mediaPath) in previewPaths) {
-                best = null
-                trial = true
-            }
             if (result?.message == ENCRYPTED_ONLY_UNAVAILABLE) encrypted = true
             if (result?.message == DOWNLOAD_PREVIEW) trial = true
             val item = result?.song ?: return
@@ -267,10 +263,9 @@ internal object QishuiSongProvider {
                         return@readCancellable rejection
                     }
                     observedRoot = root
-                    val stats = inspectTrackPlayerStats(root, json, previewPaths.takeIf { plainOnly })
+                    val stats = inspectTrackPlayerStats(root, json, scan)
                     if (plainOnly) {
                         receivedTrack = true
-                        if (stats.trustedDuration) confirmDuration(stats.trackDurationMs)
                         if (stats.previewOnly) {
                             return@readCancellable RemoteMusicRepository.PlaybackResolution(null, DOWNLOAD_PREVIEW)
                         }
@@ -281,7 +276,7 @@ internal object QishuiSongProvider {
                     parseValidatedTrack(downloadSong, normalizedQuality, root, json,
                         accountGrant = !plainOnly && endpoint == authorizedPlaybackEndpoint && endpointCookie != null,
                         plainOnly = plainOnly,
-                        previewPaths = previewPaths,
+                        scan = scan,
                     ).also { resolution ->
                         val resolvedSong = resolution.song
                         logResolution(
@@ -296,6 +291,7 @@ internal object QishuiSongProvider {
                             preview = resolvedSong?.isTrial == true,
                             authPresent = endpointCookie != null,
                             result = when {
+                                scan != null && resolution.message == null && resolvedSong == null -> "pending"
                                 resolvedSong?.qishuiPlayback != null -> "authorized_aac"
                                 resolvedSong != null -> "available"
                                 else -> "unavailable"
@@ -323,12 +319,10 @@ internal object QishuiSongProvider {
             if (plainOnly) {
                 if (!receivedTrack) lastResolution = parsed
                 consider(parsed)
-                if (best?.song?.resolvedPlaybackQuality == normalizedQuality) return checkNotNull(best)
                 val info = playerInfoFallbackUrl
                 if (info != null && observedRoot != null) {
                     consider(resolveFromPlayerInfoUrl(client, json, downloadSong, normalizedQuality, observedRoot, info,
-                        plainOnly = true, previewPaths = previewPaths))
-                    if (best?.song?.resolvedPlaybackQuality == normalizedQuality) return checkNotNull(best)
+                        plainOnly = true, scan = scan))
                 }
                 continue
             }
@@ -366,6 +360,16 @@ internal object QishuiSongProvider {
             if (endpoint == primaryPlaybackEndpoint && result.observedSong != null) break
         }
         if (plainOnly && !receivedTrack && lastResolution != null) return lastResolution
+        // A later endpoint can disqualify even an exact-quality match. Select only after closure
+        // so independent alternatives from the same response are still available.
+        if (scan != null) {
+            val rejected = scan.rejectedPaths()
+            scan.durations.forEach { confirmDuration(it(rejected)) }
+            scan.batches.forEach { batch ->
+                consider(buildPlayableResolution(downloadSong, normalizedQuality, batch.track, batch.candidates,
+                    fullDuration(downloadSong, batch.track), plainOnly = true, previewPaths = rejected))
+            }
+        }
         if (plainOnly) return best ?: RemoteMusicRepository.PlaybackResolution(null, when {
             encrypted -> DOWNLOAD_ENCRYPTED
             trial -> DOWNLOAD_PREVIEW
@@ -392,7 +396,7 @@ internal object QishuiSongProvider {
         root: JsonObject,
         playerInfoUrl: String,
         plainOnly: Boolean = false,
-        previewPaths: MutableSet<String> = mutableSetOf(),
+        scan: DownloadScan? = null,
     ): RemoteMusicRepository.PlaybackResolution? {
         val request = Request.Builder()
             .url(playerInfoUrl)
@@ -406,7 +410,7 @@ internal object QishuiSongProvider {
                 val body = response.body.string()
                 val infoRoot = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
                     ?: return@readCancellable null
-                parsePlayerInfoFallback(song, requestedQuality, root, infoRoot, plainOnly, previewPaths)
+                parsePlayerInfoFallback(song, requestedQuality, root, infoRoot, plainOnly, scan)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -421,7 +425,21 @@ internal object QishuiSongProvider {
         trackRoot: JsonObject,
         infoRoot: JsonObject,
         plainOnly: Boolean = false,
-        previewPaths: MutableSet<String> = mutableSetOf(),
+    ): RemoteMusicRepository.PlaybackResolution? {
+        val scan = if (plainOnly) DownloadScan() else null
+        val result = parsePlayerInfoFallback(song, requestedQuality, trackRoot, infoRoot, plainOnly, scan)
+        val batch = scan?.batches?.singleOrNull() ?: return result
+        return buildPlayableResolution(song, requestedQuality, batch.track, batch.candidates,
+            fullDuration(song, batch.track), true, scan.rejectedPaths())
+    }
+
+    private fun parsePlayerInfoFallback(
+        song: Song,
+        requestedQuality: PlaybackQuality,
+        trackRoot: JsonObject,
+        infoRoot: JsonObject,
+        plainOnly: Boolean,
+        scan: DownloadScan?,
     ): RemoteMusicRepository.PlaybackResolution? {
         trackRejection(song, trackRoot)?.let { return it }
         val seoTrack = trackRoot["seo_track"] as? JsonObject
@@ -451,7 +469,7 @@ internal object QishuiSongProvider {
             val row = item as? JsonObject ?: continue
             if (row.hasWrongTrackId(song.remoteId)) continue
             if (plainOnly) {
-                row.recordPreview(previewPaths, forcePreview || row.isDownloadPreview(),
+                scan?.record(row, forcePreview || row.isDownloadPreview(),
                     "MainPlayUrl", "main_play_url", "BackupPlayUrl", "backup_play_url")
             }
             if (row.hasMediaProtection() || (plainOnly && row.downloadProtected())) {
@@ -503,6 +521,7 @@ internal object QishuiSongProvider {
                 null
             }
         }
+        if (scan != null) return scan.defer(track, candidates)
         return buildPlayableResolution(
             song = song,
             requestedQuality = requestedQuality,
@@ -510,18 +529,45 @@ internal object QishuiSongProvider {
             candidates = candidates,
             trackDurationMs = trackDurationMs,
             plainOnly = plainOnly,
-            previewPaths = previewPaths,
+            previewPaths = emptySet(),
         )
     }
 
     private fun mediaPath(raw: String): String? = raw.toHttpUrlOrNull()?.let { it.host + it.encodedPath }
 
-    private fun JsonObject.recordPreview(paths: MutableSet<String>, marked: Boolean, vararg keys: String): Boolean {
-        if (!marked && paths.isEmpty()) return false
-        val media = keys.mapNotNull { primitiveText(it)?.let(::mediaPath) }
-        if (!marked && media.none(paths::contains)) return false
-        paths.addAll(media)
-        return true
+    private class DownloadScan {
+        class Batch(val track: JsonObject?, val candidates: List<Candidate>)
+        val batches = mutableListOf<Batch>()
+        val durations = mutableListOf<(Set<String>) -> Long?>()
+        private val aliases = mutableMapOf<String, MutableSet<String>>()
+        private val markedPaths = mutableSetOf<String>()
+
+        fun defer(track: JsonObject?, candidates: List<Candidate>): RemoteMusicRepository.PlaybackResolution {
+            batches += Batch(track, candidates)
+            return RemoteMusicRepository.PlaybackResolution(null)
+        }
+
+        fun record(row: JsonObject, marked: Boolean, vararg keys: String): List<String> {
+            val paths = keys.mapNotNull { row.primitiveText(it)?.let(::mediaPath) }
+            if (marked) markedPaths.addAll(paths)
+            val first = paths.firstOrNull() ?: return paths
+            for (other in paths.drop(1)) {
+                aliases.getOrPut(first) { mutableSetOf() }.add(other)
+                aliases.getOrPut(other) { mutableSetOf() }.add(first)
+            }
+            return paths
+        }
+
+        fun rejectedPaths(): Set<String> {
+            val rejected = markedPaths.toMutableSet()
+            val pending = ArrayDeque(rejected)
+            while (pending.isNotEmpty()) {
+                for (alias in aliases[pending.removeFirst()].orEmpty()) {
+                    if (rejected.add(alias)) pending.addLast(alias)
+                }
+            }
+            return rejected
+        }
     }
 
     internal fun isAllowedMediaUrl(raw: String?): Boolean {
@@ -656,7 +702,7 @@ internal object QishuiSongProvider {
         json: Json,
         accountGrant: Boolean = false,
         plainOnly: Boolean = false,
-        previewPaths: Set<String> = emptySet(),
+        scan: DownloadScan? = null,
     ): RemoteMusicRepository.PlaybackResolution {
         val seoTrack = root["seo_track"] as? JsonObject
         val track = (seoTrack?.get("track") as? JsonObject) ?: (root["track"] as? JsonObject)
@@ -778,6 +824,7 @@ internal object QishuiSongProvider {
             return RemoteMusicRepository.PlaybackResolution(null, message, observedSong = song)
         }
 
+        if (scan != null) return scan.defer(track, candidates)
         return buildPlayableResolution(
             song = song,
             requestedQuality = requestedQuality,
@@ -785,7 +832,7 @@ internal object QishuiSongProvider {
             candidates = candidates,
             trackDurationMs = trackDurationMs,
             plainOnly = plainOnly,
-            previewPaths = previewPaths,
+            previewPaths = emptySet(),
         )
     }
 
@@ -899,7 +946,6 @@ internal object QishuiSongProvider {
 
     private data class TrackPlayerStats(
         val previewOnly: Boolean,
-        val trustedDuration: Boolean,
         val modelType: Long? = null,
         val videoDurationMs: Long? = null,
         val trackDurationMs: Long? = null,
@@ -907,7 +953,7 @@ internal object QishuiSongProvider {
         val encryptedCount: Int = 0,
     )
 
-    private fun inspectTrackPlayerStats(root: JsonObject, json: Json, previewPaths: MutableSet<String>?): TrackPlayerStats {
+    private fun inspectTrackPlayerStats(root: JsonObject, json: Json, scan: DownloadScan?): TrackPlayerStats {
         val seoTrack = root["seo_track"] as? JsonObject
         val track = (seoTrack?.get("track") as? JsonObject) ?: (root["track"] as? JsonObject)
         val trackPlayer = (root["track_player"] as? JsonObject) ?: (seoTrack?.get("track_player") as? JsonObject)
@@ -927,15 +973,16 @@ internal object QishuiSongProvider {
         val previewOnly = listOfNotNull(root, seoTrack, track, trackPlayer, model, root["data"] as? JsonObject)
             .any { it.isDownloadPreview() }
         var hasPreview = previewOnly
+        val paths = mutableListOf<String>()
         var plain = 0
         var enc = 0
         list.forEach { elem ->
             val row = elem as? JsonObject ?: return@forEach
             val meta = row["video_meta"] as? JsonObject
-            if (previewPaths != null && row.recordPreview(previewPaths,
-                    previewOnly || row.isDownloadPreview() || meta?.isDownloadPreview() == true,
-                    "main_url", "backup_url")) {
-                hasPreview = true
+            if (scan != null) {
+                val marked = previewOnly || row.isDownloadPreview() || meta?.isDownloadPreview() == true
+                if (marked) hasPreview = true
+                paths += scan.record(row, marked, "main_url", "backup_url")
             }
             if (row.hasMediaProtection() || meta?.hasMediaProtection() == true) {
                 enc++
@@ -944,11 +991,14 @@ internal object QishuiSongProvider {
         val videoMs = model?.primitiveDouble("video_duration")?.takeIf { it.isFinite() && it > 0.0 }?.times(1000.0)?.roundToLong()
         val trackMs = track?.primitiveLong("duration")
         // Preview rows can accompany independent full-track metadata. Never inherit the clip's own length.
-        val trusted = track?.isDownloadPreview() != true && trackMs != null && (!hasPreview ||
-            if (videoMs == null) trackMs > 75_000L else trackMs - durationTolerance(trackMs) > videoMs)
+        if (scan != null && track?.isDownloadPreview() != true && trackMs != null) {
+            val longer = if (videoMs == null) trackMs > 75_000L else trackMs - durationTolerance(trackMs) > videoMs
+            scan.durations += { rejected ->
+                trackMs.takeIf { longer || (!hasPreview && paths.none(rejected::contains)) }
+            }
+        }
         return TrackPlayerStats(
             previewOnly = previewOnly,
-            trustedDuration = trusted,
             modelType = trackPlayer?.primitiveLong("video_model_type"),
             videoDurationMs = videoMs,
             trackDurationMs = trackMs,
