@@ -348,7 +348,7 @@ class SongDownloadRepository internal constructor(
         val cdn = checkedDownloadUrl(data.source, data.url)
         val resource = cdn.newBuilder().query(null).fragment(null).build().toString()
         val partial = partials[id]?.takeIf {
-            it.resource == resource && it.grant.identity == grant.identity &&
+            it.resource == resource && it.grant.sameAuthority(grant) &&
                 it.grant.media.source == data.source && it.grant.media.sizeBytes == data.sizeBytes &&
                 it.grant.media.resolvedQuality == data.resolvedQuality && it.grant.media.extension == ext &&
                 it.file.isFile && strongETag(it.etag) != null
@@ -383,11 +383,11 @@ class SongDownloadRepository internal constructor(
                                 status = COMPLETED,
                                 downloadedBytes = finalBytes,
                                 totalBytes = finalBytes,
-                                savedUri = uri.toString(),
+                                savedUri = uri,
                                 savedDisplayPath = target.location.displayPath + "/" + name,
                                 updatedAtMs = System.currentTimeMillis(),
                             )
-                            replaced != null && task.savedUri == replaced.toString() -> task.copy(savedUri = null)
+                            replaced != null && task.savedUri == replaced -> task.copy(savedUri = null)
                             else -> task
                         }
                     } }

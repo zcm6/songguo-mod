@@ -203,8 +203,9 @@ class QqPlaybackAccountRepository internal constructor(
         val generation = nextAttempt()
         trackQrOperation(generation) {
             val ticket = qr.create(type)
+            val operation = currentCoroutineContext().job
             synchronized(attempts) {
-                if (generation != loginGeneration || !isActive) {
+                if (generation != loginGeneration || !operation.isActive) {
                     qr.discard(ticket)
                     throw CancellationException("QQ二维码已失效")
                 }

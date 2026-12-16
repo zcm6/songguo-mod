@@ -57,6 +57,17 @@ class QqAndQishuiDownloadResolutionTest {
         }
     }
 
+    @Test fun qqPreviewPathIgnoresSchemeHostCaseAndQueryButDownloadStillRequiresHttps() {
+        for (preview in listOf("http://fixture.qq.com/sample.mp3", "http://FIXTURE.qq.com/sample.mp3?token=x",
+            "http://other.qq.com/sample.mp3", "http://fixture.qq.com/%73ample.mp3")) {
+            val result = vkey(purl = base + "sample.mp3", preview = preview)
+            assertNull(preview, result.song)
+            assertEquals("仅提供 30 秒试听不支持下载", result.message)
+        }
+        assertNull(vkey(purl = "http://fixture.qq.com/full.mp3").song)
+        assertNotNull(vkey(purl = base + "full.mp3", preview = "http://fixture.qq.com/sample.mp3").song)
+    }
+
     private fun track(
         codec: String = "aac", quality: String = "higher", duration: Int = 198, extra: String = "",
         player: String = "", info: Boolean = false, millis: Long = 198000,
@@ -111,6 +122,36 @@ class QqAndQishuiDownloadResolutionTest {
         }
         assertEquals(PlaybackQuality.STANDARD, fallback.song?.resolvedPlaybackQuality)
         assertNull(fallback.song!!.qishuiPlayback)
+    }
+
+    @Test fun laterLosslessClipCannotReplaceConfirmedFullTrackEvenThroughPlayerInfo() = runBlocking {
+        for (viaInfo in listOf(false, true)) {
+            val result = resolve(song = qishui.copy(durationMs = 0)) { request ->
+                200 to when (request.url.encodedPath) {
+                    "/luna/track" -> track()
+                    "/luna/h5/track_v2" -> track("flac", "lossless", 30, info = viaInfo, millis = 30000,
+                        extra = if (viaInfo) ""","encrypt":true""" else "")
+                    "/info" -> info().replace("198", "30").replace("highest", "lossless").replace("aac", "flac")
+                    else -> "{}"
+                }
+            }
+            assertEquals(198000L, result.song?.durationMs)
+            assertEquals("$media/higher", result.song?.remoteStreamUrl)
+        }
+    }
+
+    @Test fun confirmedDurationSurvivesEvenWhenFirstResponseIsEncrypted() = runBlocking {
+        val result = resolve(song = qishui.copy(durationMs = 0)) { request ->
+            200 to if (request.url.encodedPath == "/luna/track") track(extra = ""","encrypt":true""")
+                else track("flac", "lossless", 30, millis = 30000)
+        }
+        assertNull(result.song)
+    }
+
+    @Test fun transportAndMalformedResponsesAreNotReportedAsPermissionDenials() = runBlocking {
+        assertEquals("汽水音乐连接失败，请稍后重试", resolve { throw java.io.IOException("offline") }.message)
+        assertEquals("汽水音乐返回的播放资料不完整，请重试", resolve { 200 to "{" }.message)
+        assertEquals("汽水音乐播放地址获取失败（HTTP 503）", resolve { 503 to "" }.message)
     }
 
     @Test fun encryptedAndIncompleteStreamsRemainDistinctAndNeverCreateSessions() = runBlocking {

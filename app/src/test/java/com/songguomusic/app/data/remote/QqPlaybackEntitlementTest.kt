@@ -8,6 +8,11 @@ import com.songguomusic.app.data.model.withPlaybackQuality
 import com.songguomusic.app.data.model.withPlaybackQualityAvailability
 import com.songguomusic.app.data.remote.catalog.parseQqCatalogSong
 import com.songguomusic.app.data.remote.catalog.qqHasPlaybackPayFlag
+import com.songguomusic.app.data.model.MusicSource
+import com.songguomusic.app.player.*
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -106,6 +111,32 @@ class QqPlaybackEntitlementTest {
         assertNull(observed.resolvedPlaybackQuality)
         assertTrue(observed.remoteHeaders.isEmpty())
         assertFalse(observed.isTrial)
+    }
+
+    @Test fun dedicatedDenialFeedsQueueGracePeriodWithoutPublishingPrimaryBadge() = runBlocking {
+        val first = track.copy(platformData = track.platformData - "pay_play" - "pay_month" - "price_track" - "pay_down")
+        val queue = listOf(first, first.copy(id = 99, remoteId = "other", platformData = mapOf("songmid" to "other")))
+        val badges = QqPlaybackBadgeObservations()
+        val session = PlatformSession(MusicSource.QQ, true, true, account, credentialGeneration = "gen")
+        val identity = PlaybackRequestIdentity(first, PlaybackQuality.STANDARD, true,
+            PlaybackAuthorizationScope(account, "fixture", null, true, null, null, dedicated = true))
+        val snapshot = RemoteMusicRepository.PlaybackResolutionSnapshot(identity, account, "fixture", null, "gen", false, null, true)
+        val denied = resolve(row(tip = onlyVip), row(file = aac), selected = first)
+        val result = denied.qqPlaybackResult(snapshot, badges)
+        assertTrue(result.vipRequired)
+        assertTrue(requireNotNull(result.qqVipDeniedMetadata(first, queue)).qqHasPlaybackPayFlag())
+        var elapsed = 0L
+        var notices = 0
+        val next = QqVipQueueAdvance().nextAfterDenial("a", listOf("a", "b"), { 0 }, { true },
+            PlayMode.LIST_LOOP, ShuffleQueueNavigator(kotlin.random.Random(1)), { notices++ }, { elapsed += it })
+        assertEquals(3000L, elapsed)
+        assertEquals(1, notices)
+        assertEquals(1, next)
+        val rows = badges.applyTo(flowOf(queue), flowOf(session))
+        assertEquals(queue, rows.first())
+        val main = RemoteMusicRepository.PlaybackResolutionSnapshot(identity, account, "fixture", null, "gen", false, null, false)
+        denied.qqPlaybackResult(main, badges)
+        assertTrue(rows.first().first().qqHasPlaybackPayFlag())
     }
 
     @Test fun optionalEchoesAreUnnecessaryForAnUnambiguousSingleSongStandardRequest() {

@@ -708,7 +708,7 @@ class SongDownloadRepositoryTest {
         }
         override suspend fun deleteSaved(uri: Uri, stillOwned: () -> Boolean) = error("Unexpected file deletion")
         override suspend fun save(location: DownloadLocation, fileName: String, source: File, overwrite: Boolean,
-            beforePublish: suspend () -> Unit, onPublished: (Uri, Uri?) -> Unit): Uri? {
+            beforePublish: suspend () -> Unit, onPublished: (String, String?) -> Unit): String? {
             beforePublish()
             saveCalls.incrementAndGet()
             saved.complete(location to overwrite)

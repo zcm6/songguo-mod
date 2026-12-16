@@ -8,6 +8,12 @@ import com.songguomusic.app.data.prefs.SettingsRepository
 import com.songguomusic.app.data.prefs.withPreferenceStore
 import com.songguomusic.app.data.remote.*
 import com.songguomusic.app.network.SongHttpClients
+import com.songguomusic.app.player.PlaybackAudioFadeControllerTest.Overlap
+import com.songguomusic.app.player.PlaybackFocusRequest
+import com.songguomusic.app.player.PlaybackInvalidation
+import com.songguomusic.app.player.PrimaryPlaybackController
+import com.songguomusic.app.player.ScopedPlaybackCache
+import com.songguomusic.app.player.SharedAudioFocusManager
 import java.io.File
 import java.io.IOException
 import okio.Buffer
@@ -16,6 +22,11 @@ import okio.Timeout
 import okio.buffer
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.serialization.json.Json
+import javax.crypto.KeyGenerator
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import okhttp3.*
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.*
@@ -38,6 +49,10 @@ class MultiSourceDownloadRepositoryTest {
     private var customResponse: ((Call, Response.Builder) -> Response)? = null
     private var redirect: (Request) -> String? = { null }
 
+    private var primary: PlatformSession? = null
+    private var dedicatedSession: (suspend () -> NeteaseSession)? = null
+    private var publish = false
+
     private fun identity(song: Song, q: PlaybackQuality, generation: String) = PlaybackRequestIdentity(song, q, true,
         PlaybackAuthorizationScope("42", "fixture", true, true, null, null,
             dedicated = true, platformCredentialGeneration = generation))
@@ -50,10 +65,11 @@ class MultiSourceDownloadRepositoryTest {
         override fun releaseUnusedTreePermissions(activeTreeUri: String?, referencedTreeUris: Set<String>) = Unit
         override suspend fun deleteSaved(uri: Uri, stillOwned: () -> Boolean) = Unit
         override suspend fun save(location: DownloadLocation, fileName: String, source: File, overwrite: Boolean,
-            beforePublish: suspend () -> Unit, onPublished: (Uri, Uri?) -> Unit): Uri? {
+            beforePublish: suspend () -> Unit, onPublished: (String, String?) -> Unit): String? {
             beforePublish()
             check(source.readBytes().takeLast(payload.size) == payload.toList())
             saved++
+            if (publish) return "content://fixture/$fileName".also { onPublished(it, null) }
             return null
         }
     }
@@ -81,10 +97,13 @@ class MultiSourceDownloadRepositoryTest {
                 val media = ResolvedDownloadMedia(song.source, "https://$host/a?signature=private", "mp3", q,
                     payload.size.toLong(), headers)
                 check("private" !in media.toString() && "secret" !in media.toString())
-                RemoteMusicRepository.DownloadGrant(media, identity(song, q, "old"))
+                val generation = dedicatedSession?.invoke()?.credentialGeneration ?: "old"
+                val snapshot = RemoteMusicRepository.PlaybackResolutionSnapshot(identity(song, q, generation),
+                    "42", "fixture", null, generation, false, null, true)
+                resolveGrantedDownload({ snapshot }, { error("Unexpected expiry") }, { primary }) { media }
             }, { song, q, grant ->
-                val generation = if (++checks == rejectAt) "new" else "old"
-                grant.requireCurrent(identity(song, q, generation))
+                val generation = if (++checks == rejectAt) "new" else dedicatedSession?.invoke()?.credentialGeneration ?: "old"
+                grant.requireCurrent(identity(song, q, generation), primary)
             }, { null })
             try {
                 withTimeout(10000) { block(repo) }
@@ -105,6 +124,114 @@ class MultiSourceDownloadRepositoryTest {
                 DownloadTaskStatus.CANCELLED) }.single()
         }
         return checkNotNull(terminal)
+    }
+
+    private suspend fun duringTransfer(source: MusicSource, change: suspend () -> Unit): DownloadTask {
+        publish = true
+        saved = 0
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        customResponse = { _, reply ->
+            val stream = object : okio.ForwardingSource(Buffer().write(payload)) {
+                override fun read(sink: Buffer, byteCount: Long): Long {
+                    entered.complete(Unit)
+                    check(release.await(10, TimeUnit.SECONDS))
+                    return super.read(sink, byteCount)
+                }
+            }.buffer()
+            reply.code(200).body(object : ResponseBody() {
+                override fun contentLength() = payload.size.toLong()
+                override fun contentType() = null
+                override fun source() = stream
+            }).build()
+        }
+        var terminal: DownloadTask? = null
+        runRepo { repo ->
+            repo.enqueueDownloads(listOf(track.copy(source = source)), quality)
+            try {
+                entered.await()
+                assertEquals(DownloadTaskStatus.DOWNLOADING, repo.tasks.value.single().status)
+                change()
+            } finally { release.countDown() }
+            terminal = repo.tasks.first { !it.single().status.isUnfinished }.single()
+        }
+        return checkNotNull(terminal)
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    @Test fun primaryLogoutOrReloginRevokesDedicatedDownloadWithoutChangingPlayback() = runBlocking {
+        for (source in listOf(MusicSource.QQ, MusicSource.QISHUI)) {
+            val loggedIn = PlatformSession(source, true, true, "7", credentialGeneration = "main")
+            val scene = Overlap(this)
+            val deck = scene.outgoing
+            val focus = SharedAudioFocusManager({ PlaybackFocusRequest({ error("Unexpected focus request") }) {} },
+                false, {}, { false }, {})
+            val player = PrimaryPlaybackController(scene.accounts, focus, { deck.player }, { deck.media }, {}, { false })
+            val media = player.identity(track.copy(source = source, remoteStreamUrl = "https://fixture.invalid/full",
+                platformData = mapOf(PRIVATE_PLAYBACK_MARKER to "dedicated")), 1)
+            deck.media = media
+            val invalidation = PlaybackInvalidation(ScopedPlaybackCache(scene.accounts), player, scene.fade,
+                { null }, { false }, { fail() }, { fail() })
+            for (after in listOf(null, loggedIn.copy(loggedIn = false), loggedIn.copy(credentialGeneration = "next"))) {
+                primary = loggedIn
+                val failure = duringTransfer(source) {
+                    primary = after
+                    if (source == MusicSource.QQ) invalidation.primaryQqChanged(true) { fail("QQ interrupted") }
+                    else invalidation.primaryQishuiChanged(true) { fail("Qishui interrupted") }
+                }
+                assertEquals(DownloadTaskStatus.FAILED, failure.status)
+                assertEquals("账号已变更，请重新下载", failure.errorMessage)
+                assertNull(failure.savedUri)
+                assertEquals(0, saved)
+                assertSame(media, deck.media)
+                assertTrue(deck.playing)
+                assertTrue(scene.accounts.isCurrent(media.owner))
+            }
+            primary = null
+            assertEquals(DownloadTaskStatus.COMPLETED, duringTransfer(source) {}.status)
+        }
+    }
+
+    @Test fun sameNeteaseRefreshCompletesButRebindOrRightsChangesInvalidateTheGrant() = runBlocking {
+        withPreferenceStore(File(folder.root, "auth.preferences_pb")) { store ->
+            withPreferenceStore(File(folder.root, "private.preferences_pb")) { prefs ->
+                val background = SupervisorJob()
+                val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+                var profile = NeteaseSessionProfile(42L, "test", vipType = 11, svipKnown = true, svipActive = true)
+                val account = NeteasePlaybackAccountRepository(store, SettingsRepository(prefs), Json,
+                    AccountSessionCipher { key }, { _, _ -> profile }, flowOf(null), { error("Unexpected main account") },
+                    CoroutineScope(background + Dispatchers.IO))
+                try {
+                    val cookie = "MUSIC_U=fixture"
+                    account.importCookie(cookie).getOrThrow()
+                    dedicatedSession = { checkNotNull(account.activeSession()) }
+                    val source = MusicSource.NETEASE
+                    val original = account.activeSession()!!.credentialGeneration
+                    val completed = duringTransfer(source) {
+                        assertEquals(DedicatedRefreshOutcome.REFRESHED, account.refreshSessionAndSvipOutcome())
+                    }
+                    assertEquals(DownloadTaskStatus.COMPLETED, completed.status)
+                    assertEquals(1, saved)
+                    assertEquals(original, account.activeSession()!!.credentialGeneration)
+                    profile = profile.copy(nickname = "renamed")
+                    account.refreshSessionAndSvipOutcome()
+                    assertEquals(profile, account.activeSession()!!.profile)
+                    assertEquals(original, account.activeSession()!!.credentialGeneration)
+                    val changed = duringTransfer(source) {
+                        profile = profile.copy(svipActive = false)
+                        account.refreshSessionAndSvipOutcome()
+                    }
+                    assertEquals(DownloadTaskStatus.FAILED, changed.status)
+                    for (credentials in listOf(cookie, "MUSIC_U=replacement")) {
+                        val rebound = duringTransfer(source) { account.importCookie(credentials).getOrThrow() }
+                        assertEquals(DownloadTaskStatus.FAILED, rebound.status)
+                        assertEquals(0, saved)
+                    }
+                    account.clearSession()
+                    assertNull(account.activeSession())
+                } finally { background.cancelAndJoin() }
+            }
+        }
     }
 
     @Test fun mixedCandidatesConflictNamesAndNormalizedQualities() = runBlocking {

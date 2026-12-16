@@ -36,7 +36,7 @@ class Mp4M4aLosslessTaggerTest {
             offsets.forEach { if (wide) writeLong(it.toLong()) else writeInt(it) }
         })))))
     private fun movie(offsets: List<Int>, oldSize: Int = 0) = box("moov", box("mvhd") +
-        track(offsets, false) + track(offsets, true) + box("mvex") +
+        track(offsets, false) + track(offsets, true) +
         box("udta", box("keep", "opaque".toByteArray()) +
             box("meta", ByteArray(4) + box("free", ByteArray(oldSize)))), large = true)
 
@@ -64,7 +64,7 @@ class Mp4M4aLosslessTaggerTest {
                 assertEquals(2, buf.int)
                 pos.forEach { assertEquals(it.toLong(), if (name == "stco") buf.int.toLong() else buf.long) }
             }
-            for (name in listOf("mvhd", "mvex", "keepopaque", "mdirappl", "ilst", "©nam", "©ART", "©alb",
+            for (name in listOf("mvhd", "keepopaque", "mdirappl", "ilst", "©nam", "©ART", "©alb",
                 "aART", "©cmt", "trkn", "covr")) assertTrue(name, name in text)
             assertTrue("标题" in out.toString(Charsets.UTF_8))
             assertFalse("free" in text)
@@ -72,6 +72,19 @@ class Mp4M4aLosslessTaggerTest {
             assertEquals(13, ByteBuffer.wrap(out).getInt(covr + 12))
             assertArrayEquals(jpeg, out.copyOfRange(covr + 20, covr + 20 + jpeg.size))
             assertEquals(37, ByteBuffer.wrap(out).getInt(text.indexOf("trkn") + 20))
+        }
+    }
+
+    @Test fun eachFragmentMarkerIndependentlyPreventsTruncatingAnExistingTarget() {
+        target.writeText("untouched")
+        for (name in listOf("moof", "mvex", "mfra", "sidx")) {
+            val movie = box("moov", box("trak") + if (name == "mvex") box(name) else byteArrayOf())
+            source.writeBytes(ftyp + movie + box("mdat", second) + if (name == "mvex") byteArrayOf() else box(name))
+            val failure = assertThrows(IllegalStateException::class.java) {
+                LosslessAudioTagger.rewrite(source, target, "mp4", tags, null)
+            }
+            assertTrue(name, "分片" in failure.message.orEmpty())
+            assertEquals("untouched", target.readText())
         }
     }
 

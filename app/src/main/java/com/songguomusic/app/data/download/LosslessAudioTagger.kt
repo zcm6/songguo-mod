@@ -235,9 +235,11 @@ private class Mp4TagWriter(
         val length get() = end - payload
     }
 
-    private val protected = setOf("enca", "encv", "sinf", "schm", "schi", "tenc", "pssh", "frma")
+    private val protected = setOf("drms", "drmi", "enca", "encv", "sinf", "schm", "schi", "tenc", "pssh", "frma")
+    private val fragmented = setOf("moof", "mvex", "mfra", "sidx")
+    private val audioEntries = setOf("mp4a", "alac", "ac-3", "ec-3", "fLaC", "Opus", ".mp3")
     private val containers = setOf("moov", "trak", "mdia", "minf", "stbl", "udta", "ilst", "edts", "dinf",
-        "mvex", "moof", "traf", "mfra", "tref", "wave", "meco", "hnti", "strk", "sinf", "schi")
+        "traf", "tref", "wave", "meco", "hnti", "strk")
     private val tables = mutableListOf<Box>()
     private val movie = mutableListOf<Box>()
     private val userData = mutableListOf<Box>()
@@ -257,6 +259,7 @@ private class Mp4TagWriter(
             val short = uint()
             val type = String(ByteArray(4).also(input::readFully), Charsets.ISO_8859_1)
             check(type !in protected) { "检测到受保护的加密音频容器，已拒绝保存" }
+            check(type !in fragmented) { "暂不支持分片 MP4 音频，已拒绝保存" }
             val size = when (short) {
                 0L -> {
                     check(depth == 0)
@@ -273,11 +276,8 @@ private class Mp4TagWriter(
             children += box
             if (type == "stco" || type == "co64") tables += box
             val prefix = when {
-                type in containers || parent == "ilst" -> 0L
-                type == "meta" -> 4L
-                type == "stsd" || type == "dref" -> 8L
-                type == "ipro" -> 6L
-                type in setOf("mp4a", "alac", "ac-3", "ec-3", "fLaC", "Opus") && parent == "stsd" -> {
+                parent == "stsd" -> {
+                    check(type in audioEntries) { "无法识别的 MP4 音频采样条目，已拒绝保存" }
                     check(box.length >= 28)
                     input.seek(box.payload + 8)
                     when (input.readUnsignedShort()) {
@@ -287,7 +287,10 @@ private class Mp4TagWriter(
                         else -> error("不支持的 MP4 音频描述")
                     }
                 }
-                type in setOf("avc1", "hvc1", "hev1", "mp4v") && parent == "stsd" -> 78L
+                type in containers || parent == "ilst" -> 0L
+                type == "meta" -> 4L
+                type == "stsd" || type == "dref" -> 8L
+                type == "ipro" -> 6L
                 else -> null
             }
             if (prefix != null) {

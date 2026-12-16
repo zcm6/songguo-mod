@@ -11,6 +11,11 @@ import java.util.Base64
 import javax.crypto.KeyGenerator
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.serialization.json.Json
+import okhttp3.*
+import okhttp3.ResponseBody.Companion.toResponseBody
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -38,6 +43,7 @@ class QqPlaybackAccountRepositoryTest {
     private lateinit var repo: QqPlaybackAccountRepository
     private lateinit var settings: SettingsRepository
     private lateinit var auth: DataStore<Preferences>
+    private lateinit var backgroundScope: CoroutineScope
 
     private fun exercise(block: suspend CoroutineScope.() -> Unit) = runBlocking {
         withTimeout(15_000) {
@@ -46,11 +52,12 @@ class QqPlaybackAccountRepositoryTest {
                     settings = SettingsRepository(store)
                     auth = credentials
                     val background = SupervisorJob()
+                    backgroundScope = CoroutineScope(background + Dispatchers.IO)
                     repo = QqPlaybackAccountRepository(credentials, settings.qqDedicatedPlaybackAccountEnabled,
                         settings::setQqDedicatedPlaybackAccountEnabled, { _, _ ->
                             calls++
                             identify()
-                        }, qr, cipher, CoroutineScope(background + Dispatchers.IO))
+                        }, qr, cipher, backgroundScope)
                     try {
                         coroutineScope(block)
                     } finally {
@@ -132,6 +139,67 @@ class QqPlaybackAccountRepositoryTest {
         assertTrue(poll.isCancelled)
         assertTrue(ticket.id in qr.discarded)
         assertNull(repo.activeSession())
+    }
+
+    @Test fun cancelledPrimaryAndDedicatedQrCreationAbortHttpAndLeaveNoTicket() = exercise {
+        for (dedicated in listOf(true, false)) for (path in listOf("/ptqrshow", "/connect/qrconnect", "/connect/qrcode/fixture")) {
+            val entered = CompletableDeferred<Call>()
+            val release = CountDownLatch(1)
+            val client = qrClient { call ->
+                if (call.request().url.encodedPath == path) {
+                    entered.complete(call)
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+            }
+            val login = platformLogin(client)
+            val account = QqPlaybackAccountRepository(auth, flowOf(true), {}, { _, _ -> profile },
+                login.dedicatedQqQr, cipher, backgroundScope)
+            val type = if (path == "/ptqrshow") PlatformQrLoginType.QQ else PlatformQrLoginType.QQ_WECHAT
+            val initial = login.pendingCount
+            val job = launch { if (dedicated) account.createQrTicket(type) else login.create(type) }
+            val call = try {
+                entered.await().also { if (dedicated) account.cancelLogin() else job.cancel() }
+            } finally { release.countDown() }
+            job.join()
+            assertTrue(job.isCancelled)
+            assertEquals(path, initial, login.pendingCount)
+            assertTrue(path, call.isCanceled())
+        }
+    }
+
+    private fun platformLogin(client: OkHttpClient, clock: () -> Long = System::currentTimeMillis) =
+        PlatformQrLoginRepository(client, Json, { error("Unexpected account write") },
+            { error("Unexpected passport") }, { error("Unexpected Bodian call") }, clock)
+
+    private fun qrClient(before: (Call) -> Unit) = OkHttpClient.Builder().addInterceptor { chain ->
+        before(chain.call())
+        val text = when (chain.request().url.encodedPath) {
+            "/connect/qrconnect" -> "/connect/qrcode/fixture"
+            "/ptqrlogin" -> "ptuiCB('66','','','','waiting')"
+            "/connect/l/qrconnect" -> "wx_errcode=408"
+            else -> "fixture-image"
+        }
+        Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).message("fixture").code(200)
+            .header("Set-Cookie", "qrsig=fixture; Path=/").body(text.toResponseBody()).build()
+    }.build()
+
+    @Test fun newQrCleansExpiredCookiesWithoutDiscardingLiveTicketsOrCrossingScopes() = exercise {
+        var now = System.currentTimeMillis()
+        val login = platformLogin(qrClient {}) { now }
+        val old = login.create(PlatformQrLoginType.QQ)
+        val live = login.create(PlatformQrLoginType.QQ_WECHAT)
+        assertSame(PlatformQrLoginResult.Waiting, login.check(old))
+        now = old.expiresAt
+        val dedicated = login.dedicatedQqQr.create(PlatformQrLoginType.QQ)
+        assertEquals(2, login.pendingCount)
+        assertSame(PlatformQrLoginResult.Expired, login.check(old))
+        assertSame(PlatformQrLoginResult.Waiting, login.check(live))
+        login.discard(dedicated)
+        assertSame(PlatformQrLoginResult.Expired, login.check(dedicated))
+        assertEquals(2, login.pendingCount)
+        login.dedicatedQqQr.discard(dedicated)
+        login.discard(live)
+        assertEquals(0, login.pendingCount)
     }
 
     @Test fun refreshRetainsCiphertextForTransientFailuresButRevokesDefinitiveDenials() = exercise {

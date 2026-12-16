@@ -246,20 +246,16 @@ class RemoteMusicRepository @Inject constructor(
                 // playback_available_qualities / netease_quality_catalog_*), while keeping
                 // `identity.song` (stripped) solely for stable cache/dedup key equality.
                 val resolveInput = if (song.usesPrivatePlaybackAccount) identity.song else song.withoutResolvedPlaybackQuality()
-                resolvePlaybackUncoordinated(resolveInput, qualityOverride, snapshot).also { resolved ->
-                    val resolvedSong = resolved.song
-                    if (song.source == MusicSource.QISHUI &&
-                        capturePlaybackSnapshot(song, qualityOverride).identity != identity) return@also
-                    if (song.source == MusicSource.QQ && (resolvedSong != null || resolved.observedSong != null)) {
-                        // Only primary playback may publish observations to the primary QQ library.
-                        if (capturePlaybackSnapshot(song, qualityOverride).identity != identity) return@also
-                        if (!snapshot.dedicated) qqBadgeObservations.record(snapshot.primaryAccount, snapshot.platformCredentialGeneration, identity.song, resolved)
-                    }
-                    if (resolvedSong != null && !resolvedSong.isTrial && resolvedSong.qishuiPlayback == null &&
-                        !resolvedSong.remoteStreamUrl.isNullOrBlank()) {
-                        playbackResolutionCache.put(identity, resolved)
-                    }
+                val result = resolvePlaybackUncoordinated(resolveInput, qualityOverride, snapshot)
+                if ((song.source == MusicSource.QISHUI || song.source == MusicSource.QQ) &&
+                    capturePlaybackSnapshot(song, qualityOverride).identity != identity) return@executeCurrent result
+                val resolved = if (song.source == MusicSource.QQ) result.qqPlaybackResult(snapshot, qqBadgeObservations) else result
+                val resolvedSong = resolved.song
+                if (resolvedSong != null && !resolvedSong.isTrial && resolvedSong.qishuiPlayback == null &&
+                    !resolvedSong.remoteStreamUrl.isNullOrBlank()) {
+                    playbackResolutionCache.put(identity, resolved)
                 }
+                resolved
             },
             scopeChanged = { PlaybackResolution(null, "账号或播放设置正在变化，请重试") },
         )
@@ -268,21 +264,37 @@ class RemoteMusicRepository @Inject constructor(
     private val downloadPacing = kotlinx.coroutines.sync.Mutex()
     private var nextDownloadRequestMs = 0L
 
-    internal class DownloadGrant(val media: ResolvedDownloadMedia, val identity: PlaybackRequestIdentity) {
-        fun requireCurrent(current: PlaybackRequestIdentity) {
-            check(current == identity && current.song.source == media.source) { "账号已变更，请重新下载" }
+    internal class DownloadGrant(
+        val media: ResolvedDownloadMedia,
+        val identity: PlaybackRequestIdentity,
+        primary: PlatformSession? = null,
+    ) {
+        // Only downloads bind the primary login alongside a dedicated playback identity.
+        private val primaryLogin = primary.loginKey()
+        private fun PlatformSession?.loginKey() = this?.takeIf { it.loggedIn }?.let { it.userId to it.credentialGeneration }
+
+        fun sameAuthority(other: DownloadGrant) = identity == other.identity && primaryLogin == other.primaryLogin
+
+        fun requireCurrent(current: PlaybackRequestIdentity, primary: PlatformSession? = null) {
+            check(current == identity && current.song.source == media.source && primary.loginKey() == primaryLogin) {
+                "账号已变更，请重新下载"
+            }
         }
     }
 
     internal suspend fun requireCurrentGrant(song: Song, quality: PlaybackQuality, grant: DownloadGrant) {
-        grant.requireCurrent(capturePlaybackSnapshot(song, quality).identity)
+        grant.requireCurrent(capturePlaybackSnapshot(song, quality).identity, downloadPrimarySession(song.source))
     }
+
+    private suspend fun downloadPrimarySession(source: MusicSource): PlatformSession? =
+        if (source == MusicSource.QQ || source == MusicSource.QISHUI) platformAccounts.session(source).first() else null
 
     /** No flight sharing, playback cache, badge observations or online licenses on this path. */
     internal suspend fun resolveDownload(song: Song, quality: PlaybackQuality): DownloadGrant {
         check(song.source.supportsSongDownload()) { "该音源暂不支持下载" }
         val grant = resolveGrantedDownload(
             capture = { capturePlaybackSnapshot(song, quality) },
+            primarySession = { downloadPrimarySession(song.source) },
             expire = { snapshot ->
                 val cookie = checkNotNull(snapshot.primaryCookie)
                 when (song.source) {
@@ -440,11 +452,8 @@ class RemoteMusicRepository @Inject constructor(
             if (song.source == MusicSource.QQ) {
                 if (primary.sessionExpired) {
                     dedicatedQqAccounts.markExpiredIfMatching(checkNotNull(snapshot.primaryCookie), snapshot.platformCredentialGeneration)
-                    return primary
                 }
-                val item = primary.song ?: return primary.copy(observedSong = null)
-                return primary.copy(song = item.copy(platformData = item.platformData + (PRIVATE_PLAYBACK_MARKER to "dedicated")),
-                    observedSong = null)
+                return primary
             }
             if (song.source == MusicSource.QISHUI) {
                 return primary.dedicatedQishuiResult {
@@ -959,20 +968,36 @@ internal fun strictPlaybackQualityFailure(
     }
 }
 
+internal fun RemoteMusicRepository.PlaybackResolution.qqPlaybackResult(
+    snapshot: RemoteMusicRepository.PlaybackResolutionSnapshot,
+    badges: QqPlaybackBadgeObservations,
+): RemoteMusicRepository.PlaybackResolution {
+    if (!snapshot.dedicated) {
+        badges.record(snapshot.primaryAccount, snapshot.platformCredentialGeneration, snapshot.identity.song, this)
+        return this
+    }
+    if (sessionExpired) return this
+    val item = song ?: return this
+    return copy(song = item.copy(platformData = item.platformData + (PRIVATE_PLAYBACK_MARKER to "dedicated")),
+        observedSong = null)
+}
+
 /** A null result is reserved for a definitive auth denial. Never retry a user-initiated switch. */
 internal suspend fun resolveGrantedDownload(
     capture: suspend () -> RemoteMusicRepository.PlaybackResolutionSnapshot,
     expire: suspend (RemoteMusicRepository.PlaybackResolutionSnapshot) -> Unit,
+    primarySession: suspend () -> PlatformSession? = { null },
     request: suspend (RemoteMusicRepository.PlaybackResolutionSnapshot) -> ResolvedDownloadMedia?,
 ): RemoteMusicRepository.DownloadGrant {
     val original = capture()
+    val primary = primarySession()
     val media = request(original)
-    if (media != null) return RemoteMusicRepository.DownloadGrant(media, original.identity)
+    if (media != null) return RemoteMusicRepository.DownloadGrant(media, original.identity, primary)
     check(original.dedicated && capture().identity == original.identity) { "账号已变更或登录已失效，请重新下载" }
     expire(original)
     val fallback = capture()
     check(!fallback.dedicated) { "账号已变更，请重新下载" }
-    return RemoteMusicRepository.DownloadGrant(checkNotNull(request(fallback)) { "账号登录已失效" }, fallback.identity)
+    return RemoteMusicRepository.DownloadGrant(checkNotNull(request(fallback)) { "账号登录已失效" }, fallback.identity, primary)
 }
 
 private class DownloadSessionExpired : IllegalStateException("账号登录已失效")

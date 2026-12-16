@@ -208,7 +208,8 @@ internal fun parseQqPlaybackResponse(
         }
         val rows = infos.filterIsInstance<JsonObject>()
         val previews = rows.mapNotNull { it.qqVkeyText("opi30surl") }.filter(String::isNotBlank)
-        val previewPaths = previews.mapNotNull { downloadUrl(it)?.encodedPath }.toSet()
+        // Preview evidence can use HTTP or another CDN. Only purl is a transport candidate.
+        val previewPaths = previews.mapNotNull { qqStreamUrl(it, safeBase)?.pathSegments }.toSet()
         var encrypted = false
         for (candidate in qqPlaybackCandidates(requested)) {
             if (candidate !in candidates) continue
@@ -225,7 +226,7 @@ internal fun parseQqPlaybackResponse(
                 val full = downloadUrl(raw) ?: continue
                 val served = full.pathSegments.last()
                 if (served.matches(Regex("""[A-Z][A-Z0-9]{3}[a-zA-Z0-9]+\.(?:mp3|m4a|flac)""")) && served != filename) continue
-                if (raw in previews || full.encodedPath in previewPaths ||
+                if (raw in previews || full.pathSegments in previewPaths ||
                     full.pathSegments.any { it.contains("preview", ignoreCase = true) }) continue
                 return RemoteMusicRepository.PlaybackResolution(
                     track.copy(remoteStreamUrl = full.toString(), isTrial = false, qishuiPlayback = null,

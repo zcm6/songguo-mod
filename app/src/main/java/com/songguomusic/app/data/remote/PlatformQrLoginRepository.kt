@@ -16,6 +16,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeoutOrNull
@@ -252,20 +253,31 @@ internal class QishuiVerificationSlots<T : Any> {
 
 /** Direct QR protocols used by the official QQ/WeChat and Kugou login clients. */
 @Singleton
-class PlatformQrLoginRepository @Inject internal constructor(
+class PlatformQrLoginRepository internal constructor(
     private val client: OkHttpClient,
     private val json: Json,
-    private val accounts: PlatformAccountRepository,
-    private val qishuiPassport: QishuiPassportWebRuntime,
-    private val bodianApi: BodianApiClient,
+    accounts: () -> PlatformAccountRepository,
+    qishuiPassport: () -> QishuiPassportWebRuntime,
+    bodianApi: () -> BodianApiClient,
+    private val now: () -> Long,
 ) {
+    @Inject internal constructor(
+        client: OkHttpClient, json: Json, accounts: PlatformAccountRepository,
+        qishuiPassport: QishuiPassportWebRuntime, bodianApi: BodianApiClient,
+    ) : this(client, json, { accounts }, { qishuiPassport }, { bodianApi }, System::currentTimeMillis)
+
+    private val accounts by lazy(accounts)
+    private val qishuiPassport by lazy(qishuiPassport)
+    private val bodianApi by lazy(bodianApi)
     private sealed interface Pending {
+        sealed class QqLogin(val scope: DedicatedQrScope, val expiresAt: Long) : Pending
         class Qq(
-            val scope: DedicatedQrScope,
+            scope: DedicatedQrScope,
+            expiresAt: Long,
             val qrsig: String,
             val cookies: ConcurrentHashMap<String, String>,
-        ) : Pending
-        class Wechat(val scope: DedicatedQrScope, val uuid: String, val state: String) : Pending
+        ) : QqLogin(scope, expiresAt)
+        class Wechat(scope: DedicatedQrScope, expiresAt: Long, val uuid: String, val state: String) : QqLogin(scope, expiresAt)
         data class Kugou(val key: String, val edition: KugouClientEdition, val cookies: MutableMap<String, String>) : Pending
         class Qishui(
             val scope: QishuiLoginScope,
@@ -287,22 +299,13 @@ class PlatformQrLoginRepository @Inject internal constructor(
     internal val qishuiVerification = verificationPrompts[QishuiLoginScope.MAIN].asStateFlow()
     internal val dedicatedQishuiVerification = verificationPrompts[QishuiLoginScope.DEDICATED].asStateFlow()
     private val pending = ConcurrentHashMap<String, Pending>()
+    internal val pendingCount get() = pending.size
 
     private val Pending.qqScope: DedicatedQrScope?
-        get() = when (this) {
-            is Pending.Qq -> scope
-            is Pending.Wechat -> scope
-            else -> null
-        }
+        get() = (this as? Pending.QqLogin)?.scope
 
     internal val dedicatedQqQr: DedicatedQqQr = object : DedicatedQqQr {
-        override suspend fun create(type: PlatformQrLoginType) = withContext(Dispatchers.IO) {
-            when (type) {
-                PlatformQrLoginType.QQ -> createQq(DedicatedQrScope.DEDICATED)
-                PlatformQrLoginType.QQ_WECHAT -> createWechat(DedicatedQrScope.DEDICATED)
-                else -> error("仅支持 QQ 或微信扫码")
-            }
-        }
+        override suspend fun create(type: PlatformQrLoginType) = createQqTicket(type, DedicatedQrScope.DEDICATED)
 
         override suspend fun check(ticket: PlatformQrLoginTicket, save: suspend (String) -> PlatformSession) =
             checkScoped(ticket, QishuiLoginScope.MAIN, save, DedicatedQrScope.DEDICATED)
@@ -324,14 +327,11 @@ class PlatformQrLoginRepository @Inject internal constructor(
         }
     }
 
-    suspend fun create(type: PlatformQrLoginType): PlatformQrLoginTicket = withContext(Dispatchers.IO) {
-        when (type) {
-            PlatformQrLoginType.QQ -> createQq()
-            PlatformQrLoginType.QQ_WECHAT -> createWechat()
-            PlatformQrLoginType.KUGOU, PlatformQrLoginType.KUGOU_CONCEPT -> createKugou(type)
-            PlatformQrLoginType.QISHUI -> createQishui(QishuiLoginScope.MAIN)
-            PlatformQrLoginType.BODIAN -> createBodian()
-        }
+    suspend fun create(type: PlatformQrLoginType): PlatformQrLoginTicket = when (type) {
+        PlatformQrLoginType.QQ, PlatformQrLoginType.QQ_WECHAT -> createQqTicket(type, DedicatedQrScope.MAIN)
+        PlatformQrLoginType.KUGOU, PlatformQrLoginType.KUGOU_CONCEPT -> withContext(Dispatchers.IO) { createKugou(type) }
+        PlatformQrLoginType.QISHUI -> withContext(Dispatchers.IO) { createQishui(QishuiLoginScope.MAIN) }
+        PlatformQrLoginType.BODIAN -> withContext(Dispatchers.IO) { createBodian() }
     }
 
     suspend fun check(ticket: PlatformQrLoginTicket) = checkScoped(ticket, QishuiLoginScope.MAIN, null)
@@ -346,7 +346,8 @@ class PlatformQrLoginRepository @Inject internal constructor(
         if (((state as? Pending.Qishui)?.scope ?: QishuiLoginScope.MAIN) != scope) {
             return@withContext PlatformQrLoginResult.Expired
         }
-        if (System.currentTimeMillis() >= ticket.expiresAt) {
+        val time = now()
+        if (time >= ticket.expiresAt || (state is Pending.QqLogin && time >= state.expiresAt)) {
             pending.remove(ticket.id)
             return@withContext PlatformQrLoginResult.Expired
         }
@@ -368,7 +369,28 @@ class PlatformQrLoginRepository @Inject internal constructor(
         if (state !is Pending.Qishui || state.scope == QishuiLoginScope.MAIN) pending.remove(ticket.id, state)
     }
 
-    private fun createQq(scope: DedicatedQrScope = DedicatedQrScope.MAIN): PlatformQrLoginTicket {
+    private suspend fun createQqTicket(type: PlatformQrLoginType, scope: DedicatedQrScope): PlatformQrLoginTicket {
+        val time = now()
+        pending.forEach { (id, state) ->
+            if (state is Pending.QqLogin && time >= state.expiresAt) pending.remove(id, state)
+        }
+        val (image, state) = when (type) {
+            PlatformQrLoginType.QQ -> createQq(scope)
+            PlatformQrLoginType.QQ_WECHAT -> createWechat(scope)
+            else -> error("仅支持 QQ 或微信扫码")
+        }
+        // Keep insertion on the caller's dispatcher. A cancelled handoff must release cookies too.
+        currentCoroutineContext().ensureActive()
+        return suspendCancellableCoroutine { continuation ->
+            if (!continuation.isActive) return@suspendCancellableCoroutine
+            val id = UUID.randomUUID().toString()
+            val ticket = PlatformQrLoginTicket(id, type, image, null, state.expiresAt)
+            pending[id] = state
+            continuation.resume(ticket) { _, _, _ -> pending.remove(id, state) }
+        }
+    }
+
+    private suspend fun createQq(scope: DedicatedQrScope): Pair<ByteArray, Pending.Qq> {
         val url = url(QQ_QR_SHOW, linkedMapOf(
             "appid" to "716027609", "e" to "2", "l" to "M", "s" to "3", "d" to "72",
             "v" to "4", "t" to "%.17f".format(java.util.Locale.US, System.currentTimeMillis() / 1000.0),
@@ -376,20 +398,14 @@ class PlatformQrLoginRepository @Inject internal constructor(
         ))
         val request = Request.Builder().url(url).get().header("User-Agent", DESKTOP_UA)
             .header("Referer", "https://y.qq.com/").build()
-        client.newCall(request).execute().use { response ->
+        return client.newCall(request).readCancellable { response ->
             check(response.isSuccessful) { "QQ 二维码创建失败（HTTP ${response.code}）" }
-            val image = response.body?.bytes() ?: byteArrayOf()
+            val image = response.body.bytes()
             check(image.isNotEmpty()) { "QQ 二维码图片为空" }
             val qrCookies = responseCookies(response.request.url, response.headers.values("Set-Cookie"))
             val qrsig = qrCookies["qrsig"].orEmpty()
             check(qrsig.isNotBlank()) { "QQ 二维码缺少 qrsig" }
-            return ticket(
-                PlatformQrLoginType.QQ,
-                Pending.Qq(scope, qrsig, ConcurrentHashMap(qrCookies).apply { put("qrsig", qrsig) }),
-                image,
-                null,
-                2 * 60_000L,
-            )
+            image to Pending.Qq(scope, now() + 2 * 60_000L, qrsig, ConcurrentHashMap(qrCookies))
         }
     }
 
@@ -536,7 +552,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
         return PlatformQrLoginResult.Failed(lastError)
     }
 
-    private fun createWechat(scope: DedicatedQrScope = DedicatedQrScope.MAIN): PlatformQrLoginTicket {
+    private suspend fun createWechat(scope: DedicatedQrScope): Pair<ByteArray, Pending.Wechat> {
         val state = "songguo-${System.nanoTime()}"
         val loginUrl = url(QQ_WX_CONNECT, linkedMapOf(
             "appid" to QQ_WX_APP_ID, "redirect_uri" to QQ_WX_REDIRECT, "response_type" to "code",
@@ -545,19 +561,19 @@ class PlatformQrLoginRepository @Inject internal constructor(
         ))
         val pageRequest = Request.Builder().url(loginUrl).get().header("User-Agent", DESKTOP_UA)
             .header("Referer", "https://y.qq.com/").build()
-        val uuid = client.newCall(pageRequest).execute().use { response ->
+        val uuid = client.newCall(pageRequest).readCancellable { response ->
             check(response.isSuccessful) { "微信二维码创建失败（HTTP ${response.code}）" }
-            parseWechatUuid(response.body?.string().orEmpty())
+            parseWechatUuid(response.body.string())
         }
         check(uuid.isNotBlank()) { "微信登录页没有返回二维码标识" }
-        val imageUrl = "$QQ_WX_QRCODE/${Uri.encode(uuid)}"
+        val imageUrl = QQ_WX_QRCODE.toHttpUrl().newBuilder().addPathSegment(uuid).build()
         val image: ByteArray = client.newCall(Request.Builder().url(imageUrl).get().header("User-Agent", DESKTOP_UA)
-            .header("Referer", QQ_WX_CONNECT).build()).execute().use { response ->
+            .header("Referer", QQ_WX_CONNECT).build()).readCancellable { response ->
             check(response.isSuccessful) { "微信二维码图片下载失败（HTTP ${response.code}）" }
-            response.body?.bytes() ?: byteArrayOf()
+            response.body.bytes()
         }
         check(image.isNotEmpty()) { "微信二维码图片为空" }
-        return ticket(PlatformQrLoginType.QQ_WECHAT, Pending.Wechat(scope, uuid, state), image, null, 5 * 60_000L)
+        return image to Pending.Wechat(scope, now() + 5 * 60_000L, uuid, state)
     }
 
     private suspend fun checkWechat(ticket: PlatformQrLoginTicket, state: Pending.Wechat,
@@ -1031,7 +1047,7 @@ class PlatformQrLoginRepository @Inject internal constructor(
     private fun ticket(type: PlatformQrLoginType, state: Pending, image: ByteArray?, content: String?, life: Long): PlatformQrLoginTicket {
         val id = UUID.randomUUID().toString()
         pending[id] = state
-        return PlatformQrLoginTicket(id, type, image, content, System.currentTimeMillis() + life)
+        return PlatformQrLoginTicket(id, type, image, content, now() + life)
     }
 
     private fun expired(ticket: PlatformQrLoginTicket): PlatformQrLoginResult {
