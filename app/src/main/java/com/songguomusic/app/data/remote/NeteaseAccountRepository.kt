@@ -141,6 +141,7 @@ data class NeteaseSessionProfile(
 data class NeteaseSession(
     val profile: NeteaseSessionProfile,
     internal val cookie: String,
+    internal val credentialGeneration: String? = null,
 ) {
     override fun toString(): String = "NeteaseSession(userId=${profile.userId})"
 }
@@ -297,6 +298,7 @@ class NeteaseAccountRepository @Inject constructor(
                         NeteaseSession(
                             profile = json.decodeFromString<NeteaseSessionProfile>(profileJson),
                             cookie = crypto.decrypt(encrypted),
+                            credentialGeneration = playbackCookieFingerprint(encrypted),
                         )
                     }.getOrNull()).also { decodedSession = it }
             }.value

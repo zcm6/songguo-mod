@@ -20,6 +20,7 @@ import com.songguomusic.app.data.model.playbackQualityFallbackChain
 import com.songguomusic.app.data.model.playbackQualityLongLabel
 import com.songguomusic.app.data.model.requiresSvipFor
 import com.songguomusic.app.data.model.resolvedPlaybackQuality
+import com.songguomusic.app.data.model.supportsSongDownload
 import com.songguomusic.app.data.model.supportsPlaybackQuality
 import com.songguomusic.app.data.model.unavailablePlaybackQualities
 import com.songguomusic.app.data.model.withPlaybackQuality
@@ -59,6 +60,7 @@ class RemoteMusicRepository @Inject constructor(
     private val settingsRepository: SettingsRepository,
     private val privateAccounts: PrivatePlaybackAccounts,
     private val dedicatedAccounts: NeteasePlaybackAccountRepository,
+    private val dedicatedQqAccounts: QqPlaybackAccountRepository,
     private val dedicatedQishuiAccounts: QishuiPlaybackAccountRepository,
     private val platformAccounts: PlatformAccountRepository,
     private val musicPlugins: MusicPluginRepository,
@@ -75,6 +77,8 @@ class RemoteMusicRepository @Inject constructor(
         /** The provider confirmed that this account lacks the subscription needed for this recording. */
         val vipRequired: Boolean = false,
         val sessionExpired: Boolean = false,
+        internal val mediaExtension: String? = null,
+        internal val mediaSizeBytes: Long = 0L,
     )
 
     data class QueuePlaybackResolution(
@@ -163,7 +167,7 @@ class RemoteMusicRepository @Inject constructor(
         return CatalogPage(songs, page.nextOffset, page.total)
     }
 
-    private class PlaybackResolutionSnapshot(
+    internal class PlaybackResolutionSnapshot(
         val identity: PlaybackRequestIdentity,
         val primaryAccount: String?,
         val primaryCookie: String?,
@@ -247,9 +251,9 @@ class RemoteMusicRepository @Inject constructor(
                     if (song.source == MusicSource.QISHUI &&
                         capturePlaybackSnapshot(song, qualityOverride).identity != identity) return@also
                     if (song.source == MusicSource.QQ && (resolvedSong != null || resolved.observedSong != null)) {
-                        // QQ performs I/O with the live login. Confirm the captured scope before publishing metadata or transport.
+                        // Only primary playback may publish observations to the primary QQ library.
                         if (capturePlaybackSnapshot(song, qualityOverride).identity != identity) return@also
-                        qqBadgeObservations.record(snapshot.primaryAccount, snapshot.platformCredentialGeneration, identity.song, resolved)
+                        if (!snapshot.dedicated) qqBadgeObservations.record(snapshot.primaryAccount, snapshot.platformCredentialGeneration, identity.song, resolved)
                     }
                     if (resolvedSong != null && !resolvedSong.isTrial && resolvedSong.qishuiPlayback == null &&
                         !resolvedSong.remoteStreamUrl.isNullOrBlank()) {
@@ -264,34 +268,77 @@ class RemoteMusicRepository @Inject constructor(
     private val downloadPacing = kotlinx.coroutines.sync.Mutex()
     private var nextDownloadRequestMs = 0L
 
-    internal class DownloadGrant(val data: NeteasePlaybackData, val identity: PlaybackRequestIdentity)
-
-    internal suspend fun requireCurrentGrant(song: Song, quality: PlaybackQuality, grant: DownloadGrant) {
-        check(capturePlaybackSnapshot(song, quality).identity == grant.identity) { "账号已变更，请重新下载" }
+    internal class DownloadGrant(val media: ResolvedDownloadMedia, val identity: PlaybackRequestIdentity) {
+        fun requireCurrent(current: PlaybackRequestIdentity) {
+            check(current == identity && current.song.source == media.source) { "账号已变更，请重新下载" }
+        }
     }
 
-    /** Resolve a fresh, full track using the selected NetEase playback account. */
+    internal suspend fun requireCurrentGrant(song: Song, quality: PlaybackQuality, grant: DownloadGrant) {
+        grant.requireCurrent(capturePlaybackSnapshot(song, quality).identity)
+    }
+
+    /** No flight sharing, playback cache, badge observations or online licenses on this path. */
     internal suspend fun resolveDownload(song: Song, quality: PlaybackQuality): DownloadGrant {
-        val serviceId = requireNotNull(song.neteaseServiceId()) { "网易云歌曲标识无效" }
-        val snapshot = capturePlaybackSnapshot(song, quality)
-        val data = resolveFullNeteaseDownload(song, quality) { index, candidate ->
-            downloadPacing.withLock {
-                val nowMs = System.nanoTime() / 1_000_000L
-                kotlinx.coroutines.delay((nextDownloadRequestMs - nowMs).coerceAtLeast(0L))
-                nextDownloadRequestMs = System.nanoTime() / 1_000_000L + 220L
+        check(song.source.supportsSongDownload()) { "该音源暂不支持下载" }
+        val grant = resolveGrantedDownload(
+            capture = { capturePlaybackSnapshot(song, quality) },
+            expire = { snapshot ->
+                val cookie = checkNotNull(snapshot.primaryCookie)
+                when (song.source) {
+                    MusicSource.QQ -> dedicatedQqAccounts.markExpiredIfMatching(cookie, snapshot.platformCredentialGeneration)
+                    MusicSource.QISHUI -> dedicatedQishuiAccounts.markExpiredIfMatching(cookie, snapshot.platformCredentialGeneration)
+                    MusicSource.NETEASE -> dedicatedAccounts.markExpiredIfMatching(cookie, snapshot.platformCredentialGeneration)
+                    else -> error("该音源暂不支持下载")
+                }
+            },
+        ) { snapshot ->
+            if (song.source == MusicSource.NETEASE) {
+                resolveNeteaseDownload(song, snapshot.identity.quality, snapshot.primaryCookie)
+            } else {
+                val result = experimentalProviders.resolveForDownload(
+                    snapshot.identity.song, snapshot.identity.quality, snapshot.primaryCookie, snapshot.primaryAccount)
+                if (result.sessionExpired) return@resolveGrantedDownload null
+                val item = checkNotNull(result.song) { result.message ?: "未取得完整音频" }
+                check(!item.isTrial && item.qishuiPlayback == null && item.source == song.source)
+                val ext = result.mediaExtension ?: item.platformData[QishuiSongProvider.QISHUI_STREAM_TYPE_KEY]
+                check(ext in setOf("flac", "mp3", "m4a")) { "不支持此音频格式" }
+                ResolvedDownloadMedia(song.source, checkNotNull(item.remoteStreamUrl), checkNotNull(ext),
+                    checkNotNull(item.resolvedPlaybackQuality), result.mediaSizeBytes, item.remoteHeaders)
             }
-            requestNeteasePlayback(
-                ids = "[$serviceId]",
-                requestedQuality = quality,
-                candidate = candidate,
-                fallbackIndex = index,
-                cookie = snapshot.primaryCookie,
-                pinAnonymousCookie = true,
-            )
         }
-        val grant = DownloadGrant(data, snapshot.identity)
+        checkedDownloadUrl(song.source, grant.media.url)
         requireCurrentGrant(song, quality, grant)
         return grant
+    }
+
+    private suspend fun resolveNeteaseDownload(
+        song: Song, quality: PlaybackQuality, cookie: String?,
+    ): ResolvedDownloadMedia? {
+        val serviceId = requireNotNull(song.neteaseServiceId()) { "网易云歌曲标识无效" }
+        val data = try {
+            resolveFullNeteaseDownload(song, quality) { index, candidate ->
+                downloadPacing.withLock {
+                    val nowMs = System.nanoTime() / 1_000_000L
+                    kotlinx.coroutines.delay((nextDownloadRequestMs - nowMs).coerceAtLeast(0L))
+                    nextDownloadRequestMs = System.nanoTime() / 1_000_000L + 220L
+                }
+                requestNeteasePlayback(
+                    ids = "[$serviceId]",
+                    requestedQuality = quality,
+                    candidate = candidate,
+                    fallbackIndex = index,
+                    cookie = cookie,
+                    pinAnonymousCookie = true,
+                    expireDedicated = false,
+                )
+            }
+        } catch (_: DownloadSessionExpired) {
+            return null
+        }
+        return data.downloadMedia(quality).also {
+            check(it.extension in setOf("flac", "mp3", "m4a", "mp4")) { "不支持此音频格式" }
+        }
     }
 
     private suspend fun effectiveRequestedQuality(
@@ -307,6 +354,21 @@ class RemoteMusicRepository @Inject constructor(
     }
 
     private suspend fun capturePlaybackSnapshot(song: Song, qualityOverride: PlaybackQuality?): PlaybackResolutionSnapshot {
+        val revision = if (song.source.supportsSongDownload()) settingsRepository.playbackSwitchRevision(song.source) else 0L
+        if (song.source == MusicSource.QQ) {
+            val dedicated = dedicatedQqAccounts.activeSession()
+            val (primary, primaryCookie) = if (dedicated == null) platformAccounts.qqPlaybackCredentials() else null to null
+            val user = dedicated?.profile?.userId ?: primary?.userId
+            val cookie = dedicated?.cookie ?: primaryCookie
+            val generation = dedicated?.credentialGeneration ?: primary?.credentialGenerationOrNull
+            val vip = dedicated?.profile?.takeIf { it.vipKnown }?.vipType ?: primary?.takeIf { it.vipKnown }?.vipType
+            val auth = PlaybackAuthorizationScope(user, cookie, null, settingsRepository.qqDedicatedPlaybackAccountEnabled.first(),
+                null, null, dedicated = dedicated != null, platformCredentialGeneration = generation, platformVipType = vip,
+                switchRevision = revision)
+            val identity = PlaybackRequestIdentity(song.withoutAccountPlaybackResolution(),
+                effectiveRequestedQuality(song.source, qualityOverride), qualityOverride != null, auth)
+            return PlaybackResolutionSnapshot(identity, user, cookie, null, generation, false, null, dedicated != null)
+        }
         if (song.source == MusicSource.QISHUI) {
             val dedicated = dedicatedQishuiAccounts.activeSession()
             val primary = if (dedicated == null) platformAccounts.qishuiAuthenticatedSession(requireIdentity = false) else null
@@ -314,9 +376,9 @@ class RemoteMusicRepository @Inject constructor(
             val cookie = dedicated?.cookie ?: primary?.cookie
             val generation = dedicated?.credentialGeneration ?: primary?.credentialGeneration
             val vip = dedicated?.profile?.takeIf { it.vipKnown }?.vipType ?: primary?.takeIf { it.vipKnown }?.vipType
-            val auth = PlaybackAuthorizationScope(user, cookie, null, false, null, null,
+            val auth = PlaybackAuthorizationScope(user, cookie, null, settingsRepository.qishuiDedicatedPlaybackAccountEnabled.first(), null, null,
                 dedicated = dedicated != null, platformCredentialGeneration = generation, platformVipType = vip,
-                platformVipExpireTime = dedicated?.profile?.vipExpireTime)
+                platformVipExpireTime = dedicated?.profile?.vipExpireTime, switchRevision = revision)
             val identity = PlaybackRequestIdentity(song.withoutAccountPlaybackResolution(),
                 effectiveRequestedQuality(song.source, qualityOverride), qualityOverride != null, auth)
             return PlaybackResolutionSnapshot(identity, user, cookie, null, generation, false, null, dedicated != null)
@@ -339,10 +401,9 @@ class RemoteMusicRepository @Inject constructor(
             else activePlatform?.takeIf { it.loggedIn }?.userId
         val primaryCookie = if (isNetease) activeNetease?.cookie else null
         val primaryVipType = if (isNetease) activeNetease?.profile?.vipType else null
-        val generation = activePlatform?.credentialGenerationOrNull
+        val generation = activeNetease?.credentialGeneration ?: activePlatform?.credentialGenerationOrNull
         val platformVipType = activePlatform?.takeIf {
             when (it.source) {
-                MusicSource.QQ -> it.vipKnown
                 MusicSource.KUGOU, MusicSource.BODIAN -> it.loggedIn
                 else -> false
             }
@@ -358,6 +419,8 @@ class RemoteMusicRepository @Inject constructor(
                 platformCredentialGeneration = generation,
                 platformVipType = platformVipType,
                 primaryVipType = primaryVipType,
+                platformVipExpireTime = activeNetease?.profile?.svipExpireTime,
+                switchRevision = revision,
                 platformEdition = platformEdition,
                 platformDailyCheckIn = platformDailyCheckIn))
         return PlaybackResolutionSnapshot(identity, primaryAccount, primaryCookie, primarySvip, generation,
@@ -374,6 +437,15 @@ class RemoteMusicRepository @Inject constructor(
             else song.copy(remoteStreamUrl = null)
         val primary = resolvePrimaryPlayback(clean, qualityOverride, snapshot)
         if (snapshot?.dedicated == true) {
+            if (song.source == MusicSource.QQ) {
+                if (primary.sessionExpired) {
+                    dedicatedQqAccounts.markExpiredIfMatching(checkNotNull(snapshot.primaryCookie), snapshot.platformCredentialGeneration)
+                    return primary
+                }
+                val item = primary.song ?: return primary.copy(observedSong = null)
+                return primary.copy(song = item.copy(platformData = item.platformData + (PRIVATE_PLAYBACK_MARKER to "dedicated")),
+                    observedSong = null)
+            }
             if (song.source == MusicSource.QISHUI) {
                 return primary.dedicatedQishuiResult {
                     dedicatedQishuiAccounts.markExpiredIfMatching(requireNotNull(snapshot.primaryCookie),
@@ -449,7 +521,8 @@ class RemoteMusicRepository @Inject constructor(
         if (song.source in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI, MusicSource.BODIAN)) {
             val resolution = experimentalProviders.resolve(song, requestedQuality, strictQuality = strictQuality,
                 playbackCookie = snapshot?.primaryCookie,
-                pinAnonymousCookie = song.source == MusicSource.QISHUI && snapshot != null)
+                pinAnonymousCookie = (song.source == MusicSource.QISHUI || song.source == MusicSource.QQ) && snapshot != null,
+                dedicatedQqUin = snapshot?.takeIf { it.dedicated && song.source == MusicSource.QQ }?.primaryAccount)
             return if (strictQuality) {
                 resolution.requireExactQuality(song.source, requestedQuality)
             } else {
@@ -783,6 +856,7 @@ class RemoteMusicRepository @Inject constructor(
         fallbackIndex: Int,
         cookie: String?,
         pinAnonymousCookie: Boolean = false,
+        expireDedicated: Boolean = true,
     ): NeteasePlaybackResponse {
         val encrypted = accountRepository.playbackUrlV1(
             ids = ids,
@@ -805,7 +879,7 @@ class RemoteMusicRepository @Inject constructor(
             endpoint = if (encrypted != null) "xeapi_or_eapi" else "plain_fallback",
             authPresent = cookie != null,
         )
-        if (cookie != null && response.sessionExpired) {
+        if (expireDedicated && cookie != null && response.sessionExpired) {
             dedicatedAccounts.markExpiredIfMatching(cookie)
         }
         return response
@@ -885,6 +959,24 @@ internal fun strictPlaybackQualityFailure(
     }
 }
 
+/** A null result is reserved for a definitive auth denial. Never retry a user-initiated switch. */
+internal suspend fun resolveGrantedDownload(
+    capture: suspend () -> RemoteMusicRepository.PlaybackResolutionSnapshot,
+    expire: suspend (RemoteMusicRepository.PlaybackResolutionSnapshot) -> Unit,
+    request: suspend (RemoteMusicRepository.PlaybackResolutionSnapshot) -> ResolvedDownloadMedia?,
+): RemoteMusicRepository.DownloadGrant {
+    val original = capture()
+    val media = request(original)
+    if (media != null) return RemoteMusicRepository.DownloadGrant(media, original.identity)
+    check(original.dedicated && capture().identity == original.identity) { "账号已变更或登录已失效，请重新下载" }
+    expire(original)
+    val fallback = capture()
+    check(!fallback.dedicated) { "账号已变更，请重新下载" }
+    return RemoteMusicRepository.DownloadGrant(checkNotNull(request(fallback)) { "账号登录已失效" }, fallback.identity)
+}
+
+private class DownloadSessionExpired : IllegalStateException("账号登录已失效")
+
 internal suspend fun resolveFullNeteaseDownload(
     song: Song,
     quality: PlaybackQuality,
@@ -903,6 +995,7 @@ internal suspend fun resolveFullNeteaseDownload(
         } catch (_: Exception) {
             continue
         }
+        if (response.sessionExpired) throw DownloadSessionExpired()
         if (response.code != 200) continue
         val data = response.originalPlaybackFor(serviceId) ?: continue
         if (!data.isFullDownloadFor(serviceId)) continue

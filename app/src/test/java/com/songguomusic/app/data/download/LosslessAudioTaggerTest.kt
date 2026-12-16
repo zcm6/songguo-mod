@@ -40,7 +40,8 @@ class LosslessAudioTaggerTest {
         assertEquals("Audio packets", hash(source, true), hash(final, true))
         val info = ffmpeg("-i", final.name, "-map", "0:a:0", "-f", "null", "-").substringBefore("Stream mapping:")
         assertEquals(info, 1, Regex("Video: mjpeg").findAll(info).count())
-        for (expected in listOf("Cover (front)", "Album cover", "海屿你", "马也_Crabbit", "专辑", "合辑歌手")) {
+        val labels = if (ext == "m4a") listOf("attached pic") else listOf("Cover (front)", "Album cover")
+        for (expected in labels + listOf("海屿你", "马也_Crabbit", "专辑", "合辑歌手")) {
             assertTrue(info, info.contains(expected))
         }
         for ((key, value) in mapOf("title" to tags.title, "artist" to tags.artist, "album" to tags.album,
@@ -53,10 +54,12 @@ class LosslessAudioTaggerTest {
     @Test fun replacesExistingFlacPictureAndPreservesFrames() = verify("flac", "flac")
     @Test fun replacesExistingId3AndPreservesFrames() = verify("mp3", "libmp3lame")
 
+    @Test fun replacesExistingMp4ArtworkAndPreservesAacPackets() = verify("m4a", "aac")
+
     @Test fun unknownContainerIsCopiedByteForByte() {
         val input = folder.newFile().apply { writeBytes(ByteArray(10000) { it.toByte() }) }
         val output = folder.newFile()
-        LosslessAudioTagger.rewrite(input, output, "m4a", tags, null)
+        LosslessAudioTagger.rewrite(input, output, "bin", tags, null)
         assertArrayEquals(input.readBytes(), output.readBytes())
     }
 }

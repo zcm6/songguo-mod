@@ -7,7 +7,8 @@ import com.songguomusic.app.data.download.DownloadTaskStatus.*
 import com.songguomusic.app.data.model.*
 import com.songguomusic.app.data.prefs.PlaybackSessionRepository
 import com.songguomusic.app.data.prefs.SettingsRepository
-import com.songguomusic.app.data.remote.NeteasePlaybackData
+import com.songguomusic.app.data.remote.ResolvedDownloadMedia
+import com.songguomusic.app.data.remote.checkedDownloadUrl
 import com.songguomusic.app.data.remote.RemoteMusicRepository
 import com.songguomusic.app.network.SongHttpClients
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -23,7 +24,7 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.*
 import kotlinx.serialization.json.Json
 import okhttp3.Call
-import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl
 import okhttp3.Request
 
 private val working = setOf(QUEUED, RESOLVING, DOWNLOADING, TAGGING, SAVING)
@@ -57,7 +58,7 @@ class SongDownloadRepository internal constructor(
         CoroutineScope(Dispatchers.IO + SupervisorJob()),
         { checkNotNull(context.startForegroundService(Intent(context, SongDownloadService::class.java))) },
         { context.cacheDir },
-        Call.Factory { clients.api.newCall(it) },
+        Call.Factory { clients.downloadCdn.newCall(it) },
         remote::resolveDownload,
         remote::requireCurrentGrant,
         covers::fetch,
@@ -125,7 +126,10 @@ class SongDownloadRepository internal constructor(
         tree?.let { DownloadLocation.CustomTree(it.first, it.second) } ?: DownloadLocation.DefaultMediaStore()
     }
     val location: StateFlow<DownloadLocation> = selected.stateIn(scope, SharingStarted.Eagerly, DownloadLocation.DefaultMediaStore())
-    val defaultDownloadQuality = settings.defaultDownloadQuality.stateIn(scope, SharingStarted.Eagerly, PlaybackQuality.LOSSLESS)
+    val defaultDownloadQualities = settings.downloadQualityPreferences.stateIn(scope, SharingStarted.Eagerly,
+        DownloadableMusicSources.associateWith { PlaybackQuality.LOSSLESS })
+    val defaultDownloadQuality = defaultDownloadQualities.map { it.getValue(MusicSource.NETEASE) }
+        .stateIn(scope, SharingStarted.Eagerly, PlaybackQuality.LOSSLESS)
 
     init {
         scope.launch {
@@ -229,19 +233,8 @@ class SongDownloadRepository internal constructor(
         controls.withLock { action() }
     }
 
-    private fun candidates(songs: List<Song>) = songs.filter { it.source == MusicSource.NETEASE }.distinctBy { it.stableKey }
-    private fun extension(data: NeteasePlaybackData): String {
-        val type = data.type?.takeIf { it.matches(Regex("[a-zA-Z0-9]{1,12}")) }
-        val urlType = data.url?.toHttpUrl()?.pathSegments?.lastOrNull()?.substringAfterLast('.', "")
-        return (type ?: urlType?.takeIf { it.matches(Regex("[a-zA-Z0-9]{1,12}")) } ?: "bin").lowercase()
-    }
-
-    private fun expectedExtensions(quality: PlaybackQuality): List<String> = when (normalizePlaybackQuality(MusicSource.NETEASE, quality)) {
-        PlaybackQuality.SKY, PlaybackQuality.JYMASTER, PlaybackQuality.JYEFFECT,
-        PlaybackQuality.HI_RES, PlaybackQuality.LOSSLESS,
-        -> listOf("flac", "mp3")
-        else -> listOf("mp3", "flac")
-    }
+    private fun candidates(songs: List<Song>) =
+        songs.filter { it.source.supportsSongDownload() }.distinctBy { it.stableKey }
 
     suspend fun inspectConflicts(songs: List<Song>, quality: PlaybackQuality): DownloadConflictPreview = withContext(Dispatchers.IO) {
         val list = candidates(songs)
@@ -249,9 +242,8 @@ class SongDownloadRepository internal constructor(
         val names = runCatching { storage.entries(selected.first()).keys.associateBy { it.lowercase() } }
             .getOrDefault(emptyMap())
         if (names.isEmpty()) return@withContext DownloadConflictPreview(list.size, 0, emptyList())
-        val probeExts = expectedExtensions(quality)
         val conflicts = list.mapNotNull { song ->
-            probeExts.firstNotNullOfOrNull { ext ->
+            expectedExtensions(song.source, quality).firstNotNullOfOrNull { ext ->
                 names[EchoFileNaming.build(song.title, song.artist, ext).lowercase()]
             }
         }
@@ -263,7 +255,7 @@ class SongDownloadRepository internal constructor(
         val target = selected.first()
         val now = System.currentTimeMillis()
         val new = candidates(songs).map {
-            DownloadTask(UUID.randomUUID().toString(), it, quality,
+            DownloadTask(UUID.randomUUID().toString(), it, normalizePlaybackQuality(it.source, quality),
                 createdAtMs = now, updatedAtMs = now,
                 destinationTreeUri = (target as? DownloadLocation.CustomTree)?.treeUri,
                 destinationLabel = target.displayPath,
@@ -342,33 +334,37 @@ class SongDownloadRepository internal constructor(
         update(id) { it.copy(status = RESOLVING) }
         val song = row.song
         val grant = resolveDownload(song, row.requestedQuality)
-        val data = grant.data
-        val ext = extension(data)
+        val data = grant.media
+        check(data.source == song.source)
+        val ext = data.extension
         val name = EchoFileNaming.build(song.title, song.artist, ext)
-        val resolved = inferPlaybackQuality(data.level, data.br, row.requestedQuality)
-        update(id) { it.copy(fileName = name, resolvedQuality = resolved, status = DOWNLOADING, totalBytes = data.size) }
+        val resolved = data.resolvedQuality
+        update(id) { it.copy(fileName = name, resolvedQuality = resolved, status = DOWNLOADING, totalBytes = data.sizeBytes) }
         if (!target.overwrite && storage.entries(target.location).keys.any { it.equals(name, true) }) {
             clearTransferProgress(setOf(id))
             update(id) { it.copy(status = CANCELLED, errorMessage = "已跳过同名文件") }
             return
         }
-        val cdn = requireNotNull(data.url).toHttpUrl().newBuilder().scheme("https").build()
+        val cdn = checkedDownloadUrl(data.source, data.url)
         val resource = cdn.newBuilder().query(null).fragment(null).build().toString()
         val partial = partials[id]?.takeIf {
             it.resource == resource && it.grant.identity == grant.identity &&
-                it.grant.data.size == data.size && it.grant.data.level == data.level && it.file.exists()
+                it.grant.media.source == data.source && it.grant.media.sizeBytes == data.sizeBytes &&
+                it.grant.media.resolvedQuality == data.resolvedQuality && it.grant.media.extension == ext &&
+                it.file.isFile && strongETag(it.etag) != null
         } ?: run {
             discardPartial(id)
             Partial(File.createTempFile("song-", ".part", scratch), grant, resource).also { partials[id] = it }
         }
         val raw = partial.file
         val finalBytes = transfer(id, data, partial, cdn)
+        requireCurrentGrant(song, row.requestedQuality, grant)
         update(id) { it.copy(status = TAGGING, downloadedBytes = finalBytes, totalBytes = finalBytes) }
         val tagged = File.createTempFile("song-", ".tagged", scratch)
         try {
             val albumArtist = song.catalogAlbum?.artistName?.takeIf { it.isNotBlank() } ?: song.artist
             val tags = AudioTags(song.title, song.artist, song.album, albumArtist, song.track.takeIf { it > 0 }?.toString().orEmpty())
-            val cover = if (ext == "mp3" || ext == "flac") fetchCover(song.remoteArtworkUrl) else null
+            val cover = if (ext in setOf("mp3", "flac", "m4a", "mp4")) fetchCover(song.remoteArtworkUrl) else null
             val coroutineContext = currentCoroutineContext()
             LosslessAudioTagger.rewrite(raw, tagged, ext, tags, cover) {
                 coroutineContext.ensureActive()
@@ -376,7 +372,9 @@ class SongDownloadRepository internal constructor(
             requireCurrentGrant(song, row.requestedQuality, grant)
             currentCoroutineContext().ensureActive()
             update(id) { it.copy(status = SAVING) }
-            val saved = storage.save(target.location, name, tagged, target.overwrite) { uri, replaced ->
+            val saved = storage.save(target.location, name, tagged, target.overwrite,
+                beforePublish = { requireCurrentGrant(song, row.requestedQuality, grant) },
+            ) { uri, replaced ->
                 clearTransferProgress(setOf(id))
                 completedFileAvailability.updateCompletedTasks {
                     mutateRows { list -> list.map { task ->
@@ -403,65 +401,82 @@ class SongDownloadRepository internal constructor(
         } finally { tagged.delete() }
     }
 
-    private suspend fun transfer(id: String, data: NeteasePlaybackData, part: Partial, url: okhttp3.HttpUrl): Long {
+    private suspend fun transfer(id: String, data: ResolvedDownloadMedia, part: Partial, url: HttpUrl): Long {
         val offset = part.file.length()
-        val resume = offset > 0 && part.etag != null && (data.size <= 0 || offset < data.size)
-        val request = Request.Builder().url(url).apply {
-            header("Accept-Encoding", "identity")
-            if (resume) {
-                header("Range", "bytes=$offset-")
-                header("If-Range", requireNotNull(part.etag))
-            }
-        }.build()
+        var resume = offset > 0 && strongETag(part.etag) != null && (data.sizeBytes <= 0 || offset < data.sizeBytes)
         val context = currentCoroutineContext()
-        var finalReceived = offset
-        cdnCalls.newCall(request).runCancellable { response ->
-            val append = resume && response.code == 206
-            check(response.code == 200 || append)
-            val body = response.body
-            val length = body.contentLength()
-            if (append) {
-                val range = Regex("""bytes (\d+)-(\d+)/(\d+)""").matchEntire(response.header("Content-Range").orEmpty())
-                check(range != null && range.groupValues[1].toLong() == offset &&
-                    range.groupValues[2].toLong() == range.groupValues[3].toLong() - 1 &&
-                    (data.size <= 0 || range.groupValues[3].toLong() == data.size) &&
-                    response.header("ETag") == part.etag)
-            }
-            part.etag = response.header("ETag")?.takeIf { it.startsWith('"') && it.endsWith('"') }
-            val start = if (append) offset else 0L
-            val total = data.size.takeIf { it > 0 } ?: if (length >= 0) start + length else 0L
-            val buffer = ByteArray(64 * 1024)
-            var received = start
-            var lastMeasuredBytes = start
-            var lastMeasuredMs = System.nanoTime() / 1_000_000L
-            var nextUpdate = lastMeasuredMs + 250L
-            updateTransferProgress(id, DownloadTransferProgress(downloadedBytes = start, totalBytes = total, speedBytesPerSec = 0L))
-            java.io.FileOutputStream(part.file, append).use { out ->
-                val stream = body.byteStream()
-                while (true) {
-                    context.ensureActive()
-                    val count = stream.read(buffer)
-                    context.ensureActive()
-                    if (count < 0) break
-                    out.write(buffer, 0, count)
-                    received += count
-                    val now = System.nanoTime() / 1_000_000L
-                    if (now >= nextUpdate) {
-                        val elapsedMs = (now - lastMeasuredMs).coerceAtLeast(1L)
-                        val deltaBytes = (received - lastMeasuredBytes).coerceAtLeast(0L)
-                        val speed = (deltaBytes * 1000L) / elapsedMs
-                        updateTransferProgress(id, DownloadTransferProgress(received, total, speed))
-                        lastMeasuredBytes = received
-                        lastMeasuredMs = now
-                        nextUpdate = now + 250L
+        var current = url
+        var redirects = 0
+        var sendReferer = true
+        while (true) {
+            val request = Request.Builder().url(current).apply {
+                header("Accept-Encoding", "identity")
+                data.headers["User-Agent"]?.let { header("User-Agent", it) }
+                if (sendReferer) data.headers["Referer"]?.let { header("Referer", it) }
+                if (resume) {
+                    header("Range", "bytes=$offset-")
+                    header("If-Range", checkNotNull(part.etag))
+                }
+            }.build()
+            var finished: Long? = null
+            cdnCalls.newCall(request).runCancellable { response ->
+                if (response.code in setOf(301, 302, 303, 307, 308)) {
+                    check(++redirects <= 5) { "下载重定向次数过多" }
+                    val next = checkedDownloadUrl(data.source, checkNotNull(response.header("Location")), current)
+                    if (current.host != next.host || current.port != next.port) sendReferer = false
+                    current = next
+                    return@runCancellable
+                }
+                val append = response.code == 206 && resume
+                check(response.code == 200 || append) { "下载服务器未返回完整音频" }
+                val body = response.body
+                val length = body.contentLength()
+                val tag = strongETag(response.headers("ETag").singleOrNull())
+                val rangeTotal = if (append) verifiedRangeTotal(
+                    offset, data.sizeBytes, length, part.etag, tag, response.headers("Content-Range").singleOrNull(),
+                ) else null
+                if (append && rangeTotal == null) {
+                    // A partial body cannot replace a complete object. Close it and issue a fresh GET.
+                    part.etag = null
+                    resume = false
+                    return@runCancellable
+                }
+                val start = if (append) offset else 0L
+                val total = rangeTotal ?: data.sizeBytes.takeIf { it > 0 } ?: length.coerceAtLeast(0L)
+                val buffer = ByteArray(64 * 1024)
+                var received = start
+                var lastMeasuredBytes = start
+                var lastMeasuredMs = System.nanoTime() / 1_000_000L
+                var nextUpdate = lastMeasuredMs + 250L
+                updateTransferProgress(id, DownloadTransferProgress(downloadedBytes = start, totalBytes = total, speedBytesPerSec = 0L))
+                java.io.FileOutputStream(part.file, append).use { out ->
+                    part.etag = tag
+                    val stream = body.byteStream()
+                    while (true) {
+                        context.ensureActive()
+                        val count = stream.read(buffer)
+                        context.ensureActive()
+                        if (count < 0) break
+                        out.write(buffer, 0, count)
+                        received += count
+                        val now = System.nanoTime() / 1_000_000L
+                        if (now >= nextUpdate) {
+                            val elapsedMs = (now - lastMeasuredMs).coerceAtLeast(1L)
+                            val deltaBytes = (received - lastMeasuredBytes).coerceAtLeast(0L)
+                            val speed = (deltaBytes * 1000L) / elapsedMs
+                            updateTransferProgress(id, DownloadTransferProgress(received, total, speed))
+                            lastMeasuredBytes = received
+                            lastMeasuredMs = now
+                            nextUpdate = now + 250L
+                        }
                     }
                 }
+                check(received > 0 && (length < 0 || received - start == length) && (total <= 0 || received == total))
+                finished = received
+                updateTransferProgress(id, DownloadTransferProgress(received, received, 0L))
             }
-            check(received > 0 && (length < 0 || received - start == length) && (data.size <= 0 || received == data.size))
-            finalReceived = received
-            updateTransferProgress(id, DownloadTransferProgress(received, received, 0L))
+            finished?.let { return it }
         }
-        return finalReceived
     }
 
     // Called with controls held. Once jobs are cancelled, finish the corresponding row changes.
@@ -555,7 +570,35 @@ class SongDownloadRepository internal constructor(
         settings.setDownloadTree(null)
         scheduleHistorySave()
     }
-    suspend fun setDefaultDownloadQuality(quality: PlaybackQuality) = settings.setDefaultDownloadQuality(quality)
+    suspend fun setDefaultDownloadQuality(source: MusicSource, quality: PlaybackQuality) = settings.setDownloadQuality(source, quality)
+    suspend fun setDefaultDownloadQuality(quality: PlaybackQuality) = setDefaultDownloadQuality(MusicSource.NETEASE, quality)
+}
+
+internal fun expectedExtensions(source: MusicSource, quality: PlaybackQuality): List<String> {
+    val normalized = normalizePlaybackQuality(source, quality)
+    val lossless = normalized.rank >= PlaybackQuality.LOSSLESS.rank
+    return when (source) {
+        MusicSource.NETEASE -> if (lossless && normalized != PlaybackQuality.VIVID) listOf("flac", "mp3") else listOf("mp3", "flac")
+        MusicSource.QQ -> if (lossless) listOf("flac", "mp3", "m4a") else listOf("mp3", "m4a")
+        MusicSource.QISHUI -> if (lossless) listOf("flac", "m4a", "mp3") else listOf("m4a", "mp3")
+        else -> emptyList()
+    }
+}
+
+private val entityTag = Regex(""""[!#-~]+"""")
+internal fun strongETag(raw: String?) = raw?.takeIf(entityTag::matches)
+
+private val contentRange = Regex("""bytes (\d+)-(\d+)/(\d+)""")
+internal fun verifiedRangeTotal(
+    offset: Long, expected: Long, length: Long, previous: String?, current: String?, range: String?,
+): Long? {
+    if (offset <= 0 || strongETag(previous) == null || previous != current) return null
+    val fields = contentRange.matchEntire(range.orEmpty())?.groupValues ?: return null
+    val total = fields[3].toLongOrNull() ?: return null
+    return total.takeIf {
+        total > offset && (expected <= 0L || expected == total) && (length < 0L || length == total - offset) &&
+            fields[1].toLongOrNull() == offset && fields[2].toLongOrNull() == total - 1
+    }
 }
 
 private suspend fun Call.runCancellable(read: (okhttp3.Response) -> Unit) =

@@ -22,7 +22,9 @@ import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.NeteasePlaybackAccountRepository
 import com.songguomusic.app.data.remote.DedicatedPlaybackPolicyKey
 import com.songguomusic.app.data.remote.QishuiDedicatedPlaybackPolicyKey
+import com.songguomusic.app.data.remote.QqDedicatedPlaybackPolicyKey
 import com.songguomusic.app.data.remote.QishuiPlaybackAccountRepository
+import com.songguomusic.app.data.remote.QqPlaybackAccountRepository
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.PlatformPlaylist
 import com.songguomusic.app.data.remote.QISHUI_DIRECTORY_GENERATION
@@ -233,6 +235,17 @@ internal fun effectiveQishuiAnalysisScope(
         rightsDeadlineMs = vipExpireTime?.takeIf { it > 0 } ?: Long.MAX_VALUE)
 }
 
+internal fun effectiveQqAnalysisScope(
+    primary: EmilyAnalysisSourceScope, policy: QqDedicatedPlaybackPolicyKey,
+): EmilyAnalysisSourceScope = with(policy) {
+    if (!hasActiveDedicatedAccount) return primary
+    val rights = "dedicated:$vipKnown:$vipType"
+    val stamp = analysisScopeDigest("dedicated", userId, cookieFingerprint, rights)
+    analysisSourceScope("QQ", stamp, userId, loggedIn = true,
+        rightsKnown = vipKnown == true && vipType != null && vipType in 0..2, rightsTag = rights,
+        rightsDeadlineMs = Long.MAX_VALUE)
+}
+
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
@@ -245,6 +258,7 @@ class ImmersiveViewModel @Inject constructor(
     private val netease: NeteaseAccountRepository,
     private val neteasePlayback: NeteasePlaybackAccountRepository,
     private val qishuiPlayback: QishuiPlaybackAccountRepository,
+    private val qqPlayback: QqPlaybackAccountRepository,
     private val platforms: PlatformAccountRepository,
     private val plugins: PluginAppRepository,
     mineLayout: MineLayoutRepository,
@@ -315,9 +329,12 @@ class ImmersiveViewModel @Inject constructor(
     private val effectiveQishuiAnalysisScope = combine(
         platformAnalysisScope(MusicSource.QISHUI), qishuiPlayback.policy,
     ) { primary, policy -> effectiveQishuiAnalysisScope(primary, policy) }.distinctUntilChanged()
+    private val effectiveQqAnalysisScope = combine(
+        platformAnalysisScope(MusicSource.QQ), qqPlayback.policy,
+    ) { primary, policy -> effectiveQqAnalysisScope(primary, policy) }.distinctUntilChanged()
     private val analysisAuthorityTracker = EmilyAnalysisAuthorityTracker()
     internal val emilyAnalysisAuthority = combine(effectiveNeteaseAnalysisScope,
-        platformAnalysisScope(MusicSource.KUGOU), platformAnalysisScope(MusicSource.QQ),
+        platformAnalysisScope(MusicSource.KUGOU), effectiveQqAnalysisScope,
         effectiveQishuiAnalysisScope, platformAnalysisScope(MusicSource.BODIAN)) { n, k, q, s, b ->
         analysisAuthorityTracker.update(listOf(n, k, q, s, b))
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L),

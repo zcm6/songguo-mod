@@ -12,6 +12,7 @@ import com.songguomusic.app.data.model.normalizePlaybackQuality
 import com.songguomusic.app.data.model.playbackQualityLongLabel
 import com.songguomusic.app.data.model.playbackQualityOptions
 import com.songguomusic.app.data.model.withPlaybackQuality
+import com.songguomusic.app.data.model.resolvedPlaybackQuality
 import com.songguomusic.app.data.model.withPlaybackQualityAvailability
 import com.songguomusic.app.data.remote.catalog.CatalogLoadException
 import kotlin.math.roundToLong
@@ -121,6 +122,13 @@ internal object QishuiSongProvider {
         }
     }
 
+    private const val DOWNLOAD_ENCRYPTED = "该曲目当前仅提供加密在线流，不支持离线下载"
+    private const val DOWNLOAD_PREVIEW = "该曲目当前仅提供试听片段，不支持离线下载"
+
+    suspend fun resolveForDownload(
+        calls: OkHttpClient, json: Json, song: Song, requestedQuality: PlaybackQuality, cookie: String?,
+    ) = resolve(calls, json, song, requestedQuality, cookie, plainOnly = true)
+
     /** The account endpoint must grant this track. A VIP profile alone grants no media. */
     suspend fun resolve(
         calls: OkHttpClient,
@@ -128,6 +136,7 @@ internal object QishuiSongProvider {
         song: Song,
         requestedQuality: PlaybackQuality = defaultPlaybackQuality(MusicSource.QISHUI),
         cookie: String? = null,
+        plainOnly: Boolean = false,
     ): RemoteMusicRepository.PlaybackResolution {
         playbackUnavailableReason(song)?.let { reason ->
             return RemoteMusicRepository.PlaybackResolution(song = null, message = reason)
@@ -139,11 +148,22 @@ internal object QishuiSongProvider {
         val authCookie = cookie?.trim()?.takeIf(String::isNotBlank)
         val attempts = buildList {
             if (authCookie != null) add(authorizedPlaybackEndpoint to authCookie)
-            if (System.currentTimeMillis() >= trackV2CooldownUntilMs) {
+            if (plainOnly || System.currentTimeMillis() >= trackV2CooldownUntilMs) {
                 add(trackV2PlaybackEndpoint to authCookie)
             }
             add(primaryPlaybackEndpoint to authCookie)
-            add(fallbackPlaybackEndpoint to null)
+            if (!plainOnly) add(fallbackPlaybackEndpoint to null)
+        }
+        var best: RemoteMusicRepository.PlaybackResolution? = null
+        var encrypted = false
+        var trial = false
+        fun consider(result: RemoteMusicRepository.PlaybackResolution?) {
+            if (result?.message == ENCRYPTED_ONLY_UNAVAILABLE) encrypted = true
+            if (result?.message == DOWNLOAD_PREVIEW) trial = true
+            val item = result?.song ?: return
+            val rank = item.resolvedPlaybackQuality?.rank ?: return
+            if (!item.isTrial && item.qishuiPlayback == null && rank <= normalizedQuality.rank &&
+                rank > (best?.song?.resolvedPlaybackQuality?.rank ?: 0)) best = result
         }
         var lastResolution: RemoteMusicRepository.PlaybackResolution? = null
         var preview: RemoteMusicRepository.PlaybackResolution? = null
@@ -196,7 +216,7 @@ internal object QishuiSongProvider {
                     val body = response.body.string()
                     val root = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
                     if (root == null) {
-                        if (endpoint == trackV2PlaybackEndpoint) {
+                        if (!plainOnly && endpoint == trackV2PlaybackEndpoint) {
                             val failures = ++trackV2ConsecutiveFailures
                             if (body.isBlank() || failures >= TRACK_V2_FAILURE_THRESHOLD) {
                                 trackV2CooldownUntilMs = System.currentTimeMillis() + TRACK_V2_EMPTY_COOLDOWN_MS
@@ -210,7 +230,7 @@ internal object QishuiSongProvider {
                         )
                         return@readCancellable RemoteMusicRepository.PlaybackResolution(null, "汽水音乐返回的播放资料不完整，请重试")
                     }
-                    if (endpoint == trackV2PlaybackEndpoint) {
+                    if (!plainOnly && endpoint == trackV2PlaybackEndpoint) {
                         trackV2CooldownUntilMs = 0L
                         trackV2ConsecutiveFailures = 0
                     }
@@ -230,7 +250,8 @@ internal object QishuiSongProvider {
                         ?: ((root["seo_track"] as? JsonObject)?.get("track_player") as? JsonObject)
                     playerInfoFallbackUrl = tp?.primitiveText("url_player_info")?.takeIf(::isAllowedPlayerInfoUrl)
                     parseValidatedTrack(song, normalizedQuality, root, json,
-                        accountGrant = endpoint == authorizedPlaybackEndpoint && endpointCookie != null,
+                        accountGrant = !plainOnly && endpoint == authorizedPlaybackEndpoint && endpointCookie != null,
+                        plainOnly = plainOnly,
                     ).also { resolution ->
                         val resolvedSong = resolution.song
                         logResolution(
@@ -269,6 +290,16 @@ internal object QishuiSongProvider {
                 RemoteMusicRepository.PlaybackResolution(null, "汽水音乐连接失败，请稍后重试")
             }
             if (terminal) return parsed
+            if (plainOnly) {
+                consider(parsed)
+                if (best?.song?.resolvedPlaybackQuality == normalizedQuality) return checkNotNull(best)
+                val info = playerInfoFallbackUrl
+                if (info != null && observedRoot != null) {
+                    consider(resolveFromPlayerInfoUrl(client, json, song, normalizedQuality, observedRoot, info, plainOnly = true))
+                    if (best?.song?.resolvedPlaybackQuality == normalizedQuality) return checkNotNull(best)
+                }
+                continue
+            }
             val parsedSong = parsed.song
             val parsedRank = parsedSong?.platformData?.get("playback_resolved_quality")
                 ?.let { runCatching { PlaybackQuality.valueOf(it) }.getOrNull()?.rank }
@@ -302,6 +333,11 @@ internal object QishuiSongProvider {
             lastResolution = result
             if (endpoint == primaryPlaybackEndpoint && result.observedSong != null) break
         }
+        if (plainOnly) return best ?: RemoteMusicRepository.PlaybackResolution(null, when {
+            encrypted -> DOWNLOAD_ENCRYPTED
+            trial -> DOWNLOAD_PREVIEW
+            else -> "当前账号无此曲目完整下载权限"
+        })
         return preview ?: encryptedOnly ?: lastResolution ?: RemoteMusicRepository.PlaybackResolution(null, AUDIO_UNAVAILABLE)
     }
 
@@ -322,6 +358,7 @@ internal object QishuiSongProvider {
         requestedQuality: PlaybackQuality,
         root: JsonObject,
         playerInfoUrl: String,
+        plainOnly: Boolean = false,
     ): RemoteMusicRepository.PlaybackResolution? {
         val request = Request.Builder()
             .url(playerInfoUrl)
@@ -335,7 +372,7 @@ internal object QishuiSongProvider {
                 val body = response.body.string()
                 val infoRoot = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
                     ?: return@readCancellable null
-                parsePlayerInfoFallback(song, requestedQuality, root, infoRoot)
+                parsePlayerInfoFallback(song, requestedQuality, root, infoRoot, plainOnly)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -349,6 +386,7 @@ internal object QishuiSongProvider {
         requestedQuality: PlaybackQuality,
         trackRoot: JsonObject,
         infoRoot: JsonObject,
+        plainOnly: Boolean = false,
     ): RemoteMusicRepository.PlaybackResolution? {
         trackRejection(song, trackRoot)?.let { return it }
         val seoTrack = trackRoot["seo_track"] as? JsonObject
@@ -356,6 +394,10 @@ internal object QishuiSongProvider {
         val trackPlayer = (trackRoot["track_player"] as? JsonObject) ?: (seoTrack?.get("track_player") as? JsonObject)
         val result = (infoRoot["Result"] ?: infoRoot["result"]) as? JsonObject ?: return null
         val data = (result["Data"] ?: result["data"]) as? JsonObject ?: return null
+        val envelopes = listOfNotNull(trackRoot, seoTrack, track, trackPlayer, infoRoot, result, data)
+        if (plainOnly && envelopes.any { it.downloadProtected() }) {
+            return RemoteMusicRepository.PlaybackResolution(null, ENCRYPTED_ONLY_UNAVAILABLE)
+        }
         for (part in listOf(infoRoot, result, data)) {
             if (runCatching { qishuiBusinessSuccess(part) }.isFailure ||
                 part.hasMediaProtection() || part.hasWrongTrackId(song.remoteId)
@@ -365,14 +407,15 @@ internal object QishuiSongProvider {
             ?: return null
         val trackDurationMs = fullDuration(song, track)
         val forcePreview = trackPlayer?.primitiveLong("video_model_type") == 2L ||
-            trackPlayer?.isPreviewOnly() == true || track?.isPreviewOnly() == true || data.isPreviewOnly()
+            trackPlayer?.isPreviewOnly() == true || track?.isPreviewOnly() == true || data.isPreviewOnly() ||
+            (plainOnly && envelopes.any { it.isPreviewOnly() })
 
         var sawEncrypted = false
         val candidates = mutableListOf<Candidate>()
         for (item in playInfoList) {
             val row = item as? JsonObject ?: continue
             if (row.hasWrongTrackId(song.remoteId)) continue
-            if (row.hasMediaProtection()) {
+            if (row.hasMediaProtection() || (plainOnly && row.downloadProtected())) {
                 sawEncrypted = true
                 continue
             }
@@ -411,6 +454,7 @@ internal object QishuiSongProvider {
                 quality = mapped.first,
                 bitrate = bitrate,
                 lowFallback = mapped.second,
+                sizeBytes = size ?: 0L,
             )
         }
         if (candidates.isEmpty()) {
@@ -426,6 +470,7 @@ internal object QishuiSongProvider {
             track = track,
             candidates = candidates,
             trackDurationMs = trackDurationMs,
+            plainOnly = plainOnly,
         )
     }
 
@@ -448,6 +493,7 @@ internal object QishuiSongProvider {
         val quality: PlaybackQuality,
         val bitrate: Long,
         val lowFallback: Boolean,
+        val sizeBytes: Long,
         val session: QishuiPlaybackSession? = null,
     )
 
@@ -530,6 +576,15 @@ internal object QishuiSongProvider {
         return protection !is JsonObject || protection.hasMarker()
     }
 
+    private fun JsonObject.downloadProtected(): Boolean {
+        if (hasMediaProtection() || listOf("EncryptInfo", "encryptInfo", "SpadeA").any { it in this && this[it] != JsonNull }) {
+            return true
+        }
+        // Some clear renditions include only an empty spade_a placeholder. Unknown fields are not proof of clear audio.
+        val info = this["encrypt_info"] as? JsonObject ?: return false
+        return info.keys.any { it !in setOf("spade_a", "encrypt", "encrypted", "is_encrypted") }
+    }
+
     private fun JsonObject.isPreviewOnly(): Boolean =
         primitiveFlag("is_preview") == true || primitiveFlag("IsPreview") == true ||
             primitiveFlag("is_trial") == true || primitiveFlag("is_full_length") == false
@@ -545,12 +600,17 @@ internal object QishuiSongProvider {
         root: JsonObject,
         json: Json,
         accountGrant: Boolean = false,
+        plainOnly: Boolean = false,
     ): RemoteMusicRepository.PlaybackResolution {
         val seoTrack = root["seo_track"] as? JsonObject
         val track = (seoTrack?.get("track") as? JsonObject) ?: (root["track"] as? JsonObject)
 
         val trackPlayer = (root["track_player"] as? JsonObject) ?: (seoTrack?.get("track_player") as? JsonObject)
             ?: return RemoteMusicRepository.PlaybackResolution(null, AUDIO_UNAVAILABLE, observedSong = song)
+        val envelopes = listOfNotNull(root, seoTrack, track, trackPlayer)
+        if (plainOnly && envelopes.any { it.downloadProtected() }) {
+            return RemoteMusicRepository.PlaybackResolution(null, ENCRYPTED_ONLY_UNAVAILABLE)
+        }
         val rawModel = trackPlayer["video_model"]
         val model = when (rawModel) {
             is JsonObject -> rawModel
@@ -560,6 +620,12 @@ internal object QishuiSongProvider {
             else -> null
         } ?: return RemoteMusicRepository.PlaybackResolution(null, AUDIO_UNAVAILABLE, observedSong = song)
 
+        if (plainOnly && model.downloadProtected()) {
+            return RemoteMusicRepository.PlaybackResolution(null, ENCRYPTED_ONLY_UNAVAILABLE)
+        }
+        if (plainOnly && "status" in model && model.primitiveLong("status") !in setOf(0L, 10L)) {
+            return RemoteMusicRepository.PlaybackResolution(null, AUDIO_UNAVAILABLE)
+        }
         val videoDurationSec = model.primitiveDouble("video_duration")?.takeIf { it.isFinite() && it > 0.0 && it <= 86_400.0 }
             ?: return RemoteMusicRepository.PlaybackResolution(null, AUDIO_UNAVAILABLE, observedSong = song)
         val videoList = when (val list = model["video_list"]) {
@@ -571,7 +637,8 @@ internal object QishuiSongProvider {
         val trackDurationMs = fullDuration(song, track)
         val videoDurationMs = (videoDurationSec * 1_000.0).roundToLong()
         val modelType = trackPlayer.primitiveLong("video_model_type")
-        val isPreview = trackPlayer.isPreviewOnly() || model.isPreviewOnly() || track?.isPreviewOnly() == true || modelType == 2L
+        val isPreview = trackPlayer.isPreviewOnly() || model.isPreviewOnly() || track?.isPreviewOnly() == true || modelType == 2L ||
+            (plainOnly && envelopes.any { it.isPreviewOnly() })
         if (model.hasWrongTrackId(song.remoteId)) {
             return RemoteMusicRepository.PlaybackResolution(null, AUDIO_UNAVAILABLE, observedSong = song)
         }
@@ -588,7 +655,15 @@ internal object QishuiSongProvider {
         val candidates = mutableListOf<Candidate>()
         for (item in videoList) {
             val row = item as? JsonObject ?: continue
+            if (plainOnly && row.downloadProtected()) {
+                sawEncrypted = true
+                continue
+            }
             val meta = row["video_meta"] as? JsonObject ?: continue
+            if (plainOnly && meta.downloadProtected()) {
+                sawEncrypted = true
+                continue
+            }
             if (row.hasWrongTrackId(song.remoteId)) continue
             val protected = row.hasMediaProtection() || meta.hasMediaProtection()
             if (protected) sawEncrypted = true
@@ -601,7 +676,7 @@ internal object QishuiSongProvider {
             val bitrate = meta.primitiveLong("bitrate")?.takeIf { it >= 0L } ?: 0L
             // Only accept an explicit, full-length, short-lived account grant for this exact
             // rendition. No key material goes to the CDN, public fallbacks, disk or Song headers.
-            val session = if (protected) {
+            val session = if (!plainOnly && protected) {
                 val auth = row["encrypt_info"] as? JsonObject ?: continue
                 if (!accountGrant || modelType != 1L || track?.primitiveText("id") != song.remoteId ||
                     trackDurationMs <= 0 || kotlin.math.abs(videoDurationMs - trackDurationMs) > durationToleranceMs ||
@@ -639,6 +714,7 @@ internal object QishuiSongProvider {
                 quality = mapped.first,
                 bitrate = bitrate,
                 lowFallback = mapped.second,
+                sizeBytes = size ?: 0L,
             )
         }
         if (candidates.isEmpty()) {
@@ -656,6 +732,7 @@ internal object QishuiSongProvider {
             track = track,
             candidates = candidates,
             trackDurationMs = trackDurationMs,
+            plainOnly = plainOnly,
         )
     }
 
@@ -665,6 +742,7 @@ internal object QishuiSongProvider {
         track: JsonObject?,
         candidates: List<Candidate>,
         trackDurationMs: Long,
+        plainOnly: Boolean,
     ): RemoteMusicRepository.PlaybackResolution {
         val normalizedRequested = normalizePlaybackQuality(MusicSource.QISHUI, requestedQuality)
         val durationToleranceMs = if (trackDurationMs > 0L) {
@@ -677,14 +755,18 @@ internal object QishuiSongProvider {
             if (trackDurationMs > 0L) it.durationMs - trackDurationMs <= durationToleranceMs
             else it.durationMs > 0L
         }
+        val knownDuration = if (plainOnly && !song.isTrial) song.durationMs else 0L
         val complete = matching.filter {
-            !it.preview && (
+            !it.preview && (knownDuration <= 0 || kotlin.math.abs(it.durationMs - knownDuration) <= durationToleranceMs) && (
                 (trackDurationMs > 0L && it.durationMs + durationToleranceMs >= trackDurationMs) ||
                     (trackDurationMs <= 0L && it.durationMs > 75_000L)
                 )
         }
         val isPreview = complete.isEmpty()
-        val eligible = complete.ifEmpty { matching }
+        val eligible = if (plainOnly) {
+            if (isPreview) return RemoteMusicRepository.PlaybackResolution(null, DOWNLOAD_PREVIEW)
+            complete.filter { it.session == null && it.quality.rank <= normalizedRequested.rank }
+        } else complete.ifEmpty { matching }
         if (eligible.isEmpty()) return RemoteMusicRepository.PlaybackResolution(null, AUDIO_UNAVAILABLE, observedSong = song)
         val nonLowCandidates = eligible.filterNot(Candidate::lowFallback)
         val pool = nonLowCandidates.ifEmpty { eligible }
@@ -736,6 +818,7 @@ internal object QishuiSongProvider {
             song = playable,
             message = notices.takeIf { it.isNotEmpty() }?.joinToString("；"),
             observedSong = playable,
+            mediaSizeBytes = if (plainOnly) selected.sizeBytes else 0L,
         )
     }
 

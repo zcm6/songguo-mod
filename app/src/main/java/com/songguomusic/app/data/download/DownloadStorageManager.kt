@@ -48,6 +48,7 @@ internal interface DownloadStorage {
     suspend fun recoverPendingOverwrites() {}
     suspend fun deleteSaved(uri: Uri, stillOwned: () -> Boolean)
     suspend fun save(location: DownloadLocation, fileName: String, source: File, overwrite: Boolean,
+        beforePublish: suspend () -> Unit,
         onPublished: (uri: Uri, replaced: Uri?) -> Unit): Uri?
 }
 
@@ -411,6 +412,7 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
     }
 
     override suspend fun save(location: DownloadLocation, fileName: String, source: File, overwrite: Boolean,
+        beforePublish: suspend () -> Unit,
         onPublished: (uri: Uri, replaced: Uri?) -> Unit): Uri? {
         currentCoroutineContext().ensureActive()
         if (Build.VERSION.SDK_INT < 29 && location is DownloadLocation.DefaultMediaStore) {
@@ -426,6 +428,8 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
                 val saved = publication.withLock {
                     currentCoroutineContext().ensureActive()
                     if (!overwrite && target.exists()) return@withLock null
+                    beforePublish()
+                    currentCoroutineContext().ensureActive()
                     val replaced = Uri.fromFile(target).takeIf { target.exists() }
                     withContext(NonCancellable) {
                         Files.move(stage.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
@@ -467,6 +471,7 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
                     val type = resolver.getType(existing.value)
                     require(type != Document.MIME_TYPE_DIR && type != null) { "同名项目不是文件" }
                 }
+                beforePublish()
                 currentCoroutineContext().ensureActive()
                 withContext(NonCancellable) {
                     val journalId = existing?.let { nonce.toString() }

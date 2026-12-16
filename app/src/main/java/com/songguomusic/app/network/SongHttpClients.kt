@@ -56,6 +56,18 @@ class SongHttpClients @Inject constructor() {
             .build()
     }
 
+    val downloadCdn: OkHttpClient by lazy {
+        transport.newBuilder()
+            .dispatcher(Dispatcher())
+            .cookieJar(okhttp3.CookieJar.NO_COOKIES)
+            .authenticator(okhttp3.Authenticator.NONE)
+            .proxyAuthenticator(okhttp3.Authenticator.NONE)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
+
     /** LRCLIB retains its own UA and no API interceptor, cookie jar or authenticator. */
     val lyrics: OkHttpClient by lazy {
         val lyricsDispatcher = Dispatcher(api.dispatcher.executorService).apply {

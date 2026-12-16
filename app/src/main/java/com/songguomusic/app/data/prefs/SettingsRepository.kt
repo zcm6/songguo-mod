@@ -14,6 +14,7 @@ import com.songguomusic.app.data.listening.isOnlineListeningSource
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.PlaybackQuality
 import com.songguomusic.app.data.model.defaultPlaybackQuality
+import com.songguomusic.app.data.model.DownloadableMusicSources
 import com.songguomusic.app.data.model.normalizePlaybackQuality
 import com.songguomusic.app.data.remote.PrivatePlaybackAccounts
 import com.songguomusic.app.ui.components.PlayerMenuMaterialMode
@@ -114,6 +115,9 @@ class SettingsRepository internal constructor(
     private object Keys {
         val DOWNLOAD_TREE = stringPreferencesKey("download_tree_uri")
         val DOWNLOAD_LABEL = stringPreferencesKey("download_tree_label")
+        val QQ_DOWNLOAD_QUALITY = stringPreferencesKey("qq_download_quality")
+        val QISHUI_DOWNLOAD_QUALITY = stringPreferencesKey("qishui_download_quality")
+        val QQ_DEDICATED_PLAYBACK_ACCOUNT = booleanPreferencesKey("qq_dedicated_playback_account_enabled")
         val DOWNLOAD_QUALITY = stringPreferencesKey("download_quality")
         val PRIVATE_PLAYBACK_ACCOUNT = booleanPreferencesKey("private_playback_account_enabled")
         val QISHUI_DEDICATED_PLAYBACK_ACCOUNT = booleanPreferencesKey("qishui_dedicated_playback_account_enabled")
@@ -282,9 +286,23 @@ class SettingsRepository internal constructor(
         prefs[Keys.DOWNLOAD_TREE]?.let { it to prefs[Keys.DOWNLOAD_LABEL].orEmpty() }
     }.distinctUntilChanged()
 
-    val defaultDownloadQuality = store.data.map {
-        normalizePlaybackQuality(MusicSource.NETEASE, PlaybackQuality.fromStored(it[Keys.DOWNLOAD_QUALITY]) ?: PlaybackQuality.LOSSLESS)
+    private fun downloadQualityKey(source: MusicSource) = when (source) {
+        MusicSource.NETEASE -> Keys.DOWNLOAD_QUALITY
+        MusicSource.QQ -> Keys.QQ_DOWNLOAD_QUALITY
+        MusicSource.QISHUI -> Keys.QISHUI_DOWNLOAD_QUALITY
+        else -> error("该音源暂不支持下载")
+    }
+
+    val downloadQualityPreferences: Flow<Map<MusicSource, PlaybackQuality>> = store.data.map { prefs ->
+        DownloadableMusicSources.associateWith { source ->
+            normalizePlaybackQuality(source, PlaybackQuality.fromStored(prefs[downloadQualityKey(source)]) ?: PlaybackQuality.LOSSLESS)
+        }
     }.distinctUntilChanged()
+
+    fun downloadQuality(source: MusicSource): Flow<PlaybackQuality> =
+        downloadQualityPreferences.map { it.getValue(source) }.distinctUntilChanged()
+
+    val defaultDownloadQuality = downloadQuality(MusicSource.NETEASE)
 
     suspend fun setDownloadTree(uri: String?, label: String = "") {
         store.edit {
@@ -298,8 +316,34 @@ class SettingsRepository internal constructor(
         }
     }
 
-    suspend fun setDefaultDownloadQuality(quality: PlaybackQuality) {
-        store.edit { it[Keys.DOWNLOAD_QUALITY] = normalizePlaybackQuality(MusicSource.NETEASE, quality).name }
+    suspend fun setDownloadQuality(source: MusicSource, quality: PlaybackQuality) {
+        store.edit { it[downloadQualityKey(source)] = normalizePlaybackQuality(source, quality).name }
+    }
+
+    suspend fun setDefaultDownloadQuality(quality: PlaybackQuality) = setDownloadQuality(MusicSource.NETEASE, quality)
+
+    // Re-checks must also see a switch that was turned off and back on during one transfer.
+    private val playbackSwitchRevisions = DownloadableMusicSources.associateWith {
+        longPreferencesKey(it.name.lowercase() + "_playback_switch_revision")
+    }
+
+    internal suspend fun playbackSwitchRevision(source: MusicSource): Long =
+        store.data.first()[playbackSwitchRevisions.getValue(source)] ?: 0L
+
+    private suspend fun setPlaybackSwitch(source: MusicSource, key: Preferences.Key<Boolean>, enabled: Boolean) {
+        val revision = playbackSwitchRevisions.getValue(source)
+        store.edit { prefs ->
+            if (prefs[key] != enabled) prefs[revision] = (prefs[revision] ?: 0L) + 1L
+            prefs[key] = enabled
+        }
+    }
+
+    val qqDedicatedPlaybackAccountEnabled: Flow<Boolean> = store.data.map {
+        it[Keys.QQ_DEDICATED_PLAYBACK_ACCOUNT] ?: false
+    }.distinctUntilChanged()
+
+    suspend fun setQqDedicatedPlaybackAccountEnabled(enabled: Boolean) {
+        setPlaybackSwitch(MusicSource.QQ, Keys.QQ_DEDICATED_PLAYBACK_ACCOUNT, enabled)
     }
 
     val qishuiDedicatedPlaybackAccountEnabled: Flow<Boolean> = store.data.map {
@@ -307,7 +351,7 @@ class SettingsRepository internal constructor(
     }.distinctUntilChanged()
 
     suspend fun setQishuiDedicatedPlaybackAccountEnabled(enabled: Boolean) {
-        store.edit { it[Keys.QISHUI_DEDICATED_PLAYBACK_ACCOUNT] = enabled }
+        setPlaybackSwitch(MusicSource.QISHUI, Keys.QISHUI_DEDICATED_PLAYBACK_ACCOUNT, enabled)
     }
 
     /** An untouched install uses its configured feature; explicit user choices stay intact. */
@@ -424,7 +468,7 @@ class SettingsRepository internal constructor(
         .distinctUntilChanged()
 
     suspend fun setPrivatePlaybackAccountEnabled(enabled: Boolean) {
-        store.edit { it[Keys.PRIVATE_PLAYBACK_ACCOUNT] = enabled }
+        setPlaybackSwitch(MusicSource.NETEASE, Keys.PRIVATE_PLAYBACK_ACCOUNT, enabled)
     }
 
     suspend fun setResumeAfterInterruption(enabled: Boolean) {

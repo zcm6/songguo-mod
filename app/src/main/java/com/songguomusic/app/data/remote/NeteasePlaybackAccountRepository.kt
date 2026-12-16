@@ -121,7 +121,8 @@ class NeteasePlaybackAccountRepository @Inject constructor(
             Stored(null, if (prefs[expired] == true) DedicatedPlaybackAccountStatus.EXPIRED else DedicatedPlaybackAccountStatus.UNCONFIGURED)
         } else {
             val active = runCatching {
-                NeteaseSession(json.decodeFromString<NeteaseSessionProfile>(requireNotNull(prefs[profileKey])), crypto.decrypt(cipher))
+                NeteaseSession(json.decodeFromString<NeteaseSessionProfile>(requireNotNull(prefs[profileKey])), crypto.decrypt(cipher),
+                    playbackCookieFingerprint(cipher))
             }.getOrNull()
             Stored(active, if (active != null) DedicatedPlaybackAccountStatus.ACTIVE else DedicatedPlaybackAccountStatus.EXPIRED)
         }
@@ -214,8 +215,11 @@ class NeteasePlaybackAccountRepository @Inject constructor(
         return outcome == DedicatedRefreshOutcome.REFRESHED || outcome == DedicatedRefreshOutcome.NETWORK_UNAVAILABLE
     }
 
-    suspend fun markExpiredIfMatching(cookie: String) = withContext(Dispatchers.IO) {
-        lock.withLock { if (state.first().session?.cookie == cookie) expire() }
+    suspend fun markExpiredIfMatching(cookie: String, generation: String? = null) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val live = state.first().session
+            if (live?.cookie == cookie && (generation == null || live.credentialGeneration == generation)) expire()
+        }
     }
 
     private suspend fun expire() {

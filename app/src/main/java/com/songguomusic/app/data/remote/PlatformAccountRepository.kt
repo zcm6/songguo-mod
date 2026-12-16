@@ -6721,22 +6721,63 @@ class PlatformAccountRepository @Inject internal constructor(
             }
         }
 
-    private suspend fun refreshQqSession(base: PlatformSession, cookie: String): PlatformSession {
-        if (!base.loggedIn) return base
+    /** Capture the secret and the matching public authority from the same encrypted record. */
+    internal suspend fun qqPlaybackCredentials(): Pair<PlatformSession?, String?> = withContext(Dispatchers.IO) {
+        val prefs = context.platformAccountStore.data.first()
+        val encrypted = prefs[Keys.QQ] ?: return@withContext null to null
+        val cookie = decryptCookie(prefs, MusicSource.QQ).takeIf(String::isNotBlank) ?: return@withContext null to null
+        val generation = credentialDigest(encrypted)
+        val session = refreshedSessions.value[MusicSource.QQ]?.takeIf { it.credentialGeneration == generation }
+            ?: inspectSession(MusicSource.QQ, cookie).copy(credentialGeneration = generation)
+        if (session.loggedIn) session to cookie else null to null
+    }
+
+    private suspend fun executeQqIdentity(request: Request): JsonObject = withContext(Dispatchers.IO) {
+        client.newBuilder().followRedirects(false).build().newCall(request).execute().use { response ->
+            if (response.code != 200) throw MetadataResponseException(response.code, "QQ 音乐账号服务 HTTP ${response.code}")
+            Json.parseToJsonElement(response.body.string()) as? JsonObject ?: error("QQ 音乐账号响应无效")
+        }
+    }
+
+    /** Stateless read. A transient failure at any endpoint leaves the last encrypted session intact. */
+    internal suspend fun identifyQqProfileAndMembership(
+        cookie: String, previous: QqDedicatedSessionProfile?,
+    ): QqDedicatedSessionProfile? {
+        val uin = cookieMap(cookie).getValue("uin").removePrefix("o").trimStart('0')
+        check(previous == null || previous.userId == uin)
+        val vip = qqVipInfo(cookie, dedicated = true)
+        if (!verifiedQqResponse(vip, uin, rpc = true)) return null
+        val (known, active) = qqMusicVipState(vip)
+        check(known)
+        val profile = executeQqIdentity(qqProfileRequest(uin, cookie))
+        if (!verifiedQqResponse(profile, uin, rpc = false)) return null
+        val playlists = qqCreatedPlaylistProfile(cookie, dedicated = true)
+        if (!verifiedQqResponse(playlists, uin, rpc = true)) return null
+        val nickname = extractQqSessionNickname(profile, playlists, previous?.nickname.orEmpty())
+        val avatar = listOf(profile, playlists).firstNotNullOfOrNull {
+            findText(it, setOf("headpic", "avatar", "avatarUrl", "Avatar"))
+        }?.let(::normalizeArtwork) ?: previous?.avatarUrl.orEmpty()
+        return QqDedicatedSessionProfile(uin, nickname, avatar, if (active) 1 else 0, true)
+    }
+
+    private fun qqProfileRequest(uin: String, cookie: String): Request {
         val url = Uri.parse("https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg").buildUpon().apply {
             linkedMapOf(
-                "cid" to "205360838", "userid" to base.userId, "reqfrom" to "1",
-                "g_tk" to "5381", "loginUin" to base.userId, "hostUin" to "0",
+                "cid" to "205360838", "userid" to uin, "reqfrom" to "1",
+                "g_tk" to "5381", "loginUin" to uin, "hostUin" to "0",
                 "format" to "json", "inCharset" to "utf8", "outCharset" to "utf-8",
                 "notice" to "0", "platform" to "yqq.json", "needNewCode" to "0",
             ).forEach { (key, value) -> appendQueryParameter(key, value) }
         }.build().toString()
         val safeCookie = qqRequestCookie(cookie)
-        val root = executeJson(
-            Request.Builder().url(url).get().header("Cookie", safeCookie)
-                .header("Referer", "https://y.qq.com/n/ryqq/profile")
-                .header("User-Agent", QQ_PC_UA).build(),
-        )
+        return Request.Builder().url(url).get().header("Cookie", safeCookie)
+            .header("Referer", "https://y.qq.com/n/ryqq/profile")
+            .header("User-Agent", QQ_PC_UA).build()
+    }
+
+    private suspend fun refreshQqSession(base: PlatformSession, cookie: String): PlatformSession {
+        if (!base.loggedIn) return base
+        val root = executeJson(qqProfileRequest(base.userId, cookie))
         val playlistProfile = runCatching { qqCreatedPlaylistProfile(cookie) }.getOrNull()
         val nickname = extractQqSessionNickname(root, playlistProfile, fallbackNickname = base.nickname)
         val avatar = (findText(root, setOf("headpic", "avatar", "avatarUrl", "Avatar"))
@@ -6764,35 +6805,37 @@ class PlatformAccountRepository @Inject internal constructor(
         )
     }
 
-    private suspend fun qqCreatedPlaylistProfile(cookie: String): JsonObject {
+    private suspend fun qqCreatedPlaylistProfile(cookie: String, dedicated: Boolean = false): JsonObject {
         val map = cookieMap(cookie)
+        val uin = if (dedicated) map.getValue("uin").removePrefix("o").trimStart('0') else qqUin(cookie)
         val authKey = listOf("qm_keyst", "qqmusic_key", "music_key", "musickey", "p_skey", "skey")
             .firstNotNullOfOrNull { key -> map[key]?.takeIf(String::isNotBlank) }.orEmpty()
         val payload = buildJsonObject {
             put("comm", buildJsonObject {
                 put("ct", 24); put("cv", 0); put("format", "json")
-                put("uin", qqUin(cookie)); put("authst", authKey)
+                put("uin", uin); put("authst", authKey)
             })
             put("req", buildJsonObject {
                 put("module", "music.musicasset.PlaylistBaseRead")
                 put("method", "GetPlaylistByUin")
-                put("param", buildJsonObject { put("uin", qqUin(cookie)) })
+                put("param", buildJsonObject { put("uin", uin) })
             })
         }
         val request = Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg")
             .post(payload.toString().toRequestBody(JSON)).header("Cookie", qqRequestCookie(cookie))
             .header("Referer", "https://y.qq.com/").header("User-Agent", QQ_PC_UA).build()
-        return executeJson(request)
+        return if (dedicated) executeQqIdentity(request) else executeJson(request)
     }
 
-    private suspend fun qqVipInfo(cookie: String): JsonObject {
+    private suspend fun qqVipInfo(cookie: String, dedicated: Boolean = false): JsonObject {
         val map = cookieMap(cookie)
+        val uin = if (dedicated) map.getValue("uin").removePrefix("o").trimStart('0') else qqUin(cookie)
         val authKey = listOf("qm_keyst", "qqmusic_key", "music_key", "musickey", "p_skey", "skey")
             .firstNotNullOfOrNull { key -> map[key]?.takeIf(String::isNotBlank) }.orEmpty()
         val payload = buildJsonObject {
             put("comm", buildJsonObject {
                 put("ct", 24); put("cv", 0); put("format", "json")
-                put("uin", qqUin(cookie)); put("authst", authKey)
+                put("uin", uin); put("authst", authKey)
             })
             put("req", buildJsonObject {
                 put("module", "VipLogin.VipLoginInter")
@@ -6803,7 +6846,7 @@ class PlatformAccountRepository @Inject internal constructor(
         val request = Request.Builder().url("https://u.y.qq.com/cgi-bin/musicu.fcg")
             .post(payload.toString().toRequestBody(JSON)).header("Cookie", qqRequestCookie(cookie))
             .header("Referer", "https://y.qq.com/").header("User-Agent", QQ_PC_UA).build()
-        return executeJson(request)
+        return if (dedicated) executeQqIdentity(request) else executeJson(request)
     }
 
     private suspend fun refreshKugouSession(base: PlatformSession, cookie: String): PlatformSession {
