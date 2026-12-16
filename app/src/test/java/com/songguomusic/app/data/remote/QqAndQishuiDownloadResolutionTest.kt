@@ -24,8 +24,9 @@ class QqAndQishuiDownloadResolutionTest {
         key: String = "", purl: String = filename, preview: String = "", mid: String = "003TestSongKey",
         sip: String = base,
     ): RemoteMusicRepository.PlaybackResolution {
+        val hosts = buildJsonArray { if (sip.isNotEmpty()) add(sip) }
         val json = Json.parseToJsonElement("""{
-            "code":0,"req_0":{"code":0,"data":{"uin":"$uin","sip":["$sip"],"midurlinfo":[
+            "code":0,"req_0":{"code":0,"data":{"uin":"$uin","sip":$hosts,"midurlinfo":[
                 {"filename":"$filename","songmid":"$mid","result":$result,"ekey":"$key",
                  "purl":"$purl","opi30surl":"$preview","size":12345}]}}}
         """).jsonObject
@@ -76,6 +77,16 @@ class QqAndQishuiDownloadResolutionTest {
         assertEquals("仅提供 30 秒试听不支持下载", result.message)
         assertNull(vkey(sip = sip, purl = "/full.mp3").song)
         assertNotNull(vkey(sip = sip, preview = "/sample.mp3", purl = base + "full.mp3").song)
+    }
+
+    @Test fun emptySipStillBlocksRelativeQqPreviewPaths() {
+        for (path in listOf("/sample.mp3", "sample.mp3?vkey=x", "//other.qq.com/%73ample.mp3")) {
+            val result = vkey(sip = "", preview = path, purl = base + "sample.mp3")
+            assertNull(path, result.song)
+            assertEquals("仅提供 30 秒试听不支持下载", result.message)
+        }
+        assertNull(vkey(sip = "", purl = "full.mp3").song)
+        assertNotNull(vkey(sip = "", preview = "/sample.mp3", purl = base + "full.mp3").song)
     }
 
     private fun track(
@@ -152,7 +163,7 @@ class QqAndQishuiDownloadResolutionTest {
 
     @Test fun previewDurationCannotAuthorizeLaterUnmarkedClip() = runBlocking {
         val clip = track("flac", "lossless", 30, millis = 30000)
-        val unmarked = track("flac", "lossless", 30, millis = 0)
+        val unmarked = track("flac", "lossless", 30, millis = 0).replace("/lossless", "/other.flac")
         for (preview in listOf(
             clip.replace("\"id\"", """"is_preview":true,"id""""),
             clip.replace("\"video_model_type\":1", "\"video_model_type\":2"),
@@ -169,14 +180,48 @@ class QqAndQishuiDownloadResolutionTest {
             assertNull(preview, result.song)
             assertEquals("该曲目当前仅提供试听片段，不支持离线下载", result.message)
         }
+        // A genuine full recording must have a distinct path from the explicitly marked clip.
         val full = resolve(song = qishui.copy(durationMs = 30000)) { request ->
             200 to when (request.url.encodedPath) {
                 "/luna/track" -> clip.replace("\"video_model_type\":1", "\"video_model_type\":2")
-                "/luna/h5/track_v2" -> track("flac", "lossless")
+                "/luna/h5/track_v2" -> track("flac", "lossless").replace("/lossless", "/full.flac")
                 else -> "{}"
             }
         }
         assertEquals(198000L, full.song?.durationMs)
+        assertEquals("$media/full.flac", full.song?.remoteStreamUrl)
+    }
+
+    @Test fun previewRowPreservesFullDurationAndBlocksReusedMediaAcrossEndpoints() = runBlocking {
+        val preview = track("flac", "lossless", 30, extra = ""","is_preview":true""")
+        val clip = track("flac", "lossless", 30, millis = 30000)
+        for ((first, later) in listOf(
+            preview to clip,
+            preview to clip.replace("/lossless", "/another"),
+            preview.replace("198000", "30000") to clip.replace("/lossless", "/lossless?token=new"),
+            preview to track("flac", "lossless", millis = 0),
+            clip.replace("\"video_model_type\":1", "\"video_model_type\":2") to track("flac", "lossless"),
+            preview.replace("\"main_url\"", """"backup_url":"$media/backup","main_url"""") to
+                track("flac", "lossless").replace("/lossless", "/backup?new=1"),
+        )) {
+            val result = resolve(song = qishui.copy(durationMs = 0)) { request ->
+                200 to when (request.url.encodedPath) {
+                    "/luna/track" -> first
+                    "/luna/h5/track_v2" -> later
+                    else -> "{}"
+                }
+            }
+            assertNull(later, result.song)
+            assertEquals("该曲目当前仅提供试听片段，不支持离线下载", result.message)
+        }
+        val replay = resolve(song = qishui.copy(durationMs = 0)) { request ->
+            200 to when (request.url.encodedPath) {
+                "/luna/track" -> preview.replace("198000", "30000")
+                "/luna/h5/track_v2" -> clip
+                else -> track("flac", "lossless", 30, millis = 0).replace("/lossless", "/other")
+            }
+        }
+        assertNull(replay.song)
     }
 
     @Test fun confirmedDurationSurvivesEvenWhenFirstResponseIsEncrypted() = runBlocking {

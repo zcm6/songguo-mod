@@ -209,7 +209,13 @@ internal fun parseQqPlaybackResponse(
         val rows = infos.filterIsInstance<JsonObject>()
         val previews = rows.mapNotNull { it.qqVkeyText("opi30surl") }.filter(String::isNotBlank)
         // Preview evidence can use HTTP or another CDN. Only purl is a transport candidate.
-        val previewPaths = previews.mapNotNull { qqStreamUrl(it, safeBase ?: base)?.pathSegments }.toSet()
+        val previewRoot = "https://preview.invalid/".toHttpUrl()
+        val previewPaths = buildSet {
+            for (preview in previews) {
+                qqStreamUrl(preview, previewRoot)?.let { add(it.pathSegments) }
+                qqStreamUrl(preview, safeBase ?: base)?.let { add(it.pathSegments) }
+            }
+        }
         var encrypted = false
         for (candidate in qqPlaybackCandidates(requested)) {
             if (candidate !in candidates) continue
