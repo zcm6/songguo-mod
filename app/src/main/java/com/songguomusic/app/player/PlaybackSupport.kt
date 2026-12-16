@@ -551,7 +551,7 @@ internal data class CrossfadeOwners(val outgoing: PlaybackAuthority, val incomin
     fun involves(sources: Set<MusicSource>) = outgoing.source in sources || incoming.source in sources
 }
 
-private val dedicatedSources = setOf(MusicSource.NETEASE, MusicSource.QISHUI)
+private val dedicatedSources = setOf(MusicSource.NETEASE, MusicSource.QQ, MusicSource.QISHUI)
 
 /** Main-thread only. Never retain raw credentials or persist the short-lived playback URL. */
 internal class PrewarmedOnlineUrl(

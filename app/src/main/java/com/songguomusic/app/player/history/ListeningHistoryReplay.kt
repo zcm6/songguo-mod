@@ -20,6 +20,7 @@ import com.songguomusic.app.data.remote.withNeteasePlaybackAvailability
 import com.songguomusic.app.data.remote.originalSongFor
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.QishuiPlaybackAccountRepository
+import com.songguomusic.app.data.remote.QqPlaybackAccountRepository
 import com.songguomusic.app.data.remote.RemoteMusicRepository
 import com.songguomusic.app.player.PlayerController
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -44,6 +45,7 @@ class ListeningHistoryReplay @Inject constructor(
     private val netease: NeteaseAccountRepository,
     private val platforms: PlatformAccountRepository,
     private val qishuiPlayback: QishuiPlaybackAccountRepository,
+    private val qqPlayback: QqPlaybackAccountRepository,
     private val settings: SettingsRepository,
     private val sourceApi: MusicSourceApi,
     private val musicPlugins: MusicPluginRepository,
@@ -165,6 +167,8 @@ class ListeningHistoryReplay @Inject constructor(
             keys += "PLUGIN:$id:${musicPlugins.accountScope(id)}"
         }
         keys += "PRIVATE:${settings.privatePlaybackAccountEnabled.first()}"
+        val qq = qqPlayback.policy.first()
+        keys += "QQ_PLAYBACK:${qq.enabled}:${qq.userId}:${qq.cookieFingerprint}:${qq.vipKnown}:${qq.vipType}"
         val playback = qishuiPlayback.policy.first()
         keys += "QISHUI_PLAYBACK:${playback.hasActiveDedicatedAccount}:${playback.userId}:${playback.cookieFingerprint}:" +
             "${playback.vipKnown}:${playback.vipType}:${playback.vipExpireTime}"

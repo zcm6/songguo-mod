@@ -149,6 +149,7 @@ import com.songguomusic.app.data.model.availablePlaybackQualities
 import com.songguomusic.app.data.model.playbackQualityCap
 import com.songguomusic.app.data.model.resolvedPlaybackQuality
 import com.songguomusic.app.data.model.supportsPlaybackQuality
+import com.songguomusic.app.data.model.supportsSongDownload
 import com.songguomusic.app.data.model.unavailablePlaybackQualities
 import com.songguomusic.app.lyrics.LyricsStage
 import com.songguomusic.app.lyrics.LyricsStageHeaderHeight
@@ -1723,7 +1724,7 @@ internal fun PlayerMoreAction(
                     CatalogSongMenuItems(song = song, onDismiss = { onMenuChange(false) },
                         includeComments = onOpenComments == null && song.supportsSongComments())
                     val downloadRequest = LocalSongDownloadRequest.current
-                    if (song.source == MusicSource.NETEASE && downloadRequest != null) {
+                    if (song.source.supportsSongDownload() && downloadRequest != null) {
                         DropdownMenuItem(
                             text = { Text("下载歌曲") },
                             leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },

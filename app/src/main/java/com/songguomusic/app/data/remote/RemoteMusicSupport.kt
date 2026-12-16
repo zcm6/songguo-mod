@@ -36,9 +36,61 @@ import kotlinx.serialization.json.*
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import okhttp3.Call
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Callback
 import okhttp3.Request
 import okhttp3.Response
+
+/** Transient transport facts. Never serialize the URL or accept auth headers from a provider. */
+internal class ResolvedDownloadMedia(
+    val source: MusicSource,
+    val url: String,
+    val extension: String,
+    val resolvedQuality: PlaybackQuality,
+    val sizeBytes: Long,
+    headers: Map<String, String> = emptyMap(),
+) {
+    val headers = buildMap {
+        for ((name, value) in headers) {
+            if (value.isBlank() || value.any { it.code !in 32..126 }) continue
+            when (name.lowercase()) {
+                "user-agent" -> put("User-Agent", value)
+                "referer" -> if (source != MusicSource.QISHUI) put("Referer", value)
+            }
+        }
+    }
+
+    override fun toString() = "ResolvedDownloadMedia(source=$source, redacted)"
+}
+
+internal fun NeteasePlaybackData.downloadMedia(requested: PlaybackQuality): ResolvedDownloadMedia {
+    val link = checkNotNull(url)
+    val extension = type?.takeIf { it.matches(Regex("[a-zA-Z0-9]{1,12}")) }
+        ?: link.toHttpUrlOrNull()?.pathSegments?.lastOrNull()?.substringAfterLast('.', "")
+    return ResolvedDownloadMedia(MusicSource.NETEASE, link, extension.orEmpty().lowercase(),
+        inferPlaybackQuality(level, br, requested), size,
+        mapOf("Referer" to "https://music.163.com/", "User-Agent" to com.songguomusic.app.network.SongHttpClients.API_USER_AGENT))
+}
+
+private val downloadHost = Regex("""(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}""")
+
+internal fun checkedDownloadUrl(source: MusicSource, raw: String, previous: HttpUrl? = null): HttpUrl {
+    fun valid(condition: Boolean) = check(condition) { "下载地址不安全，已取消下载" }
+    valid(source.supportsSongDownload() && raw.isNotBlank() && raw.none { it <= ' ' || it == '\\' || it == '\u007f' })
+    val authority = raw.substringAfter("://", raw.removePrefix("//")).substringBefore('/').substringBefore('?')
+    valid('@' !in authority)
+    val parsed = checkNotNull(if (previous == null) raw.toHttpUrlOrNull() else previous.resolve(raw)) {
+        "下载地址无效"
+    }
+    val url = if (previous == null && source == MusicSource.NETEASE && !parsed.isHttps)
+        parsed.newBuilder().scheme("https").port(if (parsed.port == 80) 443 else parsed.port).build() else parsed
+    valid(url.isHttps && url.username.isEmpty() && url.password.isEmpty() && url.fragment == null &&
+        url.encodedPath != "/" && url.pathSegments.any { it.isNotBlank() } && downloadHost.matches(url.host) &&
+        !url.host.endsWith(".local") && !url.host.endsWith(".localhost"))
+    if (source == MusicSource.QISHUI) valid(QishuiSongProvider.isAllowedMediaUrl(url.toString()))
+    return url
+}
 
 internal fun isRecommendationCacheForAccount(savedAccountId: String, activeAccountId: String): Boolean =
     activeAccountId.isNotBlank() && savedAccountId == activeAccountId
@@ -225,6 +277,7 @@ internal class PlaybackAuthorizationScope(
     platformEdition: String? = null,
     platformDailyCheckIn: Boolean? = null,
     platformVipExpireTime: Long? = null,
+    switchRevision: Long = 0L,
 ) {
     private val proof: ByteArray = MessageDigest.getInstance("SHA-256").run {
         update(playbackScopeNonce)
@@ -243,6 +296,7 @@ internal class PlaybackAuthorizationScope(
         field(platformCredentialGeneration); field(platformVipType?.toString())
         field(primaryVipType?.toString()); field(platformEdition); field(platformDailyCheckIn?.toString())
         field(platformVipExpireTime?.toString())
+        field(switchRevision.toString())
         digest()
     }
 

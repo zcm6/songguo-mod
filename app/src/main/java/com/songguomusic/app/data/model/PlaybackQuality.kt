@@ -55,6 +55,39 @@ data class PlaybackQualityOption(
     val unavailableReason: String? = null,
 )
 
+val DownloadableMusicSources = setOf(MusicSource.NETEASE, MusicSource.QQ, MusicSource.QISHUI)
+
+fun MusicSource.supportsSongDownload(): Boolean = this in DownloadableMusicSources
+
+enum class HiFiAdviceTier {
+    ULTIMATE, RECOMMENDED, SOLID, SPATIAL_HINT, INCOMPATIBLE_WARNING, STANDARD_LOSSY, UNAVAILABLE,
+}
+
+data class HiFiDownloadAdvice(
+    val tier: HiFiAdviceTier,
+    val badgeLabel: String?,
+    val summary: String,
+    val warning: Boolean = false,
+)
+
+fun hifiDownloadAdvice(source: MusicSource, quality: PlaybackQuality): HiFiDownloadAdvice? {
+    if (!source.supportsSongDownload() || playbackQualityOptions(source).none { it.quality == quality }) return null
+    return when (quality) {
+        PlaybackQuality.JYMASTER -> HiFiDownloadAdvice(HiFiAdviceTier.ULTIMATE, "HiFi 极致",
+            if (source == MusicSource.QQ) "AI00 母带 FLAC，优先保留细节" else "母带优先，ECHO 支持最高 24bit/192kHz 立体声 FLAC")
+        PlaybackQuality.HI_RES -> HiFiDownloadAdvice(HiFiAdviceTier.RECOMMENDED, "ECHO 推荐", "高解析度立体声，适合细听")
+        PlaybackQuality.LOSSLESS -> if (source == MusicSource.NETEASE)
+            HiFiDownloadAdvice(HiFiAdviceTier.SOLID, "ECHO 稳妥", "无损 FLAC，兼顾兼容性与容量")
+        else HiFiDownloadAdvice(HiFiAdviceTier.RECOMMENDED, "ECHO 推荐", "立体声 FLAC，适合便携无损播放")
+        PlaybackQuality.JYEFFECT -> HiFiDownloadAdvice(HiFiAdviceTier.SPATIAL_HINT, "空间渲染", "空间效果取决于音源与播放设备")
+        PlaybackQuality.SKY, PlaybackQuality.VIVID -> HiFiDownloadAdvice(
+            HiFiAdviceTier.INCOMPATIBLE_WARNING, null, "多声道可能无法在 ECHO 播放，建议选择立体声无损", warning = true)
+        PlaybackQuality.NAC -> HiFiDownloadAdvice(HiFiAdviceTier.UNAVAILABLE, null, "暂不支持 NAC / TL01 解码与下载")
+        PlaybackQuality.HIGH, PlaybackQuality.STANDARD -> HiFiDownloadAdvice(HiFiAdviceTier.STANDARD_LOSSY, null,
+            if (source == MusicSource.QISHUI) "AAC 有损压缩，节省空间" else "MP3 有损压缩，节省空间")
+    }
+}
+
 val PlaybackQualitySources = setOf(
     MusicSource.NETEASE,
     MusicSource.QQ,

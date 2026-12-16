@@ -1,6 +1,7 @@
 package com.songguomusic.app.data.remote
 
 import android.content.Context
+import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.Preferences
@@ -95,21 +96,30 @@ internal class NeteasePlaybackSession(val account: NeteaseSession?, val dedicate
 }
 
 @Singleton
-class NeteasePlaybackAccountRepository @Inject constructor(
-    @ApplicationContext context: Context,
-    private val primary: NeteaseAccountRepository,
+class NeteasePlaybackAccountRepository internal constructor(
+    private val store: DataStore<Preferences>,
     private val settings: SettingsRepository,
     private val json: Json,
+    private val crypto: AccountSessionCipher,
+    private val playbackProfile: suspend (String, NeteaseSessionProfile?) -> NeteaseSessionProfile?,
+    primarySvip: Flow<Boolean?>,
+    private val primary: () -> NeteaseAccountRepository,
+    scope: CoroutineScope,
 ) {
-    private val store = context.playbackAuth
+    @Inject constructor(
+        @ApplicationContext context: Context,
+        primary: NeteaseAccountRepository,
+        settings: SettingsRepository,
+        json: Json,
+    ) : this(context.playbackAuth, settings, json, NeteaseSessionCrypto("songguo_netease_playback_v1"),
+        primary::playbackProfile, primary.svipActive, { primary }, CoroutineScope(SupervisorJob() + Dispatchers.IO))
+
     private val cipherKey = stringPreferencesKey("ciphertext")
     private val profileKey = stringPreferencesKey("profile")
     private val expired = booleanPreferencesKey("expired")
-    private val crypto by lazy { NeteaseSessionCrypto("songguo_netease_playback_v1") }
     private val lock = Mutex()
     private var loginGeneration = 0L
     private var pendingTicket: QrLoginTicket? = null
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private data class Stored(val session: NeteaseSession?, val status: DedicatedPlaybackAccountStatus)
     private var decoded: Pair<Preferences, Stored>? = null
     private val state = store.data.map(::decode)
@@ -121,7 +131,8 @@ class NeteasePlaybackAccountRepository @Inject constructor(
             Stored(null, if (prefs[expired] == true) DedicatedPlaybackAccountStatus.EXPIRED else DedicatedPlaybackAccountStatus.UNCONFIGURED)
         } else {
             val active = runCatching {
-                NeteaseSession(json.decodeFromString<NeteaseSessionProfile>(requireNotNull(prefs[profileKey])), crypto.decrypt(cipher))
+                NeteaseSession(json.decodeFromString<NeteaseSessionProfile>(requireNotNull(prefs[profileKey])), crypto.decrypt(cipher),
+                    playbackCookieFingerprint(cipher))
             }.getOrNull()
             Stored(active, if (active != null) DedicatedPlaybackAccountStatus.ACTIVE else DedicatedPlaybackAccountStatus.EXPIRED)
         }
@@ -134,7 +145,7 @@ class NeteasePlaybackAccountRepository @Inject constructor(
     val svipActive = observed.map { it.session?.knownSvip() }.stateIn(scope, SharingStarted.Eagerly, null)
     internal val policy = dedicatedPlaybackPolicy(settings.privatePlaybackAccountEnabled, observed.map { it.session })
     val isDedicatedPlaybackActive = policy.map { it.hasActiveDedicatedAccount }.stateIn(scope, SharingStarted.Eagerly, false)
-    val effectiveNeteaseSvipActive = combine(policy, primary.svipActive) { key, main ->
+    val effectiveNeteaseSvipActive = combine(policy, primarySvip) { key, main ->
         if (!key.hasActiveDedicatedAccount) main else key.svipActive
     }.stateIn(scope, SharingStarted.Eagerly, null)
 
@@ -143,12 +154,12 @@ class NeteasePlaybackAccountRepository @Inject constructor(
     internal suspend fun activeSession(): NeteaseSession? =
         if (settings.privatePlaybackAccountEnabled.first()) withContext(Dispatchers.IO) { state.first().session } else null
 
-    internal suspend fun playbackSession() = NeteasePlaybackSession.choose(activeSession()) { primary.session.first() }
+    internal suspend fun playbackSession() = NeteasePlaybackSession.choose(activeSession()) { primary().session.first() }
 
     suspend fun cookieOrNull(): String? = activeSession()?.cookie
     suspend fun createQrTicket(): QrLoginTicket {
         val generation = beginLogin()
-        val ticket = primary.createQrTicket()
+        val ticket = primary().createQrTicket()
         lock.withLock { if (loginGeneration == generation) pendingTicket = ticket }
         return ticket
     }
@@ -156,7 +167,7 @@ class NeteasePlaybackAccountRepository @Inject constructor(
     suspend fun checkQrLogin(ticket: QrLoginTicket): QrLoginResult {
         if (lock.withLock { ticket != pendingTicket }) return QrLoginResult.Expired
         var saved = false
-        val result = primary.checkQrLogin(ticket) { cookie, profile ->
+        val result = primary().checkQrLogin(ticket) { cookie, profile ->
             lock.withLock {
                 if (ticket == pendingTicket) {
                     save(cookie, profile, autoEnable = true)
@@ -178,7 +189,7 @@ class NeteasePlaybackAccountRepository @Inject constructor(
         require(cookie.length in 1..16384 && cookie.all { it.code in 32..126 } &&
             cookie.split(';').any { it.trim().startsWith("MUSIC_U=") && it.substringAfter('=').isNotBlank() })
         val generation = beginLogin()
-        val profile = requireNotNull(primary.playbackProfile(cookie))
+        val profile = requireNotNull(playbackProfile(cookie, null))
         lock.withLock {
             check(generation == loginGeneration)
             save(cookie, profile, autoEnable = true)
@@ -191,19 +202,26 @@ class NeteasePlaybackAccountRepository @Inject constructor(
     }
 
     suspend fun refreshSessionAndSvipOutcome(): DedicatedRefreshOutcome = withContext(Dispatchers.IO) {
-        val current = state.first().session
+        val current = state.first().session ?: return@withContext DedicatedRefreshOutcome.NOT_CONFIGURED
         resolveDedicatedRefreshOutcome(
             current = current,
-            fetchProfile = { primary.playbackProfile(it.cookie, it.profile) },
-            currentCookie = { lock.withLock { state.first().session?.cookie } },
+            fetchProfile = { playbackProfile(it.cookie, it.profile) },
+            currentCookie = { lock.withLock { state.first().session?.takeIf { it == current }?.cookie } },
             onSave = { cookie, profile ->
                 lock.withLock {
-                    if (state.first().session?.cookie == cookie) save(cookie, profile)
+                    if (state.first().session != current || profile == current.profile) return@withLock
+                    // The encrypted cookie is the generation token. Profile-only writes must keep its IV.
+                    if (DedicatedPlaybackPolicyKey.from(true, current) ==
+                        DedicatedPlaybackPolicyKey.from(true, current.copy(profile = profile))) {
+                        store.edit { it[profileKey] = json.encodeToString(NeteaseSessionProfile.serializer(), profile) }
+                    } else {
+                        save(cookie, profile)
+                    }
                 }
             },
             onExpire = {
                 lock.withLock {
-                    if (state.first().session?.cookie == current?.cookie) expire()
+                    if (state.first().session == current) expire()
                 }
             },
         )
@@ -214,8 +232,11 @@ class NeteasePlaybackAccountRepository @Inject constructor(
         return outcome == DedicatedRefreshOutcome.REFRESHED || outcome == DedicatedRefreshOutcome.NETWORK_UNAVAILABLE
     }
 
-    suspend fun markExpiredIfMatching(cookie: String) = withContext(Dispatchers.IO) {
-        lock.withLock { if (state.first().session?.cookie == cookie) expire() }
+    suspend fun markExpiredIfMatching(cookie: String, generation: String? = null) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val live = state.first().session
+            if (live?.cookie == cookie && (generation == null || live.credentialGeneration == generation)) expire()
+        }
     }
 
     private suspend fun expire() {

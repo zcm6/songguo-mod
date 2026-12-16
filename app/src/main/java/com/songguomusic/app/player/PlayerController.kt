@@ -80,7 +80,9 @@ import com.songguomusic.app.data.remote.allowsAccountScopedMediaTools
 import com.songguomusic.app.data.remote.usesDedicatedPlaybackAccount
 import com.songguomusic.app.data.remote.DedicatedPlaybackPolicyKey
 import com.songguomusic.app.data.remote.QishuiDedicatedPlaybackPolicyKey
+import com.songguomusic.app.data.remote.QqDedicatedPlaybackPolicyKey
 import com.songguomusic.app.data.remote.QishuiPlaybackAccountRepository
+import com.songguomusic.app.data.remote.QqPlaybackAccountRepository
 import com.songguomusic.app.data.remote.playbackCookieFingerprint
 import com.songguomusic.app.data.remote.NeteasePlaybackAccountRepository
 import com.songguomusic.app.data.remote.withoutAccountPlaybackResolution
@@ -211,6 +213,7 @@ class PlayerController @Inject constructor(
     private val neteaseAccounts: NeteaseAccountRepository,
     private val dedicatedAccounts: NeteasePlaybackAccountRepository,
     private val dedicatedQishuiAccounts: QishuiPlaybackAccountRepository,
+    private val dedicatedQqAccounts: QqPlaybackAccountRepository,
     private val platformAccounts: PlatformAccountRepository,
     private val musicRepository: MusicRepository,
     private val remoteMusicRepository: RemoteMusicRepository,
@@ -796,6 +799,12 @@ class PlayerController @Inject constructor(
             }
         }
         scope.launch {
+            dedicatedQqAccounts.policy.collectQqPlaybackChanges {
+                mutableRecentAccountRevision.value++
+                refreshQqPlaybackAccount()
+            }
+        }
+        scope.launch {
             dedicatedQishuiAccounts.policy.collectQishuiPlaybackChanges { affected ->
                 mutableRecentAccountRevision.value++
                 invalidateSourcePlaybackStreams(affected)
@@ -929,7 +938,9 @@ class PlayerController @Inject constructor(
                         val changed = qqPlaybackAccountObserved && !sameQqPlaybackAccount(qqPlaybackAccount, session)
                         qqPlaybackAccount = session
                         qqPlaybackAccountObserved = true
-                        if (changed) refreshQqPlaybackAccount()
+                        if (changed) playbackInvalidation.primaryQqChanged(
+                            dedicatedQqAccounts.isDedicatedPlaybackActive.value, ::refreshQqPlaybackAccount,
+                        )
                     }
                     if (source == MusicSource.KUGOU || source == MusicSource.BODIAN) {
                         val platformKey = "${session?.loggedIn}:${session?.userId}:${session?.credentialGeneration}:${session?.vipType}:${session?.kugouEdition}:${session?.checkedInToday}"
@@ -4408,13 +4419,17 @@ class PlayerController @Inject constructor(
             (song.source != MusicSource.QQ || authority == observedQqAuthority(song))
 
     private fun observedQqAuthority(song: Song): String? {
-        val account = qqPlaybackAccount ?: return null
+        val dedicated = dedicatedQqAccounts.isDedicatedPlaybackActive.value
+        if (!song.remoteStreamUrl.isNullOrBlank() && song.usesDedicatedPlaybackAccount != dedicated) return null
+        val account = if (dedicated) dedicatedQqAccounts.session.value?.let {
+            qqAudioFingerprint(true, it.profile.userId, it.cookieFingerprint, it.profile.vipKnown, it.profile.vipType)
+        } else qqPlaybackAccount?.qqAuthorityFingerprint()
         val quality = _playbackQualityPreferences.value[MusicSource.QQ] ?: return null
-        return accountFingerprint(song.sourceIdentity, account.qqAuthorityFingerprint(), quality.name)
+        return accountFingerprint(song.sourceIdentity, account ?: return null, quality.name)
     }
 
-    private fun PlatformSession.qqAuthorityFingerprint() = accountFingerprint(
-        userId, credentialGeneration, loggedIn.toString(), vipKnown.toString(), vipType.toString(), writeReady.toString(),
+    private fun PlatformSession.qqAuthorityFingerprint() = qqAudioFingerprint(
+        false, userId, credentialGeneration, vipKnown, vipType,
     )
 
     private suspend fun liveNeighborAudioResolution(index: Int, target: Song): NeighborAudioResolution? {
@@ -4455,8 +4470,12 @@ class PlayerController @Inject constructor(
                         session?.profile?.vipType?.toString().orEmpty(), session?.profile?.svipActive.toString())
                 }
                 MusicSource.QQ -> {
-                    val session = platformAccounts.session(song.source).first() ?: return null
-                    session.qqAuthorityFingerprint()
+                    val active = dedicatedQqAccounts.activeSession()
+                    dedicated = active != null
+                    if (!song.remoteStreamUrl.isNullOrBlank() && song.usesDedicatedPlaybackAccount != dedicated) return null
+                    if (active != null) qqAudioFingerprint(true, active.profile.userId, active.cookieFingerprint,
+                        active.profile.vipKnown, active.profile.vipType)
+                    else platformAccounts.session(song.source).first()?.qqAuthorityFingerprint() ?: return null
                 }
                 MusicSource.KUGOU, MusicSource.BODIAN -> {
                     val session = platformAccounts.session(song.source).first()
@@ -5762,6 +5781,14 @@ internal suspend fun Flow<DedicatedPlaybackPolicyKey>.collectPlaybackChanges(inv
 
 internal fun effectiveQishuiLoginActive(primary: Boolean, dedicated: Boolean) = primary || dedicated
 
+internal suspend fun Flow<QqDedicatedPlaybackPolicyKey>.collectQqPlaybackChanges(
+    invalidate: () -> Unit,
+) = distinctUntilChanged().drop(1).collect { invalidate() }
+
+internal fun qqAudioFingerprint(
+    dedicated: Boolean, userId: String, credential: String, vipKnown: Boolean, vipType: Int,
+) = accountFingerprint(if (dedicated) "dedicated" else "primary", userId, credential, vipKnown.toString(), vipType.toString())
+
 internal suspend fun Flow<QishuiDedicatedPlaybackPolicyKey>.collectQishuiPlaybackChanges(
     invalidate: (Set<MusicSource>) -> Unit,
 ) = distinctUntilChanged().drop(1).collect { invalidate(setOf(MusicSource.QISHUI)) }
@@ -5776,6 +5803,10 @@ internal class PlaybackInvalidation(
     private val forgetFusion: () -> Unit,
     private val cancelPrefetch: (Set<MusicSource>) -> Unit = {},
 ) {
+    fun primaryQqChanged(dedicatedActive: Boolean, replaceStreams: () -> Unit) {
+        if (dedicatedActive) invalidateMediaTools(setOf(MusicSource.QQ)) else replaceStreams()
+    }
+
     fun primaryQishuiChanged(dedicatedActive: Boolean, replaceStreams: (Set<MusicSource>) -> Unit) {
         val affected = setOf(MusicSource.QISHUI)
         if (dedicatedActive) invalidateMediaTools(affected) else replaceStreams(affected)

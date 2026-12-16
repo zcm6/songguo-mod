@@ -79,6 +79,7 @@ import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.neteaseServiceId
 import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.data.model.supportsSongDownload
 import com.songguomusic.app.data.remote.DailyRecommendationRefresh
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
 import com.songguomusic.app.data.remote.NeteaseRecommendationRefresh
@@ -974,7 +975,7 @@ fun DailyRecommendationScreen(
                     onCollect = {
                         batchAddTarget = viewModel.captureBatch(selection.selectedSongs(songs), accountId)
                     },
-                    onDownload = if (viewModel.source == MusicSource.NETEASE && dailyDownloadRequest != null) {
+                    onDownload = if (viewModel.source.supportsSongDownload() && dailyDownloadRequest != null) {
                         {
                             val picked = selection.selectedSongs(songs)
                             if (picked.isNotEmpty()) {

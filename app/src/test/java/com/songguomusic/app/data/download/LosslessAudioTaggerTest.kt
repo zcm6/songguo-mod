@@ -40,7 +40,8 @@ class LosslessAudioTaggerTest {
         assertEquals("Audio packets", hash(source, true), hash(final, true))
         val info = ffmpeg("-i", final.name, "-map", "0:a:0", "-f", "null", "-").substringBefore("Stream mapping:")
         assertEquals(info, 1, Regex("Video: mjpeg").findAll(info).count())
-        for (expected in listOf("Cover (front)", "Album cover", "海屿你", "马也_Crabbit", "专辑", "合辑歌手")) {
+        val labels = if (ext == "m4a") listOf("attached pic") else listOf("Cover (front)", "Album cover")
+        for (expected in labels + listOf("海屿你", "马也_Crabbit", "专辑", "合辑歌手")) {
             assertTrue(info, info.contains(expected))
         }
         for ((key, value) in mapOf("title" to tags.title, "artist" to tags.artist, "album" to tags.album,
@@ -53,10 +54,54 @@ class LosslessAudioTaggerTest {
     @Test fun replacesExistingFlacPictureAndPreservesFrames() = verify("flac", "flac")
     @Test fun replacesExistingId3AndPreservesFrames() = verify("mp3", "libmp3lame")
 
+    @Test fun replacesExistingMp4ArtworkAndPreservesAacPackets() = verify("m4a", "aac")
+
+    @Test fun refusesRealFragmentedAacBeforeOpeningOutput() {
+        val source = File(folder.root, "fragmented.mp4")
+        val target = File(folder.root, "out.mp4")
+        ffmpeg("-v", "error", "-f", "lavfi", "-i", "sine=duration=0.35",
+            "-c:a", "aac", "-movflags", "+empty_moov+frag_keyframe", source.name)
+        val boxes = source.readBytes().toString(Charsets.ISO_8859_1)
+        for (marker in listOf("moof", "tfhd", "mvex")) assertTrue(marker in boxes)
+        val failure = assertThrows(IllegalStateException::class.java) {
+            LosslessAudioTagger.rewrite(source, target, "mp4", tags, null)
+        }
+        assertTrue("分片" in failure.message.orEmpty())
+        assertFalse(target.exists())
+    }
+
+    @Test fun refusesProtectedAndUnknownSampleEntriesInRealAac() {
+        val source = File(folder.root, "sample.m4a")
+        val target = File(folder.root, "out.m4a")
+        ffmpeg("-v", "error", "-f", "lavfi", "-i", "sine=duration=0.35", "-c:a", "aac", source.name)
+        val bytes = source.readBytes()
+        val text = bytes.toString(Charsets.ISO_8859_1)
+        val entry = text.indexOf("mp4a", text.indexOf("stsd"))
+        val config = text.indexOf("esds", entry)
+        check(entry > 0 && config == entry + 36)
+        for (type in listOf("drms", "drmi", "enca", "encv", "mp4a", ".mp3", "zzzz")) {
+            val input = bytes.copyOf()
+            type.toByteArray().copyInto(input, entry)
+            if (type != "zzzz") {
+                // Reuse the esds box length, nesting a frma box in its payload.
+                val buffer = java.nio.ByteBuffer.wrap(input)
+                buffer.position(config)
+                buffer.put("sinf".toByteArray()).putInt(12).put("frmamp4a".toByteArray())
+                buffer.putInt(buffer.getInt(config - 4) - 20).put("free".toByteArray())
+            }
+            source.writeBytes(input)
+            val failure = assertThrows(type, IllegalStateException::class.java) {
+                LosslessAudioTagger.rewrite(source, target, "m4a", tags, null)
+            }
+            if (type != "zzzz") assertTrue(type, "加密" in failure.message.orEmpty())
+            assertFalse(target.exists())
+        }
+    }
+
     @Test fun unknownContainerIsCopiedByteForByte() {
         val input = folder.newFile().apply { writeBytes(ByteArray(10000) { it.toByte() }) }
         val output = folder.newFile()
-        LosslessAudioTagger.rewrite(input, output, "m4a", tags, null)
+        LosslessAudioTagger.rewrite(input, output, "bin", tags, null)
         assertArrayEquals(input.readBytes(), output.readBytes())
     }
 }

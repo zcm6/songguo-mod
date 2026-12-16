@@ -46,6 +46,21 @@ class ImmersiveAnalysisAuthorityTest {
         }
     }
 
+    @Test fun qqDedicatedAuthorityIgnoresPrimaryChangesAndAdvancesOnCredentialAndVipChanges() {
+        val main = analysisSourceScope("QQ", "primary", "42", true, true)
+        val active = QqDedicatedPlaybackPolicyKey(true, "42", "a", 1, true)
+        assertSame(main, effectiveQqAnalysisScope(main, active.copy(enabled = false)))
+        assertEquals(effectiveQqAnalysisScope(main, active), effectiveQqAnalysisScope(analysisSourceScope("QQ", null), active))
+        var epoch = 0L
+        for (policy in listOf(active, active.copy(cookieFingerprint = "b"), active, active.copy(vipType = 0),
+            active.copy(vipKnown = false), QqDedicatedPlaybackPolicyKey.from(true, null))) {
+            val authority = tracker.update(listOf(effectiveQqAnalysisScope(main, policy)))
+            assertTrue(authority.epoch > epoch)
+            assertEquals(policy.vipKnown != false, "QQ" in authority.knownSources)
+            epoch = authority.epoch
+        }
+    }
+
     @Test fun dedicatedMarkerNeverOverridesProtectedStreamBoundary() {
         val url = "https://fixture.douyinvod.com/sample.m4a"
         val plain = Song(82001, "test", "artist", "", 0, 198000, null, 0, 0, MusicSource.QISHUI,

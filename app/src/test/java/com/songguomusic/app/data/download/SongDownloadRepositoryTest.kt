@@ -17,6 +17,7 @@ import com.songguomusic.app.data.remote.NeteasePlaybackResponse
 import com.songguomusic.app.data.remote.PlaybackAuthorizationScope
 import com.songguomusic.app.data.remote.PlaybackRequestIdentity
 import com.songguomusic.app.data.remote.RemoteMusicRepository
+import com.songguomusic.app.data.remote.downloadMedia
 import com.songguomusic.app.data.remote.resolveFullNeteaseDownload
 import com.songguomusic.app.data.remote.withoutAccountPlaybackResolution
 import java.io.File
@@ -634,7 +635,7 @@ class SongDownloadRepositoryTest {
 
     private fun grant(song: Song, data: NeteasePlaybackData): RemoteMusicRepository.DownloadGrant {
         val scope = PlaybackAuthorizationScope(null, null, null, false, null, null)
-        return RemoteMusicRepository.DownloadGrant(data, PlaybackRequestIdentity(song, quality, true, scope))
+        return RemoteMusicRepository.DownloadGrant(data.downloadMedia(quality), PlaybackRequestIdentity(song, quality, true, scope))
     }
 
     private fun audioClient(body: (Call) -> ResponseBody) = OkHttpClient.Builder().addInterceptor { chain ->
@@ -707,7 +708,8 @@ class SongDownloadRepositoryTest {
         }
         override suspend fun deleteSaved(uri: Uri, stillOwned: () -> Boolean) = error("Unexpected file deletion")
         override suspend fun save(location: DownloadLocation, fileName: String, source: File, overwrite: Boolean,
-            onPublished: (Uri, Uri?) -> Unit): Uri? {
+            beforePublish: suspend () -> Unit, onPublished: (String, String?) -> Unit): String? {
+            beforePublish()
             saveCalls.incrementAndGet()
             saved.complete(location to overwrite)
             return null

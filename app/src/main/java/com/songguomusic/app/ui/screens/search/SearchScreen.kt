@@ -166,6 +166,7 @@ import com.songguomusic.app.data.model.CatalogAlbum
 import com.songguomusic.app.data.model.CatalogPage
 import com.songguomusic.app.data.model.supportsArtistSearch
 import com.songguomusic.app.data.model.supportsAlbumSearch
+import com.songguomusic.app.data.model.supportsSongDownload
 import com.songguomusic.app.data.prefs.MineLayoutRepository
 import com.songguomusic.app.data.prefs.SearchHistoryRepository
 import com.songguomusic.app.data.prefs.SettingsRepository
@@ -2704,7 +2705,7 @@ private fun SearchSongRow(
     val favoriteFeedback = rememberFavoriteCelebration(song.platformRowKey(), isFavorite)
     val canAddToPlaylist = onAddToPlaylist != null
     val downloadRequest = LocalSongDownloadRequest.current
-    val canDownload = song.source == MusicSource.NETEASE && downloadRequest != null
+    val canDownload = song.source.supportsSongDownload() && downloadRequest != null
     val hasMenu = remember(song, canAddToPlaylist, canDownload) { song.hasSearchRowMenu(canAddToPlaylist) || canDownload }
     var menuExpanded by remember(song.platformRowKey(), hasMenu) { mutableStateOf(false) }
     val canOpenMenu = if (song.source == MusicSource.QISHUI || song.source == MusicSource.QQ || song.source == MusicSource.BODIAN) inputAllowed else canStartPlayback

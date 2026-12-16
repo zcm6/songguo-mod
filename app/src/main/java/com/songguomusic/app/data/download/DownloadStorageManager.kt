@@ -48,7 +48,8 @@ internal interface DownloadStorage {
     suspend fun recoverPendingOverwrites() {}
     suspend fun deleteSaved(uri: Uri, stillOwned: () -> Boolean)
     suspend fun save(location: DownloadLocation, fileName: String, source: File, overwrite: Boolean,
-        onPublished: (uri: Uri, replaced: Uri?) -> Unit): Uri?
+        beforePublish: suspend () -> Unit,
+        onPublished: (uri: String, replaced: String?) -> Unit): String?
 }
 
 @Serializable
@@ -411,7 +412,8 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
     }
 
     override suspend fun save(location: DownloadLocation, fileName: String, source: File, overwrite: Boolean,
-        onPublished: (uri: Uri, replaced: Uri?) -> Unit): Uri? {
+        beforePublish: suspend () -> Unit,
+        onPublished: (uri: String, replaced: String?) -> Unit): String? {
         currentCoroutineContext().ensureActive()
         if (Build.VERSION.SDK_INT < 29 && location is DownloadLocation.DefaultMediaStore) {
             if (context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
@@ -426,10 +428,12 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
                 val saved = publication.withLock {
                     currentCoroutineContext().ensureActive()
                     if (!overwrite && target.exists()) return@withLock null
+                    beforePublish()
+                    currentCoroutineContext().ensureActive()
                     val replaced = Uri.fromFile(target).takeIf { target.exists() }
                     withContext(NonCancellable) {
                         Files.move(stage.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-                        Uri.fromFile(target).also { onPublished(it, replaced) }
+                        Uri.fromFile(target).toString().also { onPublished(it, replaced?.toString()) }
                     }
                 }
                 if (saved != null) runCatching { scan(target) }
@@ -467,6 +471,7 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
                     val type = resolver.getType(existing.value)
                     require(type != Document.MIME_TYPE_DIR && type != null) { "同名项目不是文件" }
                 }
+                beforePublish()
                 currentCoroutineContext().ensureActive()
                 withContext(NonCancellable) {
                     val journalId = existing?.let { nonce.toString() }
@@ -532,12 +537,12 @@ internal class DownloadStorageManager @Inject constructor(@ApplicationContext pr
                     if (journalId != null && backupCleaned) {
                         runCatching { overwriteJournal.remove(journalId) }
                     }
-                    onPublished(published, existing?.value)
+                    onPublished(published.toString(), existing?.value?.toString())
                     published
                 }
             }
             if (tree && saved != null) runCatching { refreshTreeFile(saved) }
-            return saved
+            return saved?.toString()
         } finally { stage?.let { runCatching { delete(it) } } }
     }
 
