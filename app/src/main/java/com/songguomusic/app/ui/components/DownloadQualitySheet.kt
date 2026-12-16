@@ -148,7 +148,7 @@ private fun mixedDownloadAdvice(quality: PlaybackQuality): HiFiDownloadAdvice = 
     PlaybackQuality.JYMASTER -> HiFiDownloadAdvice(
         tier = HiFiAdviceTier.ULTIMATE,
         badgeLabel = "HiFi 极致",
-        summary = "母带优先，各平台自动匹配最高立体声 FLAC",
+        summary = "优先匹配各平台最高可用音质，实际格式与声道视音源而定",
     )
     PlaybackQuality.HI_RES -> HiFiDownloadAdvice(
         tier = HiFiAdviceTier.RECOMMENDED,
@@ -852,7 +852,11 @@ private fun DownloadQualityOptionRow(
         multiChannelWarning && unavailableForSong -> "$baseDetail · 此曲无此档将顺延"
         multiChannelWarning -> baseDetail
         unavailableForSong -> "当前歌曲暂无此档位，下载将自动顺延"
-        confirmedForSong -> "$baseDetail · 当前歌曲已确认提供"
+        confirmedForSong -> if (singleSource == MusicSource.QISHUI) {
+            "$baseDetail · 在线播放已确认，下载将优先匹配明文流"
+        } else {
+            "$baseDetail · 当前歌曲已确认提供"
+        }
         else -> baseDetail
     }
     val warningTint = if (darkSheet) MultiChannelWarningDarkTint else MultiChannelWarningLightTint

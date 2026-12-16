@@ -47,6 +47,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -54,6 +55,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -187,6 +189,21 @@ internal enum class DedicatedDebugAction {
     MANAGE_DEMO_NETEASE,
     MANAGE_DEMO_QQ,
 }
+
+private val TabContainerShape = RoundedCornerShape(16.dp)
+private val TabButtonShape = RoundedCornerShape(13.dp)
+private val DialogActionButtonShape = RoundedCornerShape(14.dp)
+private val QrPaneShape = RoundedCornerShape(25.dp)
+private val QrImageShape = RoundedCornerShape(18.dp)
+private val CookieFieldShape = RoundedCornerShape(18.dp)
+private val CookiePasswordTransformation = PasswordVisualTransformation()
+private val CookieKeyboardOptions = KeyboardOptions(
+    autoCorrectEnabled = false,
+    keyboardType = KeyboardType.Password,
+)
+
+@Immutable
+private class DedicatedQrImageBytes(val bytes: ByteArray)
 
 private class DedicatedQrExportPayload(
     val content: String?,
@@ -345,8 +362,8 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
     }
 
     fun startQrLogin(onLoggedIn: () -> Unit) {
-        cancelQqQrLogin()
-        cancelQishuiQrLogin()
+        if (qqQrPollingJob != null || _qqQrTicket.value != null) cancelQqQrLogin()
+        if (qishuiQrPollingJob != null || _qishuiQrTicket.value != null) cancelQishuiQrLogin()
         qrPollingJob?.cancel()
         qrPollingJob = viewModelScope.launch {
             _qrTicket.value = null
@@ -394,8 +411,8 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
     fun cancelQrLogin() {
         qrPollingJob?.cancel()
         qrPollingJob = null
-        _qrTicket.value = null
-        _qrStatus.value = ""
+        if (_qrTicket.value != null) _qrTicket.value = null
+        if (_qrStatus.value.isNotEmpty()) _qrStatus.value = ""
     }
 
     fun startQqQrLogin(
@@ -404,8 +421,8 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
     ) {
         val targetType = if (type == PlatformQrLoginType.QQ_WECHAT) PlatformQrLoginType.QQ_WECHAT else PlatformQrLoginType.QQ
         _qqQrType.value = targetType
-        cancelQrLogin()
-        cancelQishuiQrLogin()
+        if (qrPollingJob != null || _qrTicket.value != null) cancelQrLogin()
+        if (qishuiQrPollingJob != null || _qishuiQrTicket.value != null) cancelQishuiQrLogin()
         qqQrPollingJob?.cancel()
         qqPlaybackAccountRepository.beginLogin()
         _qqQrTicket.value = null
@@ -488,14 +505,14 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
         qqQrPollingJob?.cancel()
         qqQrPollingJob = null
         qqPlaybackAccountRepository.cancelLogin()
-        _qqQrTicket.value = null
-        _qqQrStatus.value = ""
-        _qqQrRetryRequired.value = false
+        if (_qqQrTicket.value != null) _qqQrTicket.value = null
+        if (_qqQrStatus.value.isNotEmpty()) _qqQrStatus.value = ""
+        if (_qqQrRetryRequired.value) _qqQrRetryRequired.value = false
     }
 
     fun startQishuiQrLogin(onLoggedIn: () -> Unit) {
-        cancelQrLogin()
-        cancelQqQrLogin()
+        if (qrPollingJob != null || _qrTicket.value != null) cancelQrLogin()
+        if (qqQrPollingJob != null || _qqQrTicket.value != null) cancelQqQrLogin()
         qishuiQrPollingJob?.cancel()
         qishuiPlaybackAccountRepository.beginLogin()
         _qishuiQrTicket.value = null
@@ -583,9 +600,17 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
         qishuiQrPollingJob?.cancel()
         qishuiQrPollingJob = null
         qishuiPlaybackAccountRepository.cancelLogin()
-        _qishuiQrTicket.value = null
-        _qishuiQrStatus.value = ""
-        _qishuiQrRetryRequired.value = false
+        if (_qishuiQrTicket.value != null) _qishuiQrTicket.value = null
+        if (_qishuiQrStatus.value.isNotEmpty()) _qishuiQrStatus.value = ""
+        if (_qishuiQrRetryRequired.value) _qishuiQrRetryRequired.value = false
+    }
+
+    fun cancelQrLoginFor(source: MusicSource) {
+        when (source) {
+            MusicSource.QQ -> cancelQqQrLogin()
+            MusicSource.QISHUI -> cancelQishuiQrLogin()
+            else -> cancelQrLogin()
+        }
     }
 
     fun clearCookieError() {
@@ -1015,9 +1040,7 @@ internal fun rememberPlaybackSourceAndDownloadSections(
                     glassColor = palette.accent,
                     viewModel = viewModel,
                     onDismiss = {
-                        viewModel.cancelQrLogin()
-                        viewModel.cancelQqQrLogin()
-                        viewModel.cancelQishuiQrLogin()
+                        viewModel.cancelQrLoginFor(activeLoginSource)
                         viewModel.resetCookieImportScope()
                         if (loginDialogSource == activeLoginSource) {
                             loginDialogSource = null
@@ -1957,93 +1980,13 @@ private fun DedicatedSourceLoginDialog(
     viewModel: DedicatedNeteaseSourceViewModel,
     onDismiss: () -> Unit,
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val isQq = source == MusicSource.QQ
-    val isQishui = source == MusicSource.QISHUI
-    val title = when (source) {
-        MusicSource.QQ -> "专属 QQ 音源"
-        MusicSource.QISHUI -> "专属汽水音源"
-        else -> "专属网易云音源"
-    }
-    var activeTab by rememberSaveable(source) { mutableStateOf(DedicatedLoginTab.QR) }
-    var cookieInput by remember(source) { mutableStateOf("") }
-    var activeQrAction by remember(source, activeTab) { mutableStateOf<DedicatedQrAction?>(null) }
-
-    val neteaseTicket by viewModel.qrTicket.collectAsStateWithLifecycle()
-    val neteaseStatus by viewModel.qrStatus.collectAsStateWithLifecycle()
-    val qqQrType by viewModel.qqQrType.collectAsStateWithLifecycle()
-    val qqTicket by viewModel.qqQrTicket.collectAsStateWithLifecycle()
-    val qqStatus by viewModel.qqQrStatus.collectAsStateWithLifecycle()
-    val qqRetryRequired by viewModel.qqQrRetryRequired.collectAsStateWithLifecycle()
-    val qishuiTicket by viewModel.qishuiQrTicket.collectAsStateWithLifecycle()
-    val qishuiStatus by viewModel.qishuiQrStatus.collectAsStateWithLifecycle()
-    val qishuiRetryRequired by viewModel.qishuiQrRetryRequired.collectAsStateWithLifecycle()
-    val qishuiVerification by viewModel.qishuiVerification.collectAsStateWithLifecycle()
-    val importingCookie by viewModel.importingCookie.collectAsStateWithLifecycle()
-    val cookieError by viewModel.cookieError.collectAsStateWithLifecycle()
-    val accent = platformVisualStyle(source).accentColor
-
-    val waitingVerification = isQishui && qishuiVerification != null
-    val retryRequired = (isQishui && qishuiRetryRequired && !waitingVerification) || (isQq && qqRetryRequired)
-    val effectiveStatus = when {
-        waitingVerification -> "请完成汽水音乐安全验证"
-        isQishui -> qishuiStatus
-        isQq -> qqStatus
-        else -> neteaseStatus
-    }
-    val qrExportPayload = when {
-        waitingVerification || retryRequired -> DedicatedQrExportPayload(null, null)
-        isQishui -> DedicatedQrExportPayload(
-            content = qishuiTicket?.qrContent?.takeIf(String::isNotBlank),
-            imageBytes = qishuiTicket?.image,
-        )
-        isQq -> DedicatedQrExportPayload(
-            content = qqTicket?.qrContent?.takeIf(String::isNotBlank),
-            imageBytes = qqTicket?.image,
-        )
-        else -> DedicatedQrExportPayload(
-            content = neteaseTicket?.url?.takeIf(String::isNotBlank),
-            imageBytes = null,
-        )
-    }
-    val isGeneratingQr = activeTab == DedicatedLoginTab.QR && !waitingVerification && !retryRequired &&
-        (when {
-            isQishui -> qishuiTicket == null
-            isQq -> qqTicket == null
-            else -> neteaseTicket == null
-        }) &&
-        effectiveStatus == "正在生成二维码…"
-
-    val startQrForSource = {
+    val title = remember(source) {
         when (source) {
-            MusicSource.QISHUI -> viewModel.startQishuiQrLogin(onLoggedIn = onDismiss)
-            MusicSource.QQ -> viewModel.startQqQrLogin(qqQrType, onLoggedIn = onDismiss)
-            else -> viewModel.startQrLogin(onLoggedIn = onDismiss)
+            MusicSource.QQ -> "专属 QQ 音源"
+            MusicSource.QISHUI -> "专属汽水音源"
+            else -> "专属网易云音源"
         }
     }
-
-    LaunchedEffect(source, activeTab, if (isQq) qqQrType else null) {
-        if (activeTab == DedicatedLoginTab.QR) {
-            viewModel.resetCookieImportScope()
-            startQrForSource()
-        } else {
-            viewModel.cancelQrLogin()
-            viewModel.cancelQqQrLogin()
-            viewModel.cancelQishuiQrLogin()
-        }
-    }
-    DisposableEffect(source) {
-        viewModel.resetCookieImportScope()
-        onDispose {
-            cookieInput = ""
-            viewModel.cancelQrLogin()
-            viewModel.cancelQqQrLogin()
-            viewModel.cancelQishuiQrLogin()
-            viewModel.resetCookieImportScope()
-        }
-    }
-
     LiquidGlassDialogFrame(
         title = title,
         song = null,
@@ -2052,325 +1995,291 @@ private fun DedicatedSourceLoginDialog(
         showHeader = false,
         motionKind = SourceSurfaceKind.PANEL,
     ) {
-        val darkInk = MaterialTheme.colorScheme.onSurface.luminance() < 0.5f
-        val errorTint = if (darkInk) Color(0xFFC94135) else Color(0xFFFF8E85)
-        val secondaryBtnBg = if (darkInk) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f) else Color.White.copy(alpha = 0.14f)
-        val secondaryBtnBorder = if (darkInk) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.28f)
-
-        AccountLoginContent(
+        DedicatedSourceLoginDialogContent(
             source = source,
-            name = title,
+            title = title,
+            viewModel = viewModel,
             onDismiss = onDismiss,
-            onRefresh = if (activeTab == DedicatedLoginTab.QR) startQrForSource else null,
-            refreshing = isGeneratingQr,
-            qrActions = activeTab == DedicatedLoginTab.QR,
-            iconOnlyBack = activeTab != DedicatedLoginTab.QR,
+        )
+    }
+}
+
+@Composable
+private fun DedicatedSourceLoginDialogContent(
+    source: MusicSource,
+    title: String,
+    viewModel: DedicatedNeteaseSourceViewModel,
+    onDismiss: () -> Unit,
+) {
+    var activeTab by rememberSaveable(source) { mutableStateOf(DedicatedLoginTab.QR) }
+    val currentDismiss by rememberUpdatedState(onDismiss)
+    val accent = remember(source) { platformVisualStyle(source).accentColor }
+    val darkInk = MaterialTheme.colorScheme.onSurface.luminance() < 0.5f
+    val errorTint = if (darkInk) Color(0xFFC94135) else Color(0xFFFF8E85)
+    val secondaryBtnBg = if (darkInk) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f) else Color.White.copy(alpha = 0.14f)
+    val secondaryBtnBorder = if (darkInk) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.28f)
+
+    val startQrForSource = remember(source, viewModel) {
+        {
+            when (source) {
+                MusicSource.QISHUI -> viewModel.startQishuiQrLogin(onLoggedIn = { currentDismiss() })
+                MusicSource.QQ -> viewModel.startQqQrLogin(onLoggedIn = { currentDismiss() })
+                else -> viewModel.startQrLogin(onLoggedIn = { currentDismiss() })
+            }
+        }
+    }
+
+    AccountLoginContent(
+        source = source,
+        name = title,
+        onDismiss = onDismiss,
+        onRefresh = if (activeTab == DedicatedLoginTab.QR) startQrForSource else null,
+        refreshing = false,
+        qrActions = activeTab == DedicatedLoginTab.QR,
+        iconOnlyBack = activeTab != DedicatedLoginTab.QR,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Column(
+            // Segmented tab pill: QR login vs Cookie import (48dp touch targets)
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .clip(TabContainerShape)
+                    .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                // Segmented tab pill: QR login vs Cookie import (48dp touch targets)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    DedicatedLoginTabButton(
-                        label = "扫码登录",
-                        selected = activeTab == DedicatedLoginTab.QR,
-                        tag = "dedicated_login_tab_qr",
-                        modifier = Modifier.weight(1f),
-                        onClick = { activeTab = DedicatedLoginTab.QR },
+                DedicatedLoginTabButton(
+                    label = "扫码登录",
+                    selected = activeTab == DedicatedLoginTab.QR,
+                    tag = "dedicated_login_tab_qr",
+                    modifier = Modifier.weight(1f),
+                    onClick = { activeTab = DedicatedLoginTab.QR },
+                )
+                DedicatedLoginTabButton(
+                    label = "Cookie 导入",
+                    selected = activeTab == DedicatedLoginTab.COOKIE,
+                    tag = "dedicated_login_tab_cookie",
+                    modifier = Modifier.weight(1f),
+                    onClick = { activeTab = DedicatedLoginTab.COOKIE },
+                )
+            }
+
+            if (activeTab == DedicatedLoginTab.QR) {
+                DedicatedSourceQrTabBody(
+                    source = source,
+                    accent = accent,
+                    secondaryBtnBg = secondaryBtnBg,
+                    secondaryBtnBorder = secondaryBtnBorder,
+                    viewModel = viewModel,
+                    onRefreshQr = startQrForSource,
+                )
+            } else {
+                DedicatedSourceCookieTabBody(
+                    source = source,
+                    errorTint = errorTint,
+                    viewModel = viewModel,
+                    onSuccess = { currentDismiss() },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DedicatedSourceQrTabBody(
+    source: MusicSource,
+    accent: Color,
+    secondaryBtnBg: Color,
+    secondaryBtnBorder: Color,
+    viewModel: DedicatedNeteaseSourceViewModel,
+    onRefreshQr: () -> Unit,
+) {
+    val isQq = source == MusicSource.QQ
+    if (isQq) {
+        val qqQrType by viewModel.qqQrType.collectAsStateWithLifecycle()
+        LaunchedEffect(source, qqQrType) {
+            onRefreshQr()
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(TabContainerShape)
+                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            DedicatedLoginTabButton(
+                label = "QQ 扫码",
+                selected = qqQrType == PlatformQrLoginType.QQ,
+                tag = "dedicated_qq_qr_type_qq",
+                modifier = Modifier.weight(1f),
+                onClick = { viewModel.selectQqQrType(PlatformQrLoginType.QQ) },
+            )
+            DedicatedLoginTabButton(
+                label = "微信扫码",
+                selected = qqQrType == PlatformQrLoginType.QQ_WECHAT,
+                tag = "dedicated_qq_qr_type_wechat",
+                modifier = Modifier.weight(1f),
+                onClick = { viewModel.selectQqQrType(PlatformQrLoginType.QQ_WECHAT) },
+            )
+        }
+    } else {
+        LaunchedEffect(source) {
+            onRefreshQr()
+        }
+    }
+    DisposableEffect(source) {
+        onDispose {
+            viewModel.cancelQrLoginFor(source)
+        }
+    }
+
+    DedicatedQrCodePane(
+        source = source,
+        accent = accent,
+        viewModel = viewModel,
+        onRetry = onRefreshQr,
+    )
+    DedicatedQrStatusLine(
+        source = source,
+        viewModel = viewModel,
+    )
+    DedicatedQrExportActions(
+        source = source,
+        secondaryBtnBg = secondaryBtnBg,
+        secondaryBtnBorder = secondaryBtnBorder,
+        viewModel = viewModel,
+    )
+}
+
+@Composable
+private fun DedicatedQrCodePane(
+    source: MusicSource,
+    accent: Color,
+    viewModel: DedicatedNeteaseSourceViewModel,
+    onRetry: () -> Unit,
+) {
+    val isQq = source == MusicSource.QQ
+    val paneSize = if (isQq) 204.dp else 246.dp
+    val qrImageSize = if (isQq) 184.dp else 224.dp
+
+    DedicatedQrGlassPane(accent = accent, paneSize = paneSize) {
+        when (source) {
+            MusicSource.QQ -> {
+                val qqQrType by viewModel.qqQrType.collectAsStateWithLifecycle()
+                val ticket by viewModel.qqQrTicket.collectAsStateWithLifecycle()
+                val retryRequired by viewModel.qqQrRetryRequired.collectAsStateWithLifecycle()
+                val qrDesc = if (qqQrType == PlatformQrLoginType.QQ_WECHAT) {
+                    "专属 QQ 音源微信登录二维码"
+                } else {
+                    "专属 QQ 音源登录二维码"
+                }
+                when {
+                    retryRequired -> DedicatedDialogActionButton(
+                        label = "重新获取二维码",
+                        onClick = onRetry,
+                        containerColor = accent.copy(alpha = 0.88f),
+                        borderColor = Color.White.copy(alpha = 0.45f),
+                        contentColor = Color(0xFFFFFCF7),
+                        modifier = Modifier
+                            .padding(horizontal = 12.dp)
+                            .testTag("dedicated_qq_qr_retry"),
                     )
-                    DedicatedLoginTabButton(
-                        label = "Cookie 导入",
-                        selected = activeTab == DedicatedLoginTab.COOKIE,
-                        tag = "dedicated_login_tab_cookie",
-                        modifier = Modifier.weight(1f),
-                        onClick = { activeTab = DedicatedLoginTab.COOKIE },
+                    ticket == null -> CircularProgressIndicator(
+                        modifier = Modifier.size(34.dp),
+                        color = accent,
+                        strokeWidth = 2.6.dp,
+                    )
+                    ticket?.image != null -> {
+                        val activeTicket = ticket!!
+                        val imageBytes = remember(activeTicket.id) { DedicatedQrImageBytes(activeTicket.image!!) }
+                        DedicatedQrImageFallback(
+                            ticketId = activeTicket.id,
+                            imageBytes = imageBytes,
+                            accent = accent,
+                            imageSize = qrImageSize,
+                            contentDescription = qrDesc,
+                        )
+                    }
+                    !ticket?.qrContent.isNullOrBlank() -> NeteaseQrCode(
+                        content = ticket!!.qrContent!!,
+                        modifier = Modifier.size(qrImageSize).clip(QrImageShape),
+                        contentDescription = qrDesc,
+                    )
+                    else -> CircularProgressIndicator(
+                        modifier = Modifier.size(34.dp),
+                        color = accent,
+                        strokeWidth = 2.6.dp,
                     )
                 }
-
-                if (activeTab == DedicatedLoginTab.QR) {
-                    if (isQq) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
-                                .padding(3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            DedicatedLoginTabButton(
-                                label = "QQ 扫码",
-                                selected = qqQrType == PlatformQrLoginType.QQ,
-                                tag = "dedicated_qq_qr_type_qq",
-                                modifier = Modifier.weight(1f),
-                                onClick = { viewModel.selectQqQrType(PlatformQrLoginType.QQ) },
-                            )
-                            DedicatedLoginTabButton(
-                                label = "微信扫码",
-                                selected = qqQrType == PlatformQrLoginType.QQ_WECHAT,
-                                tag = "dedicated_qq_qr_type_wechat",
-                                modifier = Modifier.weight(1f),
-                                onClick = { viewModel.selectQqQrType(PlatformQrLoginType.QQ_WECHAT) },
-                            )
-                        }
-                    }
-
-                    val paneSize = if (isQq) 204.dp else 246.dp
-                    val qrImageSize = if (isQq) 184.dp else 224.dp
-                    DedicatedQrGlassPane(accent = accent, paneSize = paneSize) {
-                        when {
-                            waitingVerification -> {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(34.dp),
-                                    color = accent,
-                                    strokeWidth = 2.6.dp,
-                                )
-                            }
-                            retryRequired -> {
-                                DedicatedDialogActionButton(
-                                    label = "重新获取二维码",
-                                    onClick = startQrForSource,
-                                    containerColor = accent.copy(alpha = 0.88f),
-                                    borderColor = Color.White.copy(alpha = 0.45f),
-                                    contentColor = Color(0xFFFFFCF7),
-                                    modifier = Modifier
-                                        .padding(horizontal = 12.dp)
-                                        .testTag(if (isQq) "dedicated_qq_qr_retry" else "dedicated_qishui_qr_retry"),
-                                )
-                            }
-                            isQq -> {
-                                val ticket = qqTicket
-                                val qrDesc = if (qqQrType == PlatformQrLoginType.QQ_WECHAT) {
-                                    "专属 QQ 音源微信登录二维码"
-                                } else {
-                                    "专属 QQ 音源登录二维码"
-                                }
-                                when {
-                                    ticket == null -> CircularProgressIndicator(
-                                        modifier = Modifier.size(34.dp),
-                                        color = accent,
-                                        strokeWidth = 2.6.dp,
-                                    )
-                                    ticket.image != null -> DedicatedQrImageFallback(
-                                        ticketId = ticket.id,
-                                        bytes = ticket.image,
-                                        accent = accent,
-                                        imageSize = qrImageSize,
-                                        contentDescription = qrDesc,
-                                    )
-                                    !ticket.qrContent.isNullOrBlank() -> NeteaseQrCode(
-                                        content = ticket.qrContent,
-                                        modifier = Modifier.size(qrImageSize).clip(RoundedCornerShape(18.dp)),
-                                        contentDescription = qrDesc,
-                                    )
-                                    else -> CircularProgressIndicator(
-                                        modifier = Modifier.size(34.dp),
-                                        color = accent,
-                                        strokeWidth = 2.6.dp,
-                                    )
-                                }
-                            }
-                            isQishui -> {
-                                val ticket = qishuiTicket
-                                when {
-                                    ticket == null -> CircularProgressIndicator(
-                                        modifier = Modifier.size(34.dp),
-                                        color = accent,
-                                        strokeWidth = 2.6.dp,
-                                    )
-                                    !ticket.qrContent.isNullOrBlank() -> NeteaseQrCode(
-                                        content = ticket.qrContent,
-                                        modifier = Modifier.clip(RoundedCornerShape(18.dp)),
-                                        contentDescription = "专属汽水音源登录二维码",
-                                    )
-                                    ticket.image != null -> DedicatedQrImageFallback(
-                                        ticketId = ticket.id,
-                                        bytes = ticket.image,
-                                        accent = accent,
-                                        imageSize = qrImageSize,
-                                        contentDescription = "专属汽水音源登录二维码",
-                                    )
-                                    else -> CircularProgressIndicator(
-                                        modifier = Modifier.size(34.dp),
-                                        color = accent,
-                                        strokeWidth = 2.6.dp,
-                                    )
-                                }
-                            }
-                            else -> {
-                                val ticket = neteaseTicket
-                                if (ticket == null) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(34.dp),
-                                        color = accent,
-                                        strokeWidth = 2.6.dp,
-                                    )
-                                } else {
-                                    NeteaseQrCode(
-                                        content = ticket.url,
-                                        modifier = Modifier.clip(RoundedCornerShape(18.dp)),
-                                        contentDescription = "专属网易云音源登录二维码",
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if (effectiveStatus.isNotBlank()) {
-                        Text(
-                            text = effectiveStatus,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.testTag("dedicated_qr_status"),
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        val saveInteraction = remember { MutableInteractionSource() }
-                        val shareInteraction = remember { MutableInteractionSource() }
-                        DedicatedDialogActionButton(
-                            label = "保存二维码",
-                            onClick = {
-                                if (!qrExportPayload.isAvailable || activeQrAction != null) return@DedicatedDialogActionButton
-                                activeQrAction = DedicatedQrAction.SAVE
-                                scope.launch {
-                                    try {
-                                        saveDedicatedQrToGallery(context, source, qrExportPayload)
-                                            .onSuccess { folder -> AppNoticeCenter.post("二维码已保存至 $folder") }
-                                            .onFailure { AppNoticeCenter.post("保存二维码失败，请重试", failure = true) }
-                                    } finally {
-                                        activeQrAction = null
-                                    }
-                                }
-                            },
-                            enabled = qrExportPayload.isAvailable,
-                            busy = activeQrAction == DedicatedQrAction.SAVE,
-                            interactionSource = saveInteraction,
-                            containerColor = secondaryBtnBg,
-                            borderColor = secondaryBtnBorder,
-                            contentColor = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.weight(1f).testTag("dedicated_qr_save"),
-                        )
-                        DedicatedDialogActionButton(
-                            label = "分享二维码",
-                            onClick = {
-                                if (!qrExportPayload.isAvailable || activeQrAction != null) return@DedicatedDialogActionButton
-                                activeQrAction = DedicatedQrAction.SHARE
-                                scope.launch {
-                                    try {
-                                        shareDedicatedQr(context, source, qrExportPayload)
-                                            .onFailure { AppNoticeCenter.post("分享二维码失败，请先保存后发送", failure = true) }
-                                    } finally {
-                                        activeQrAction = null
-                                    }
-                                }
-                            },
-                            enabled = qrExportPayload.isAvailable,
-                            busy = activeQrAction == DedicatedQrAction.SHARE,
-                            interactionSource = shareInteraction,
-                            containerColor = PineGreen.copy(alpha = 0.72f),
-                            borderColor = Color.White.copy(alpha = 0.34f),
-                            contentColor = Color(0xFFFFFCF7),
-                            modifier = Modifier.weight(1f).testTag("dedicated_qr_share"),
-                        )
-                    }
-                } else {
-                    Text(
-                        text = when (source) {
-                            MusicSource.QQ -> "粘贴 QQ 音乐完整 Cookie（需含 uin 与 qm_keyst）。凭据仅以 Keystore 加密存本机，不回显不上传。"
-                            MusicSource.QISHUI -> "粘贴汽水音乐完整 Cookie（含 sessionid / sid_tt）。凭据仅以 Keystore 加密存本机，不回显不上传。"
-                            else -> "粘贴网易云 Cookie（需含 MUSIC_U=...）。凭据仅以 Keystore 加密存本机，不回显不上传。"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.fillMaxWidth(),
+            }
+            MusicSource.QISHUI -> {
+                val ticket by viewModel.qishuiQrTicket.collectAsStateWithLifecycle()
+                val retryRequired by viewModel.qishuiQrRetryRequired.collectAsStateWithLifecycle()
+                val verification by viewModel.qishuiVerification.collectAsStateWithLifecycle()
+                when {
+                    verification != null -> CircularProgressIndicator(
+                        modifier = Modifier.size(34.dp),
+                        color = accent,
+                        strokeWidth = 2.6.dp,
                     )
-                    InterceptPlatformTextInput(cookiePasteIme) {
-                        OutlinedTextField(
-                            value = cookieInput,
-                            onValueChange = {
-                                cookieInput = it.take(16384)
-                                if (cookieError != null) viewModel.clearCookieError()
-                            },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("dedicated_cookie_input"),
-                            enabled = !importingCookie,
-                            singleLine = false,
-                            maxLines = 4,
-                            label = {
-                                Text(
-                                    when (source) {
-                                        MusicSource.QQ -> "QQ 音乐 Cookie"
-                                        MusicSource.QISHUI -> "汽水音乐 Cookie"
-                                        else -> "网易云 Cookie"
-                                    },
-                                )
-                            },
-                            placeholder = {
-                                Text(
-                                    when (source) {
-                                        MusicSource.QQ -> "uin=...; qm_keyst=..."
-                                        MusicSource.QISHUI -> "sessionid=...; sid_tt=..."
-                                        else -> "MUSIC_U=..."
-                                    },
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.62f),
-                                )
-                            },
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(
-                                autoCorrectEnabled = false,
-                                keyboardType = KeyboardType.Password,
-                            ),
-                            shape = RoundedCornerShape(18.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = MaterialTheme.colorScheme.onSurface,
-                                unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
-                                focusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                focusedContainerColor = Color.White.copy(alpha = 0.14f),
-                                unfocusedContainerColor = Color.White.copy(alpha = 0.08f),
-                                focusedBorderColor = SoftLiquidActiveTint.copy(alpha = 0.72f),
-                                unfocusedBorderColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.24f),
-                                cursorColor = SoftLiquidActiveTint,
-                            ),
-                        )
-                    }
-                    if (!cookieError.isNullOrBlank()) {
-                        Text(
-                            text = cookieError!!,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = errorTint,
-                            modifier = Modifier.fillMaxWidth().testTag("dedicated_cookie_error"),
-                        )
-                    }
-                    DedicatedDialogActionButton(
-                        label = if (importingCookie) "正在验证并加密保存…" else "导入并启用专属音源",
-                        onClick = {
-                            val raw = cookieInput
-                            cookieInput = ""
-                            viewModel.importCookie(source, raw) {
-                                onDismiss()
-                            }
-                        },
-                        enabled = cookieInput.isNotBlank() && !importingCookie,
-                        containerColor = PineGreen.copy(alpha = 0.72f),
-                        borderColor = Color.White.copy(alpha = 0.34f),
+                    retryRequired -> DedicatedDialogActionButton(
+                        label = "重新获取二维码",
+                        onClick = onRetry,
+                        containerColor = accent.copy(alpha = 0.88f),
+                        borderColor = Color.White.copy(alpha = 0.45f),
                         contentColor = Color(0xFFFFFCF7),
-                        modifier = Modifier.fillMaxWidth().testTag("dedicated_cookie_submit"),
+                        modifier = Modifier
+                            .padding(horizontal = 12.dp)
+                            .testTag("dedicated_qishui_qr_retry"),
+                    )
+                    ticket == null -> CircularProgressIndicator(
+                        modifier = Modifier.size(34.dp),
+                        color = accent,
+                        strokeWidth = 2.6.dp,
+                    )
+                    !ticket?.qrContent.isNullOrBlank() -> NeteaseQrCode(
+                        content = ticket!!.qrContent!!,
+                        modifier = Modifier.clip(QrImageShape),
+                        contentDescription = "专属汽水音源登录二维码",
+                    )
+                    ticket?.image != null -> {
+                        val activeTicket = ticket!!
+                        val imageBytes = remember(activeTicket.id) { DedicatedQrImageBytes(activeTicket.image!!) }
+                        DedicatedQrImageFallback(
+                            ticketId = activeTicket.id,
+                            imageBytes = imageBytes,
+                            accent = accent,
+                            imageSize = qrImageSize,
+                            contentDescription = "专属汽水音源登录二维码",
+                        )
+                    }
+                    else -> CircularProgressIndicator(
+                        modifier = Modifier.size(34.dp),
+                        color = accent,
+                        strokeWidth = 2.6.dp,
+                    )
+                }
+            }
+            else -> {
+                val ticket by viewModel.qrTicket.collectAsStateWithLifecycle()
+                if (ticket == null) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(34.dp),
+                        color = accent,
+                        strokeWidth = 2.6.dp,
+                    )
+                } else {
+                    NeteaseQrCode(
+                        content = ticket!!.url,
+                        modifier = Modifier.clip(QrImageShape),
+                        contentDescription = "专属网易云音源登录二维码",
                     )
                 }
             }
@@ -2379,9 +2288,237 @@ private fun DedicatedSourceLoginDialog(
 }
 
 @Composable
+private fun DedicatedQrStatusLine(
+    source: MusicSource,
+    viewModel: DedicatedNeteaseSourceViewModel,
+) {
+    val effectiveStatus = when (source) {
+        MusicSource.QQ -> viewModel.qqQrStatus.collectAsStateWithLifecycle().value
+        MusicSource.QISHUI -> {
+            val verification by viewModel.qishuiVerification.collectAsStateWithLifecycle()
+            val status by viewModel.qishuiQrStatus.collectAsStateWithLifecycle()
+            if (verification != null) "请完成汽水音乐安全验证" else status
+        }
+        else -> viewModel.qrStatus.collectAsStateWithLifecycle().value
+    }
+    if (effectiveStatus.isNotBlank()) {
+        Text(
+            text = effectiveStatus,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.testTag("dedicated_qr_status"),
+        )
+    }
+}
+
+@Composable
+private fun DedicatedQrExportActions(
+    source: MusicSource,
+    secondaryBtnBg: Color,
+    secondaryBtnBorder: Color,
+    viewModel: DedicatedNeteaseSourceViewModel,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var activeQrAction by remember(source) { mutableStateOf<DedicatedQrAction?>(null) }
+
+    val qrExportPayload = when (source) {
+        MusicSource.QQ -> {
+            val ticket by viewModel.qqQrTicket.collectAsStateWithLifecycle()
+            val retryRequired by viewModel.qqQrRetryRequired.collectAsStateWithLifecycle()
+            if (retryRequired) DedicatedQrExportPayload(null, null)
+            else DedicatedQrExportPayload(
+                content = ticket?.qrContent?.takeIf(String::isNotBlank),
+                imageBytes = ticket?.image,
+            )
+        }
+        MusicSource.QISHUI -> {
+            val ticket by viewModel.qishuiQrTicket.collectAsStateWithLifecycle()
+            val retryRequired by viewModel.qishuiQrRetryRequired.collectAsStateWithLifecycle()
+            val verification by viewModel.qishuiVerification.collectAsStateWithLifecycle()
+            if (verification != null || retryRequired) DedicatedQrExportPayload(null, null)
+            else DedicatedQrExportPayload(
+                content = ticket?.qrContent?.takeIf(String::isNotBlank),
+                imageBytes = ticket?.image,
+            )
+        }
+        else -> {
+            val ticket by viewModel.qrTicket.collectAsStateWithLifecycle()
+            DedicatedQrExportPayload(
+                content = ticket?.url?.takeIf(String::isNotBlank),
+                imageBytes = null,
+            )
+        }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        val saveInteraction = remember { MutableInteractionSource() }
+        val shareInteraction = remember { MutableInteractionSource() }
+        DedicatedDialogActionButton(
+            label = "保存二维码",
+            onClick = {
+                if (!qrExportPayload.isAvailable || activeQrAction != null) return@DedicatedDialogActionButton
+                activeQrAction = DedicatedQrAction.SAVE
+                scope.launch {
+                    try {
+                        saveDedicatedQrToGallery(context, source, qrExportPayload)
+                            .onSuccess { folder -> AppNoticeCenter.post("二维码已保存至 $folder") }
+                            .onFailure { AppNoticeCenter.post("保存二维码失败，请重试", failure = true) }
+                    } finally {
+                        activeQrAction = null
+                    }
+                }
+            },
+            enabled = qrExportPayload.isAvailable,
+            busy = activeQrAction == DedicatedQrAction.SAVE,
+            interactionSource = saveInteraction,
+            containerColor = secondaryBtnBg,
+            borderColor = secondaryBtnBorder,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f).testTag("dedicated_qr_save"),
+        )
+        DedicatedDialogActionButton(
+            label = "分享二维码",
+            onClick = {
+                if (!qrExportPayload.isAvailable || activeQrAction != null) return@DedicatedDialogActionButton
+                activeQrAction = DedicatedQrAction.SHARE
+                scope.launch {
+                    try {
+                        shareDedicatedQr(context, source, qrExportPayload)
+                            .onFailure { AppNoticeCenter.post("分享二维码失败，请先保存后发送", failure = true) }
+                    } finally {
+                        activeQrAction = null
+                    }
+                }
+            },
+            enabled = qrExportPayload.isAvailable,
+            busy = activeQrAction == DedicatedQrAction.SHARE,
+            interactionSource = shareInteraction,
+            containerColor = PineGreen.copy(alpha = 0.72f),
+            borderColor = Color.White.copy(alpha = 0.34f),
+            contentColor = Color(0xFFFFFCF7),
+            modifier = Modifier.weight(1f).testTag("dedicated_qr_share"),
+        )
+    }
+}
+
+@Composable
+private fun DedicatedSourceCookieTabBody(
+    source: MusicSource,
+    errorTint: Color,
+    viewModel: DedicatedNeteaseSourceViewModel,
+    onSuccess: () -> Unit,
+) {
+    var cookieInput by remember(source) { mutableStateOf("") }
+    val importingCookie by viewModel.importingCookie.collectAsStateWithLifecycle()
+    val cookieError by viewModel.cookieError.collectAsStateWithLifecycle()
+    val currentSuccess by rememberUpdatedState(onSuccess)
+    val hintText = remember(source) {
+        when (source) {
+            MusicSource.QQ -> "粘贴 QQ 音乐完整 Cookie（需含 uin 与 qm_keyst）。凭据仅以 Keystore 加密存本机，不回显不上传。"
+            MusicSource.QISHUI -> "粘贴汽水音乐完整 Cookie（含 sessionid / sid_tt）。凭据仅以 Keystore 加密存本机，不回显不上传。"
+            else -> "粘贴网易云 Cookie（需含 MUSIC_U=...）。凭据仅以 Keystore 加密存本机，不回显不上传。"
+        }
+    }
+    val labelText = remember(source) {
+        when (source) {
+            MusicSource.QQ -> "QQ 音乐 Cookie"
+            MusicSource.QISHUI -> "汽水音乐 Cookie"
+            else -> "网易云 Cookie"
+        }
+    }
+    val placeholderText = remember(source) {
+        when (source) {
+            MusicSource.QQ -> "uin=...; qm_keyst=..."
+            MusicSource.QISHUI -> "sessionid=...; sid_tt=..."
+            else -> "MUSIC_U=..."
+        }
+    }
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = onSurface,
+        unfocusedTextColor = onSurface,
+        focusedLabelColor = onSurfaceVariant,
+        unfocusedLabelColor = onSurfaceVariant,
+        focusedContainerColor = Color.White.copy(alpha = 0.14f),
+        unfocusedContainerColor = Color.White.copy(alpha = 0.08f),
+        focusedBorderColor = SoftLiquidActiveTint.copy(alpha = 0.72f),
+        unfocusedBorderColor = onSurface.copy(alpha = 0.24f),
+        cursorColor = SoftLiquidActiveTint,
+    )
+
+    DisposableEffect(source) {
+        onDispose {
+            cookieInput = ""
+            viewModel.resetCookieImportScope()
+        }
+    }
+
+    Text(
+        text = hintText,
+        style = MaterialTheme.typography.bodySmall,
+        color = onSurfaceVariant,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    InterceptPlatformTextInput(cookiePasteIme) {
+        OutlinedTextField(
+            value = cookieInput,
+            onValueChange = {
+                cookieInput = it.take(16384)
+                if (cookieError != null) viewModel.clearCookieError()
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("dedicated_cookie_input"),
+            enabled = !importingCookie,
+            singleLine = false,
+            maxLines = 4,
+            label = { Text(labelText) },
+            placeholder = {
+                Text(
+                    placeholderText,
+                    color = onSurfaceVariant.copy(alpha = 0.62f),
+                )
+            },
+            visualTransformation = CookiePasswordTransformation,
+            keyboardOptions = CookieKeyboardOptions,
+            shape = CookieFieldShape,
+            colors = fieldColors,
+        )
+    }
+    if (!cookieError.isNullOrBlank()) {
+        Text(
+            text = cookieError!!,
+            style = MaterialTheme.typography.bodySmall,
+            color = errorTint,
+            modifier = Modifier.fillMaxWidth().testTag("dedicated_cookie_error"),
+        )
+    }
+    DedicatedDialogActionButton(
+        label = if (importingCookie) "正在验证并加密保存…" else "导入并启用专属音源",
+        onClick = {
+            val raw = cookieInput
+            cookieInput = ""
+            viewModel.importCookie(source, raw) {
+                currentSuccess()
+            }
+        },
+        enabled = cookieInput.isNotBlank() && !importingCookie,
+        containerColor = PineGreen.copy(alpha = 0.72f),
+        borderColor = Color.White.copy(alpha = 0.34f),
+        contentColor = Color(0xFFFFFCF7),
+        modifier = Modifier.fillMaxWidth().testTag("dedicated_cookie_submit"),
+    )
+}
+
+@Composable
 private fun DedicatedQrImageFallback(
     ticketId: String,
-    bytes: ByteArray,
+    imageBytes: DedicatedQrImageBytes,
     accent: Color,
     imageSize: Dp = 224.dp,
     contentDescription: String = "专属音源登录二维码",
@@ -2389,7 +2526,10 @@ private fun DedicatedQrImageFallback(
     key(ticketId) {
         val decoded by produceState<Pair<Boolean, ImageBitmap?>>(false to null, ticketId) {
             val bitmap = withContext(Dispatchers.Default) {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                val raw = imageBytes.bytes
+                BitmapFactory.decodeByteArray(raw, 0, raw.size)?.asImageBitmap()?.also {
+                    it.prepareToDraw()
+                }
             }
             value = true to bitmap
         }
@@ -2405,7 +2545,7 @@ private fun DedicatedQrImageFallback(
                 contentDescription = contentDescription,
                 modifier = Modifier
                     .size(imageSize)
-                    .clip(RoundedCornerShape(18.dp)),
+                    .clip(QrImageShape),
             )
             else -> Text(
                 text = "二维码图片解析失败",
@@ -2429,7 +2569,7 @@ private fun DedicatedDialogActionButton(
     busy: Boolean = false,
     interactionSource: MutableInteractionSource = remember { MutableInteractionSource() },
 ) {
-    val shape = RoundedCornerShape(14.dp)
+    val shape = DialogActionButtonShape
     val bg = when {
         !enabled -> containerColor.copy(alpha = containerColor.alpha * 0.45f)
         busy -> containerColor.copy(alpha = containerColor.alpha * 0.84f)
@@ -2479,7 +2619,7 @@ private fun DedicatedLoginTabButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(13.dp)
+    val shape = TabButtonShape
     Box(
         modifier = modifier
             .heightIn(min = 48.dp)
@@ -2511,20 +2651,20 @@ private fun DedicatedQrGlassPane(
     paneSize: Dp = 246.dp,
     content: @Composable () -> Unit,
 ) {
-    val shape = RoundedCornerShape(25.dp)
+    val backgroundBrush = remember(accent) {
+        Brush.linearGradient(
+            listOf(
+                Color.White.copy(alpha = 0.64f),
+                lerp(accent, Color.White, 0.88f).copy(alpha = 0.48f),
+            ),
+        )
+    }
     Box(
         modifier = Modifier
             .size(paneSize)
-            .clip(shape)
-            .background(
-                Brush.linearGradient(
-                    listOf(
-                        Color.White.copy(alpha = 0.64f),
-                        lerp(accent, Color.White, 0.88f).copy(alpha = 0.48f),
-                    ),
-                ),
-            )
-            .border(1.dp, Color.White.copy(alpha = 0.66f), shape)
+            .clip(QrPaneShape)
+            .background(backgroundBrush)
+            .border(1.dp, Color.White.copy(alpha = 0.66f), QrPaneShape)
             .padding(10.dp),
         contentAlignment = Alignment.Center,
     ) {
