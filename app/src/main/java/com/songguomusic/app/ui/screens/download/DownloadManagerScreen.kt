@@ -72,7 +72,6 @@ import com.songguomusic.app.data.download.DownloadLocation
 import com.songguomusic.app.data.download.DownloadTask
 import com.songguomusic.app.data.download.DownloadTaskStatus
 import com.songguomusic.app.data.download.DownloadTransferProgress
-import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.playbackQualityShortLabel
 import com.songguomusic.app.ui.components.ArtworkImage
 import com.songguomusic.app.ui.components.GlassIconButton
@@ -533,7 +532,7 @@ fun DownloadManagerScreen(
                                             fontWeight = FontWeight.SemiBold,
                                         )
                                         Text(
-                                            text = "在网易云歌单、播放页更多菜单或搜索结果中点击「下载」，即可零重编码无损保存到上述目录。",
+                                            text = "在网易云、QQ 音乐或汽水音乐的歌单、专辑、歌手、每日推荐、播放页或搜索结果中点击「下载」，即可零重编码无损保存到上述目录。",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             textAlign = TextAlign.Center,
@@ -654,8 +653,8 @@ private fun ActiveDownloadRow(
     onRetry: () -> Unit,
     onRemove: () -> Unit,
 ) {
-    val qualityBadge = remember(task.resolvedQuality, task.requestedQuality) {
-        playbackQualityShortLabel(MusicSource.NETEASE, task.resolvedQuality ?: task.requestedQuality)
+    val qualityBadge = remember(task.song.source, task.resolvedQuality, task.requestedQuality) {
+        playbackQualityShortLabel(task.song.source, task.resolvedQuality ?: task.requestedQuality)
     }
 
     Row(
@@ -774,8 +773,8 @@ private fun CompletedDownloadRow(
     onPlay: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val qualityBadge = remember(task.resolvedQuality, task.requestedQuality) {
-        playbackQualityShortLabel(MusicSource.NETEASE, task.resolvedQuality ?: task.requestedQuality)
+    val qualityBadge = remember(task.song.source, task.resolvedQuality, task.requestedQuality) {
+        playbackQualityShortLabel(task.song.source, task.resolvedQuality ?: task.requestedQuality)
     }
     val sizeText = remember(task.totalBytes) {
         if (task.totalBytes > 0L) formatBytes(task.totalBytes) else ""

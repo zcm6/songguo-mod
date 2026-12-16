@@ -31,10 +31,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -79,6 +81,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -100,6 +103,7 @@ import com.songguomusic.app.data.remote.NeteasePlaybackAccountRepository
 import com.songguomusic.app.data.remote.NeteaseSession
 import com.songguomusic.app.data.remote.PlatformQrLoginResult
 import com.songguomusic.app.data.remote.PlatformQrLoginTicket
+import com.songguomusic.app.data.remote.PlatformQrLoginType
 import com.songguomusic.app.data.remote.PrivatePlaybackAccounts
 import com.songguomusic.app.data.remote.QrLoginResult
 import com.songguomusic.app.data.remote.QrLoginTicket
@@ -107,6 +111,8 @@ import com.songguomusic.app.data.remote.QishuiDedicatedSession
 import com.songguomusic.app.data.remote.QishuiPlaybackAccountRepository
 import com.songguomusic.app.data.remote.QishuiVerificationException
 import com.songguomusic.app.data.remote.QishuiVerificationPrompt
+import com.songguomusic.app.data.remote.QqDedicatedSession
+import com.songguomusic.app.data.remote.QqPlaybackAccountRepository
 import com.songguomusic.app.ui.components.AppNoticeCenter
 import com.songguomusic.app.ui.components.GlassSwitch as Switch
 import com.songguomusic.app.ui.components.LiquidGlassConfirmDialog
@@ -177,9 +183,11 @@ private enum class DedicatedBadgeTone {
 
 internal enum class DedicatedDebugAction {
     LOGIN_NETEASE,
+    LOGIN_QQ,
     LOGIN_QISHUI,
     MANAGE_DEMO_QISHUI,
     MANAGE_DEMO_NETEASE,
+    MANAGE_DEMO_QQ,
 }
 
 private class DedicatedQrExportPayload(
@@ -210,6 +218,7 @@ internal fun dedicatedRefreshNotice(outcome: DedicatedRefreshOutcome): Pair<Stri
 @HiltViewModel
 class DedicatedNeteaseSourceViewModel @Inject constructor(
     private val playbackAccountRepository: NeteasePlaybackAccountRepository,
+    private val qqPlaybackAccountRepository: QqPlaybackAccountRepository,
     private val qishuiPlaybackAccountRepository: QishuiPlaybackAccountRepository,
     private val settingsRepository: SettingsRepository,
     private val privateAccounts: PrivatePlaybackAccounts,
@@ -224,6 +233,13 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
     val hasLegacyPrivateFallback: StateFlow<Boolean> = privateAccounts.configuredSourcesFlow
         .map { it.isNotEmpty() }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
+
+    val qqEnabled: StateFlow<Boolean> = settingsRepository.qqDedicatedPlaybackAccountEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
+    val qqSession: StateFlow<QqDedicatedSession?> = qqPlaybackAccountRepository.session
+    val qqStatus: StateFlow<DedicatedPlaybackAccountStatus> = qqPlaybackAccountRepository.status
+    val qqVipType: StateFlow<Int?> = qqPlaybackAccountRepository.vipType
+    val isQqDedicatedActive: StateFlow<Boolean> = qqPlaybackAccountRepository.isDedicatedPlaybackActive
 
     val qishuiEnabled: StateFlow<Boolean> = settingsRepository.qishuiDedicatedPlaybackAccountEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
@@ -245,6 +261,18 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
     private val _qrStatus = MutableStateFlow("")
     val qrStatus: StateFlow<String> = _qrStatus.asStateFlow()
 
+    private val _qqQrType = MutableStateFlow(PlatformQrLoginType.QQ)
+    val qqQrType: StateFlow<PlatformQrLoginType> = _qqQrType.asStateFlow()
+
+    private val _qqQrTicket = MutableStateFlow<PlatformQrLoginTicket?>(null)
+    val qqQrTicket: StateFlow<PlatformQrLoginTicket?> = _qqQrTicket.asStateFlow()
+
+    private val _qqQrStatus = MutableStateFlow("")
+    val qqQrStatus: StateFlow<String> = _qqQrStatus.asStateFlow()
+
+    private val _qqQrRetryRequired = MutableStateFlow(false)
+    val qqQrRetryRequired: StateFlow<Boolean> = _qqQrRetryRequired.asStateFlow()
+
     private val _qishuiQrTicket = MutableStateFlow<PlatformQrLoginTicket?>(null)
     val qishuiQrTicket: StateFlow<PlatformQrLoginTicket?> = _qishuiQrTicket.asStateFlow()
 
@@ -257,6 +285,9 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
     private val _refreshingNetease = MutableStateFlow(false)
     val refreshingNetease: StateFlow<Boolean> = _refreshingNetease.asStateFlow()
 
+    private val _refreshingQq = MutableStateFlow(false)
+    val refreshingQq: StateFlow<Boolean> = _refreshingQq.asStateFlow()
+
     private val _refreshingQishui = MutableStateFlow(false)
     val refreshingQishui: StateFlow<Boolean> = _refreshingQishui.asStateFlow()
 
@@ -267,6 +298,7 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
     val cookieError: StateFlow<String?> = _cookieError.asStateFlow()
 
     private var qrPollingJob: Job? = null
+    private var qqQrPollingJob: Job? = null
     private var qishuiQrPollingJob: Job? = null
     private var cookieImportJob: Job? = null
     private var cookieImportScopeGeneration: Long = 0L
@@ -276,6 +308,18 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 settingsRepository.setPrivatePlaybackAccountEnabled(value)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                AppNoticeCenter.post("切换开关失败，请稍后重试", failure = true)
+            }
+        }
+    }
+
+    fun setQqEnabled(value: Boolean) {
+        viewModelScope.launch {
+            try {
+                settingsRepository.setQqDedicatedPlaybackAccountEnabled(value)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -296,7 +340,14 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
         }
     }
 
+    fun selectQqQrType(type: PlatformQrLoginType) {
+        if (type != PlatformQrLoginType.QQ && type != PlatformQrLoginType.QQ_WECHAT) return
+        if (_qqQrType.value == type) return
+        _qqQrType.value = type
+    }
+
     fun startQrLogin(onLoggedIn: () -> Unit) {
+        cancelQqQrLogin()
         cancelQishuiQrLogin()
         qrPollingJob?.cancel()
         qrPollingJob = viewModelScope.launch {
@@ -349,8 +400,104 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
         _qrStatus.value = ""
     }
 
+    fun startQqQrLogin(
+        type: PlatformQrLoginType = _qqQrType.value,
+        onLoggedIn: () -> Unit,
+    ) {
+        val targetType = if (type == PlatformQrLoginType.QQ_WECHAT) PlatformQrLoginType.QQ_WECHAT else PlatformQrLoginType.QQ
+        _qqQrType.value = targetType
+        cancelQrLogin()
+        cancelQishuiQrLogin()
+        qqQrPollingJob?.cancel()
+        qqPlaybackAccountRepository.beginLogin()
+        _qqQrTicket.value = null
+        _qqQrRetryRequired.value = false
+        _qqQrStatus.value = "正在生成二维码…"
+        qqQrPollingJob = viewModelScope.launch {
+            fun stopAttempt(message: String) {
+                qqPlaybackAccountRepository.cancelLogin()
+                _qqQrTicket.value = null
+                _qqQrRetryRequired.value = true
+                _qqQrStatus.value = message
+            }
+            val ticket = try {
+                qqPlaybackAccountRepository.createQrTicket(targetType)
+            } catch (_: TimeoutCancellationException) {
+                stopAttempt("二维码生成超时，请点击刷新重试")
+                return@launch
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                stopAttempt(
+                    if (targetType == PlatformQrLoginType.QQ_WECHAT) "微信二维码生成失败，请检查网络后刷新"
+                    else "QQ 二维码生成失败，请检查网络后刷新",
+                )
+                return@launch
+            }
+            currentCoroutineContext().ensureActive()
+            _qqQrTicket.value = ticket
+            _qqQrStatus.value = if (targetType == PlatformQrLoginType.QQ_WECHAT) {
+                "请使用微信扫码并确认"
+            } else {
+                "请使用手机 QQ 扫码并确认"
+            }
+            while (System.currentTimeMillis() < ticket.expiresAt) {
+                delay(2_000L)
+                val result = try {
+                    qqPlaybackAccountRepository.checkQrLogin(ticket)
+                } catch (_: TimeoutCancellationException) {
+                    PlatformQrLoginResult.Failed("登录请求超时，请点击刷新重试", retryable = false)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    PlatformQrLoginResult.Failed("网络异常，正在重试…")
+                }
+                currentCoroutineContext().ensureActive()
+                when (result) {
+                    PlatformQrLoginResult.Waiting -> _qqQrStatus.value = "等待扫码…"
+                    PlatformQrLoginResult.Scanned -> _qqQrStatus.value = if (targetType == PlatformQrLoginType.QQ_WECHAT) {
+                        "已扫码，请在微信中确认"
+                    } else {
+                        "已扫码，请在 QQ 中确认"
+                    }
+                    PlatformQrLoginResult.Expired -> {
+                        stopAttempt("二维码已过期，请点击刷新")
+                        return@launch
+                    }
+                    is PlatformQrLoginResult.Success -> {
+                        _qqQrStatus.value = "登录成功"
+                        _qqQrTicket.value = null
+                        _qqQrRetryRequired.value = false
+                        val nick = result.session.nickname.ifBlank { "QQ 音乐" }
+                        AppNoticeCenter.post("已绑定专属 QQ 音源：$nick")
+                        onLoggedIn()
+                        return@launch
+                    }
+                    is PlatformQrLoginResult.Failed -> {
+                        if (!result.retryable) {
+                            stopAttempt(result.message)
+                            return@launch
+                        }
+                        _qqQrStatus.value = result.message
+                    }
+                }
+            }
+            stopAttempt("二维码已过期，请点击刷新")
+        }
+    }
+
+    fun cancelQqQrLogin() {
+        qqQrPollingJob?.cancel()
+        qqQrPollingJob = null
+        qqPlaybackAccountRepository.cancelLogin()
+        _qqQrTicket.value = null
+        _qqQrStatus.value = ""
+        _qqQrRetryRequired.value = false
+    }
+
     fun startQishuiQrLogin(onLoggedIn: () -> Unit) {
         cancelQrLogin()
+        cancelQqQrLogin()
         qishuiQrPollingJob?.cancel()
         qishuiPlaybackAccountRepository.beginLogin()
         _qishuiQrTicket.value = null
@@ -467,6 +614,19 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
                     cookieImportAttemptGeneration == attemptGeneration
             try {
                 when (source) {
+                    MusicSource.QQ -> {
+                        qqPlaybackAccountRepository.importCookie(rawCookie)
+                            .onSuccess { session ->
+                                if (!isCurrentImport()) return@onSuccess
+                                val nick = session.profile.nickname.ifBlank { "QQ 音乐" }
+                                AppNoticeCenter.post("已绑定专属 QQ 音源：$nick")
+                                onSuccess()
+                            }
+                            .onFailure { error ->
+                                if (!isCurrentImport()) return@onFailure
+                                _cookieError.value = error.message ?: "QQ 音乐凭据无效或账号服务暂不可用"
+                            }
+                    }
                     MusicSource.QISHUI -> {
                         qishuiPlaybackAccountRepository.importCookie(rawCookie)
                             .onSuccess { session ->
@@ -506,15 +666,19 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
     }
 
     fun refreshStatus(source: MusicSource) {
-        val stateFlow = if (source == MusicSource.QISHUI) _refreshingQishui else _refreshingNetease
+        val stateFlow = when (source) {
+            MusicSource.QQ -> _refreshingQq
+            MusicSource.QISHUI -> _refreshingQishui
+            else -> _refreshingNetease
+        }
         if (stateFlow.value) return
         stateFlow.value = true
         viewModelScope.launch {
             try {
-                val outcome = if (source == MusicSource.QISHUI) {
-                    qishuiPlaybackAccountRepository.refreshSessionAndVipOutcome()
-                } else {
-                    playbackAccountRepository.refreshSessionAndSvipOutcome()
+                val outcome = when (source) {
+                    MusicSource.QQ -> qqPlaybackAccountRepository.refreshSessionAndVipOutcome()
+                    MusicSource.QISHUI -> qishuiPlaybackAccountRepository.refreshSessionAndVipOutcome()
+                    else -> playbackAccountRepository.refreshSessionAndSvipOutcome()
                 }
                 val (message, failure) = dedicatedRefreshNotice(outcome)
                 AppNoticeCenter.post(message, failure = failure)
@@ -531,12 +695,19 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
     fun clearSession(source: MusicSource) {
         viewModelScope.launch {
             try {
-                if (source == MusicSource.QISHUI) {
-                    qishuiPlaybackAccountRepository.clearSession()
-                    AppNoticeCenter.post("已退出专属汽水音源账号")
-                } else {
-                    playbackAccountRepository.clearSession()
-                    AppNoticeCenter.post("已退出专属网易云音源账号")
+                when (source) {
+                    MusicSource.QQ -> {
+                        qqPlaybackAccountRepository.clearSession()
+                        AppNoticeCenter.post("已退出专属 QQ 音源账号")
+                    }
+                    MusicSource.QISHUI -> {
+                        qishuiPlaybackAccountRepository.clearSession()
+                        AppNoticeCenter.post("已退出专属汽水音源账号")
+                    }
+                    else -> {
+                        playbackAccountRepository.clearSession()
+                        AppNoticeCenter.post("已退出专属网易云音源账号")
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -563,6 +734,7 @@ class DedicatedNeteaseSourceViewModel @Inject constructor(
 
     override fun onCleared() {
         cancelQrLogin()
+        cancelQqQrLogin()
         cancelQishuiQrLogin()
         resetCookieImportScope()
         super.onCleared()
@@ -614,6 +786,11 @@ internal fun rememberPlaybackSourceAndDownloadSections(
                     manageDialogDebugDemo = false
                     loginDialogSource = MusicSource.NETEASE
                 }
+                DedicatedDebugAction.LOGIN_QQ -> {
+                    manageDialogSource = null
+                    manageDialogDebugDemo = false
+                    loginDialogSource = MusicSource.QQ
+                }
                 DedicatedDebugAction.LOGIN_QISHUI -> {
                     manageDialogSource = null
                     manageDialogDebugDemo = false
@@ -629,6 +806,11 @@ internal fun rememberPlaybackSourceAndDownloadSections(
                     manageDialogSource = MusicSource.NETEASE
                     manageDialogDebugDemo = true
                 }
+                DedicatedDebugAction.MANAGE_DEMO_QQ -> {
+                    loginDialogSource = null
+                    manageDialogSource = MusicSource.QQ
+                    manageDialogDebugDemo = true
+                }
             }
         }
     }
@@ -636,6 +818,7 @@ internal fun rememberPlaybackSourceAndDownloadSections(
     LaunchedEffect(showDialogs) {
         if (!showDialogs) {
             viewModel.cancelQrLogin()
+            viewModel.cancelQqQrLogin()
             viewModel.cancelQishuiQrLogin()
             viewModel.resetCookieImportScope()
         }
@@ -648,6 +831,11 @@ internal fun rememberPlaybackSourceAndDownloadSections(
         val neteaseSvipActive by viewModel.svipActive.collectAsStateWithLifecycle()
         val hasLegacyPrivateFallback by viewModel.hasLegacyPrivateFallback.collectAsStateWithLifecycle()
 
+        val qqEnabled by viewModel.qqEnabled.collectAsStateWithLifecycle()
+        val qqSession by viewModel.qqSession.collectAsStateWithLifecycle()
+        val qqStatus by viewModel.qqStatus.collectAsStateWithLifecycle()
+        val qqVipType by viewModel.qqVipType.collectAsStateWithLifecycle()
+
         val qishuiEnabled by viewModel.qishuiEnabled.collectAsStateWithLifecycle()
         val qishuiSession by viewModel.qishuiSession.collectAsStateWithLifecycle()
         val qishuiStatus by viewModel.qishuiStatus.collectAsStateWithLifecycle()
@@ -659,6 +847,10 @@ internal fun rememberPlaybackSourceAndDownloadSections(
             neteaseStatus = neteaseStatus,
             neteaseSvipActive = neteaseSvipActive,
             hasLegacyPrivateFallback = hasLegacyPrivateFallback,
+            qqEnabled = qqEnabled,
+            qqSession = qqSession,
+            qqStatus = qqStatus,
+            qqVipType = qqVipType,
             qishuiEnabled = qishuiEnabled,
             qishuiSession = qishuiSession,
             qishuiStatus = qishuiStatus,
@@ -678,6 +870,22 @@ internal fun rememberPlaybackSourceAndDownloadSections(
                     loginDialogSource = MusicSource.NETEASE
                 } else {
                     viewModel.setEnabled(next)
+                }
+            },
+            onQqRowClick = {
+                if (qqStatus == DedicatedPlaybackAccountStatus.ACTIVE && qqSession != null) {
+                    manageDialogDebugDemo = false
+                    manageDialogSource = MusicSource.QQ
+                } else {
+                    loginDialogSource = MusicSource.QQ
+                }
+            },
+            onQqToggle = { next ->
+                val hasActive = qqStatus == DedicatedPlaybackAccountStatus.ACTIVE && qqSession != null
+                if (next && !hasActive) {
+                    loginDialogSource = MusicSource.QQ
+                } else {
+                    viewModel.setQqEnabled(next)
                 }
             },
             onQishuiRowClick = {
@@ -726,6 +934,12 @@ internal fun rememberPlaybackSourceAndDownloadSections(
                 val neteaseSvipActive by viewModel.svipActive.collectAsStateWithLifecycle()
                 val refreshingNetease by viewModel.refreshingNetease.collectAsStateWithLifecycle()
 
+                val qqEnabled by viewModel.qqEnabled.collectAsStateWithLifecycle()
+                val qqSession by viewModel.qqSession.collectAsStateWithLifecycle()
+                val qqStatus by viewModel.qqStatus.collectAsStateWithLifecycle()
+                val qqVipType by viewModel.qqVipType.collectAsStateWithLifecycle()
+                val refreshingQq by viewModel.refreshingQq.collectAsStateWithLifecycle()
+
                 val qishuiEnabled by viewModel.qishuiEnabled.collectAsStateWithLifecycle()
                 val qishuiSession by viewModel.qishuiSession.collectAsStateWithLifecycle()
                 val qishuiStatus by viewModel.qishuiStatus.collectAsStateWithLifecycle()
@@ -735,6 +949,7 @@ internal fun rememberPlaybackSourceAndDownloadSections(
                 val manageModel = remember(
                     activeManageSource, isDemo,
                     neteaseEnabled, neteaseSession, neteaseStatus, neteaseSvipActive,
+                    qqEnabled, qqSession, qqStatus, qqVipType,
                     qishuiEnabled, qishuiSession, qishuiStatus, qishuiVipType,
                 ) {
                     buildDedicatedManageDisplayModel(
@@ -744,6 +959,10 @@ internal fun rememberPlaybackSourceAndDownloadSections(
                         neteaseSession = neteaseSession,
                         neteaseStatus = neteaseStatus,
                         neteaseSvipActive = neteaseSvipActive,
+                        qqEnabled = qqEnabled,
+                        qqSession = qqSession,
+                        qqStatus = qqStatus,
+                        qqVipType = qqVipType,
                         qishuiEnabled = qishuiEnabled,
                         qishuiSession = qishuiSession,
                         qishuiStatus = qishuiStatus,
@@ -758,7 +977,11 @@ internal fun rememberPlaybackSourceAndDownloadSections(
                 }
 
                 if (manageModel != null) {
-                    val refreshing = if (activeManageSource == MusicSource.QISHUI) refreshingQishui else refreshingNetease
+                    val refreshing = when (activeManageSource) {
+                        MusicSource.QQ -> refreshingQq
+                        MusicSource.QISHUI -> refreshingQishui
+                        else -> refreshingNetease
+                    }
                     DedicatedSourceManageDialog(
                         model = manageModel,
                         refreshing = !isDemo && refreshing,
@@ -795,6 +1018,7 @@ internal fun rememberPlaybackSourceAndDownloadSections(
                     viewModel = viewModel,
                     onDismiss = {
                         viewModel.cancelQrLogin()
+                        viewModel.cancelQqQrLogin()
                         viewModel.cancelQishuiQrLogin()
                         viewModel.resetCookieImportScope()
                         if (loginDialogSource == activeLoginSource) {
@@ -806,14 +1030,19 @@ internal fun rememberPlaybackSourceAndDownloadSections(
 
             val confirmSource = logoutConfirmSource
             if (confirmSource != null) {
-                val isQishui = confirmSource == MusicSource.QISHUI
+                val logoutTitle = when (confirmSource) {
+                    MusicSource.QQ -> "退出专属 QQ 音源"
+                    MusicSource.QISHUI -> "退出专属汽水音源"
+                    else -> "退出专属网易云音源"
+                }
+                val logoutMessage = when (confirmSource) {
+                    MusicSource.QQ -> "退出后将清除本机加密保存的专属 QQ 凭据，QQ 音乐在线播放、无损下载与沉浸分析将恢复使用主账号；你的主账号歌单、红心、评论与播放历史不受影响。"
+                    MusicSource.QISHUI -> "退出后将清除本机加密保存的专属汽水凭据，汽水音乐在线播放、无损下载与沉浸分析将恢复使用主账号；你的主账号歌单、红心、评论与播放历史不受影响。"
+                    else -> "退出后将清除本机加密保存的专属网易云凭据，网易云在线播放与无损下载将恢复使用主账号；你的主账号歌单、红心与聆听记录不受影响。"
+                }
                 LiquidGlassConfirmDialog(
-                    title = if (isQishui) "退出专属汽水音源" else "退出专属网易云音源",
-                    message = if (isQishui) {
-                        "退出后将清除本机加密保存的专属汽水凭据，汽水音乐在线播放、VIP 音质与沉浸分析将恢复使用主账号；你的主账号歌单、红心、评论与播放历史不受影响。"
-                    } else {
-                        "退出后将清除本机加密保存的专属网易云凭据，网易云在线播放与歌曲下载将恢复使用主账号；你的主账号歌单、红心与聆听记录不受影响。"
-                    },
+                    title = logoutTitle,
+                    message = logoutMessage,
                     confirmLabel = "退出",
                     dismissLabel = "取消",
                     destructive = true,
@@ -868,6 +1097,20 @@ private fun neteaseBadgeSpec(
     else -> "未配置" to DedicatedBadgeTone.NEUTRAL
 }
 
+private fun qqBadgeSpec(
+    status: DedicatedPlaybackAccountStatus,
+    session: QqDedicatedSession?,
+    vipType: Int?,
+): Pair<String, DedicatedBadgeTone> = when {
+    status == DedicatedPlaybackAccountStatus.ACTIVE && session != null -> {
+        val resolvedVip = vipType ?: session.profile.vipType.takeIf { session.profile.vipKnown }
+        if ((resolvedVip ?: 0) > 0) "绿钻VIP" to DedicatedBadgeTone.VIP
+        else "已绑定" to DedicatedBadgeTone.BOUND
+    }
+    status == DedicatedPlaybackAccountStatus.EXPIRED -> "已过期" to DedicatedBadgeTone.WARNING
+    else -> "未配置" to DedicatedBadgeTone.NEUTRAL
+}
+
 private fun qishuiBadgeSpec(
     status: DedicatedPlaybackAccountStatus,
     session: QishuiDedicatedSession?,
@@ -892,37 +1135,68 @@ private fun buildDedicatedManageDisplayModel(
     neteaseSession: NeteaseSession?,
     neteaseStatus: DedicatedPlaybackAccountStatus,
     neteaseSvipActive: Boolean?,
+    qqEnabled: Boolean,
+    qqSession: QqDedicatedSession?,
+    qqStatus: DedicatedPlaybackAccountStatus,
+    qqVipType: Int?,
     qishuiEnabled: Boolean,
     qishuiSession: QishuiDedicatedSession?,
     qishuiStatus: DedicatedPlaybackAccountStatus,
     qishuiVipType: Int?,
 ): DedicatedManageDisplayModel? {
     if (debugDemo) {
-        return if (source == MusicSource.QISHUI) {
-            DedicatedManageDisplayModel(
+        return when (source) {
+            MusicSource.QQ -> DedicatedManageDisplayModel(
+                source = MusicSource.QQ,
+                nickname = "QQ 绿钻体验号",
+                avatarUrl = "",
+                badgeLabel = "绿钻VIP",
+                badgeTone = DedicatedBadgeTone.VIP,
+                effectiveEnabled = true,
+                statusDescription = "已生效：QQ 音乐在线播放、无损下载与沉浸分析优先走此音源账号",
+                debugDemo = true,
+            )
+            MusicSource.QISHUI -> DedicatedManageDisplayModel(
                 source = MusicSource.QISHUI,
                 nickname = "汽水音乐体验号",
                 avatarUrl = "",
                 badgeLabel = "SVIP",
                 badgeTone = DedicatedBadgeTone.VIP,
                 effectiveEnabled = true,
-                statusDescription = "已生效：汽水音乐在线播放、VIP 音质与沉浸分析优先走此音源账号",
+                statusDescription = "已生效：汽水音乐在线播放、无损下载与沉浸分析优先走此音源账号",
                 debugDemo = true,
             )
-        } else {
-            DedicatedManageDisplayModel(
+            else -> DedicatedManageDisplayModel(
                 source = MusicSource.NETEASE,
                 nickname = "网易云黑胶体验号",
                 avatarUrl = "",
                 badgeLabel = "SVIP",
                 badgeTone = DedicatedBadgeTone.VIP,
                 effectiveEnabled = true,
-                statusDescription = "已生效：网易云在线播放与歌曲下载优先走此音源账号",
+                statusDescription = "已生效：网易云在线播放与无损下载优先走此音源账号",
                 debugDemo = true,
             )
         }
     }
     return when (source) {
+        MusicSource.QQ -> {
+            if (qqStatus != DedicatedPlaybackAccountStatus.ACTIVE || qqSession == null) return null
+            val (badgeLabel, badgeTone) = qqBadgeSpec(qqStatus, qqSession, qqVipType)
+            DedicatedManageDisplayModel(
+                source = MusicSource.QQ,
+                nickname = qqSession.profile.nickname.ifBlank { "QQ 音源账号" },
+                avatarUrl = qqSession.profile.avatarUrl,
+                badgeLabel = badgeLabel,
+                badgeTone = badgeTone,
+                effectiveEnabled = qqEnabled,
+                statusDescription = if (qqEnabled) {
+                    "已生效：QQ 音乐在线播放、无损下载与沉浸分析优先走此音源账号"
+                } else {
+                    "已停用：当前 QQ 音乐在线播放、无损下载与沉浸分析走主账号"
+                },
+                debugDemo = false,
+            )
+        }
         MusicSource.QISHUI -> {
             if (qishuiStatus != DedicatedPlaybackAccountStatus.ACTIVE || qishuiSession == null) return null
             val (badgeLabel, badgeTone) = qishuiBadgeSpec(qishuiStatus, qishuiSession, qishuiVipType)
@@ -934,9 +1208,9 @@ private fun buildDedicatedManageDisplayModel(
                 badgeTone = badgeTone,
                 effectiveEnabled = qishuiEnabled,
                 statusDescription = if (qishuiEnabled) {
-                    "已生效：汽水音乐在线播放、VIP 音质与沉浸分析优先走此音源账号"
+                    "已生效：汽水音乐在线播放、无损下载与沉浸分析优先走此音源账号"
                 } else {
-                    "已停用：当前汽水音乐在线播放、VIP 音质与沉浸分析走主账号"
+                    "已停用：当前汽水音乐在线播放、无损下载与沉浸分析走主账号"
                 },
                 debugDemo = false,
             )
@@ -952,9 +1226,9 @@ private fun buildDedicatedManageDisplayModel(
                 badgeTone = badgeTone,
                 effectiveEnabled = neteaseEnabled,
                 statusDescription = if (neteaseEnabled) {
-                    "已生效：网易云在线播放与歌曲下载优先走此音源账号"
+                    "已生效：网易云在线播放与无损下载优先走此音源账号"
                 } else {
-                    "已停用：当前网易云在线播放与歌曲下载走主账号"
+                    "已停用：当前网易云在线播放与无损下载走主账号"
                 },
                 debugDemo = false,
             )
@@ -969,6 +1243,10 @@ private fun DedicatedSourcesOverviewCard(
     neteaseStatus: DedicatedPlaybackAccountStatus,
     neteaseSvipActive: Boolean?,
     hasLegacyPrivateFallback: Boolean,
+    qqEnabled: Boolean,
+    qqSession: QqDedicatedSession?,
+    qqStatus: DedicatedPlaybackAccountStatus,
+    qqVipType: Int?,
     qishuiEnabled: Boolean,
     qishuiSession: QishuiDedicatedSession?,
     qishuiStatus: DedicatedPlaybackAccountStatus,
@@ -976,6 +1254,8 @@ private fun DedicatedSourcesOverviewCard(
     palette: ListeningCardPalette,
     onNeteaseRowClick: () -> Unit,
     onNeteaseToggle: (Boolean) -> Unit,
+    onQqRowClick: () -> Unit,
+    onQqToggle: (Boolean) -> Unit,
     onQishuiRowClick: () -> Unit,
     onQishuiToggle: (Boolean) -> Unit,
 ) {
@@ -992,6 +1272,18 @@ private fun DedicatedSourcesOverviewCard(
         }
         neteaseStatus == DedicatedPlaybackAccountStatus.EXPIRED -> "登录态已过期，点击重新绑定"
         hasLegacyPrivateFallback && neteaseChecked -> "旧版配置生效中 · 点击绑定账号"
+        else -> "点击扫码或导入 Cookie"
+    }
+
+    val qqActive = qqStatus == DedicatedPlaybackAccountStatus.ACTIVE && qqSession != null
+    val qqChecked = qqEnabled && qqActive
+    val (qqBadgeLabel, qqBadgeTone) = qqBadgeSpec(qqStatus, qqSession, qqVipType)
+    val qqSubtitle = when {
+        qqStatus == DedicatedPlaybackAccountStatus.ACTIVE && qqSession != null -> {
+            val nick = qqSession.profile.nickname.ifBlank { "QQ 音源账号" }
+            if (qqChecked) "$nick · 生效中" else "$nick · 已停用"
+        }
+        qqStatus == DedicatedPlaybackAccountStatus.EXPIRED -> "登录态已过期，点击重新绑定"
         else -> "点击扫码或导入 Cookie"
     }
 
@@ -1027,13 +1319,13 @@ private fun DedicatedSourcesOverviewCard(
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = "仅用于播放直链（网易云含下载），歌单、红心与评论仍 100% 走主账号",
+                text = "仅用于播放直链与无损下载，歌单、红心与评论仍 100% 走主账号",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
 
-        // Single flat translucent dual-row container — strictly zero nested Backdrop refraction.
+        // Single flat translucent three-row container — strictly zero nested Backdrop refraction.
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1060,6 +1352,27 @@ private fun DedicatedSourcesOverviewCard(
                 switchTag = "settings_dedicated_source_switch",
                 onRowClick = onNeteaseRowClick,
                 onToggle = onNeteaseToggle,
+            )
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 12.dp),
+                thickness = 0.6.dp,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.09f),
+            )
+            DedicatedSourceOverviewRow(
+                source = MusicSource.QQ,
+                title = "QQ 音乐",
+                badgeLabel = qqBadgeLabel,
+                badgeTone = qqBadgeTone,
+                subtitle = qqSubtitle,
+                subtitleWarning = qqStatus == DedicatedPlaybackAccountStatus.EXPIRED,
+                checked = qqChecked,
+                palette = palette,
+                rowTag = "settings_dedicated_qq_row",
+                badgeTag = "dedicated_qq_badge",
+                subtitleTag = "dedicated_qq_subtitle",
+                switchTag = "settings_dedicated_qq_switch",
+                onRowClick = onQqRowClick,
+                onToggle = onQqToggle,
             )
             HorizontalDivider(
                 modifier = Modifier.padding(horizontal = 12.dp),
@@ -1115,28 +1428,28 @@ private fun DedicatedSourceOverviewRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 64.dp),
+            .heightIn(min = 60.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Left interactive body (>= 64dp height, completely separate hitbox from right switch)
+        // Left interactive body (>= 60dp height, completely separate hitbox from right switch)
         Row(
             modifier = Modifier
                 .weight(1f)
-                .heightIn(min = 64.dp)
+                .heightIn(min = 60.dp)
                 .clickable(role = Role.Button, onClick = onRowClick)
                 .testTag(rowTag)
-                .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             PlatformLogo(
                 source = source,
-                modifier = Modifier.size(30.dp),
+                modifier = Modifier.size(28.dp),
                 contentDescription = null,
             )
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1184,11 +1497,11 @@ private fun DedicatedSourceOverviewRow(
         )
         Spacer(Modifier.width(4.dp))
 
-        // Right independent switch target (min 56dp x 64dp >= 48dp, zero overlap with left body)
+        // Right independent switch target (min 56dp x 60dp >= 56x48dp, zero overlap with left body)
         Box(
             modifier = Modifier
                 .widthIn(min = 56.dp)
-                .heightIn(min = 64.dp)
+                .heightIn(min = 60.dp)
                 .toggleable(
                     value = checked,
                     interactionSource = switchInteraction,
@@ -1273,8 +1586,11 @@ private fun DedicatedSourceManageDialog(
     onRequestLogout: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val isQishui = model.source == MusicSource.QISHUI
-    val title = if (isQishui) "专属汽水音源管理" else "专属网易云音源管理"
+    val title = when (model.source) {
+        MusicSource.QQ -> "专属 QQ 音源管理"
+        MusicSource.QISHUI -> "专属汽水音源管理"
+        else -> "专属网易云音源管理"
+    }
     val platformAccent = platformVisualStyle(model.source).accentColor
     val infoShape = RoundedCornerShape(16.dp)
 
@@ -1645,14 +1961,23 @@ private fun DedicatedSourceLoginDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val isQq = source == MusicSource.QQ
     val isQishui = source == MusicSource.QISHUI
-    val title = if (isQishui) "专属汽水音源" else "专属网易云音源"
+    val title = when (source) {
+        MusicSource.QQ -> "专属 QQ 音源"
+        MusicSource.QISHUI -> "专属汽水音源"
+        else -> "专属网易云音源"
+    }
     var activeTab by rememberSaveable(source) { mutableStateOf(DedicatedLoginTab.QR) }
     var cookieInput by remember(source) { mutableStateOf("") }
     var activeQrAction by remember(source, activeTab) { mutableStateOf<DedicatedQrAction?>(null) }
 
     val neteaseTicket by viewModel.qrTicket.collectAsStateWithLifecycle()
     val neteaseStatus by viewModel.qrStatus.collectAsStateWithLifecycle()
+    val qqQrType by viewModel.qqQrType.collectAsStateWithLifecycle()
+    val qqTicket by viewModel.qqQrTicket.collectAsStateWithLifecycle()
+    val qqStatus by viewModel.qqQrStatus.collectAsStateWithLifecycle()
+    val qqRetryRequired by viewModel.qqQrRetryRequired.collectAsStateWithLifecycle()
     val qishuiTicket by viewModel.qishuiQrTicket.collectAsStateWithLifecycle()
     val qishuiStatus by viewModel.qishuiQrStatus.collectAsStateWithLifecycle()
     val qishuiRetryRequired by viewModel.qishuiQrRetryRequired.collectAsStateWithLifecycle()
@@ -1662,10 +1987,11 @@ private fun DedicatedSourceLoginDialog(
     val accent = platformVisualStyle(source).accentColor
 
     val waitingVerification = isQishui && qishuiVerification != null
-    val retryRequired = isQishui && qishuiRetryRequired && !waitingVerification
+    val retryRequired = (isQishui && qishuiRetryRequired && !waitingVerification) || (isQq && qqRetryRequired)
     val effectiveStatus = when {
         waitingVerification -> "请完成汽水音乐安全验证"
         isQishui -> qishuiStatus
+        isQq -> qqStatus
         else -> neteaseStatus
     }
     val qrExportPayload = when {
@@ -1674,29 +2000,38 @@ private fun DedicatedSourceLoginDialog(
             content = qishuiTicket?.qrContent?.takeIf(String::isNotBlank),
             imageBytes = qishuiTicket?.image,
         )
+        isQq -> DedicatedQrExportPayload(
+            content = qqTicket?.qrContent?.takeIf(String::isNotBlank),
+            imageBytes = qqTicket?.image,
+        )
         else -> DedicatedQrExportPayload(
             content = neteaseTicket?.url?.takeIf(String::isNotBlank),
             imageBytes = null,
         )
     }
     val isGeneratingQr = activeTab == DedicatedLoginTab.QR && !waitingVerification && !retryRequired &&
-        (if (isQishui) qishuiTicket == null else neteaseTicket == null) &&
+        (when {
+            isQishui -> qishuiTicket == null
+            isQq -> qqTicket == null
+            else -> neteaseTicket == null
+        }) &&
         effectiveStatus == "正在生成二维码…"
 
     val startQrForSource = {
-        if (isQishui) {
-            viewModel.startQishuiQrLogin(onLoggedIn = onDismiss)
-        } else {
-            viewModel.startQrLogin(onLoggedIn = onDismiss)
+        when (source) {
+            MusicSource.QISHUI -> viewModel.startQishuiQrLogin(onLoggedIn = onDismiss)
+            MusicSource.QQ -> viewModel.startQqQrLogin(qqQrType, onLoggedIn = onDismiss)
+            else -> viewModel.startQrLogin(onLoggedIn = onDismiss)
         }
     }
 
-    LaunchedEffect(source, activeTab) {
+    LaunchedEffect(source, activeTab, if (isQq) qqQrType else null) {
         if (activeTab == DedicatedLoginTab.QR) {
             viewModel.resetCookieImportScope()
             startQrForSource()
         } else {
             viewModel.cancelQrLogin()
+            viewModel.cancelQqQrLogin()
             viewModel.cancelQishuiQrLogin()
         }
     }
@@ -1705,6 +2040,7 @@ private fun DedicatedSourceLoginDialog(
         onDispose {
             cookieInput = ""
             viewModel.cancelQrLogin()
+            viewModel.cancelQqQrLogin()
             viewModel.cancelQishuiQrLogin()
             viewModel.resetCookieImportScope()
         }
@@ -1735,9 +2071,10 @@ private fun DedicatedSourceLoginDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp, vertical = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 // Segmented tab pill: QR login vs Cookie import (48dp touch targets)
                 Row(
@@ -1765,7 +2102,35 @@ private fun DedicatedSourceLoginDialog(
                 }
 
                 if (activeTab == DedicatedLoginTab.QR) {
-                    DedicatedQrGlassPane(accent = accent) {
+                    if (isQq) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            DedicatedLoginTabButton(
+                                label = "QQ 扫码",
+                                selected = qqQrType == PlatformQrLoginType.QQ,
+                                tag = "dedicated_qq_qr_type_qq",
+                                modifier = Modifier.weight(1f),
+                                onClick = { viewModel.selectQqQrType(PlatformQrLoginType.QQ) },
+                            )
+                            DedicatedLoginTabButton(
+                                label = "微信扫码",
+                                selected = qqQrType == PlatformQrLoginType.QQ_WECHAT,
+                                tag = "dedicated_qq_qr_type_wechat",
+                                modifier = Modifier.weight(1f),
+                                onClick = { viewModel.selectQqQrType(PlatformQrLoginType.QQ_WECHAT) },
+                            )
+                        }
+                    }
+
+                    val paneSize = if (isQq) 204.dp else 246.dp
+                    val qrImageSize = if (isQq) 184.dp else 224.dp
+                    DedicatedQrGlassPane(accent = accent, paneSize = paneSize) {
                         when {
                             waitingVerification -> {
                                 CircularProgressIndicator(
@@ -1783,8 +2148,40 @@ private fun DedicatedSourceLoginDialog(
                                     contentColor = Color(0xFFFFFCF7),
                                     modifier = Modifier
                                         .padding(horizontal = 12.dp)
-                                        .testTag("dedicated_qishui_qr_retry"),
+                                        .testTag(if (isQq) "dedicated_qq_qr_retry" else "dedicated_qishui_qr_retry"),
                                 )
+                            }
+                            isQq -> {
+                                val ticket = qqTicket
+                                val qrDesc = if (qqQrType == PlatformQrLoginType.QQ_WECHAT) {
+                                    "专属 QQ 音源微信登录二维码"
+                                } else {
+                                    "专属 QQ 音源登录二维码"
+                                }
+                                when {
+                                    ticket == null -> CircularProgressIndicator(
+                                        modifier = Modifier.size(34.dp),
+                                        color = accent,
+                                        strokeWidth = 2.6.dp,
+                                    )
+                                    ticket.image != null -> DedicatedQrImageFallback(
+                                        ticketId = ticket.id,
+                                        bytes = ticket.image,
+                                        accent = accent,
+                                        imageSize = qrImageSize,
+                                        contentDescription = qrDesc,
+                                    )
+                                    !ticket.qrContent.isNullOrBlank() -> NeteaseQrCode(
+                                        content = ticket.qrContent,
+                                        modifier = Modifier.size(qrImageSize).clip(RoundedCornerShape(18.dp)),
+                                        contentDescription = qrDesc,
+                                    )
+                                    else -> CircularProgressIndicator(
+                                        modifier = Modifier.size(34.dp),
+                                        color = accent,
+                                        strokeWidth = 2.6.dp,
+                                    )
+                                }
                             }
                             isQishui -> {
                                 val ticket = qishuiTicket
@@ -1799,10 +2196,12 @@ private fun DedicatedSourceLoginDialog(
                                         modifier = Modifier.clip(RoundedCornerShape(18.dp)),
                                         contentDescription = "专属汽水音源登录二维码",
                                     )
-                                    ticket.image != null -> QishuiQrImageFallback(
+                                    ticket.image != null -> DedicatedQrImageFallback(
                                         ticketId = ticket.id,
                                         bytes = ticket.image,
                                         accent = accent,
+                                        imageSize = qrImageSize,
+                                        contentDescription = "专属汽水音源登录二维码",
                                     )
                                     else -> CircularProgressIndicator(
                                         modifier = Modifier.size(34.dp),
@@ -1893,10 +2292,10 @@ private fun DedicatedSourceLoginDialog(
                     }
                 } else {
                     Text(
-                        text = if (isQishui) {
-                            "粘贴汽水音乐完整 Cookie（含 sessionid / sid_tt）。凭据仅以 Keystore 加密存本机，不回显不上传。"
-                        } else {
-                            "粘贴网易云 Cookie（需含 MUSIC_U=...）。凭据仅以 Keystore 加密存本机，不回显不上传。"
+                        text = when (source) {
+                            MusicSource.QQ -> "粘贴 QQ 音乐完整 Cookie（需含 uin 与 qm_keyst）。凭据仅以 Keystore 加密存本机，不回显不上传。"
+                            MusicSource.QISHUI -> "粘贴汽水音乐完整 Cookie（含 sessionid / sid_tt）。凭据仅以 Keystore 加密存本机，不回显不上传。"
+                            else -> "粘贴网易云 Cookie（需含 MUSIC_U=...）。凭据仅以 Keystore 加密存本机，不回显不上传。"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1915,10 +2314,22 @@ private fun DedicatedSourceLoginDialog(
                             enabled = !importingCookie,
                             singleLine = false,
                             maxLines = 4,
-                            label = { Text(if (isQishui) "汽水音乐 Cookie" else "网易云 Cookie") },
+                            label = {
+                                Text(
+                                    when (source) {
+                                        MusicSource.QQ -> "QQ 音乐 Cookie"
+                                        MusicSource.QISHUI -> "汽水音乐 Cookie"
+                                        else -> "网易云 Cookie"
+                                    },
+                                )
+                            },
                             placeholder = {
                                 Text(
-                                    if (isQishui) "sessionid=...; sid_tt=..." else "MUSIC_U=...",
+                                    when (source) {
+                                        MusicSource.QQ -> "uin=...; qm_keyst=..."
+                                        MusicSource.QISHUI -> "sessionid=...; sid_tt=..."
+                                        else -> "MUSIC_U=..."
+                                    },
                                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.62f),
                                 )
                             },
@@ -1971,10 +2382,12 @@ private fun DedicatedSourceLoginDialog(
 }
 
 @Composable
-private fun QishuiQrImageFallback(
+private fun DedicatedQrImageFallback(
     ticketId: String,
     bytes: ByteArray,
     accent: Color,
+    imageSize: Dp = 224.dp,
+    contentDescription: String = "专属音源登录二维码",
 ) {
     key(ticketId) {
         val decoded by produceState<Pair<Boolean, ImageBitmap?>>(false to null, ticketId) {
@@ -1992,9 +2405,9 @@ private fun QishuiQrImageFallback(
             )
             bitmap != null -> Image(
                 bitmap = bitmap,
-                contentDescription = "专属汽水音源登录二维码",
+                contentDescription = contentDescription,
                 modifier = Modifier
-                    .size(224.dp)
+                    .size(imageSize)
                     .clip(RoundedCornerShape(18.dp)),
             )
             else -> Text(
@@ -2098,12 +2511,13 @@ private fun DedicatedLoginTabButton(
 @Composable
 private fun DedicatedQrGlassPane(
     accent: Color,
+    paneSize: Dp = 246.dp,
     content: @Composable () -> Unit,
 ) {
     val shape = RoundedCornerShape(25.dp)
     Box(
         modifier = Modifier
-            .size(246.dp)
+            .size(paneSize)
             .clip(shape)
             .background(
                 Brush.linearGradient(
@@ -2114,7 +2528,7 @@ private fun DedicatedQrGlassPane(
                 ),
             )
             .border(1.dp, Color.White.copy(alpha = 0.66f), shape)
-            .padding(11.dp),
+            .padding(10.dp),
         contentAlignment = Alignment.Center,
     ) {
         content()
@@ -2138,7 +2552,11 @@ private suspend fun saveDedicatedQrToGallery(
     runCatching {
         val appContext = context.applicationContext
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val platformTag = if (source == MusicSource.QISHUI) "专属汽水音源" else "专属网易云音源"
+        val platformTag = when (source) {
+            MusicSource.QQ -> "专属QQ音源"
+            MusicSource.QISHUI -> "专属汽水音源"
+            else -> "专属网易云音源"
+        }
         val fileName = "松果SONG_${platformTag}二维码_$stamp.png"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = appContext.contentResolver
@@ -2190,7 +2608,11 @@ private suspend fun shareDedicatedQr(
         putExtra(Intent.EXTRA_STREAM, shareUri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-    val chooserTitle = if (source == MusicSource.QISHUI) "分享汽水音乐登录二维码" else "分享网易云登录二维码"
+    val chooserTitle = when (source) {
+        MusicSource.QQ -> "分享 QQ 音乐登录二维码"
+        MusicSource.QISHUI -> "分享汽水音乐登录二维码"
+        else -> "分享网易云登录二维码"
+    }
     val chooser = Intent.createChooser(sendIntent, chooserTitle).apply {
         if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }

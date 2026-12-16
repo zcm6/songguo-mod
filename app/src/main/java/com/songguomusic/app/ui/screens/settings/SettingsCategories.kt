@@ -48,7 +48,7 @@ internal enum class SettingsCategory(
     ),
     DEDICATED_SOURCE_DOWNLOAD(
         title = "专属音源与下载",
-        description = "专属网易云与汽水音源、下载目录与下载管理",
+        description = "专属网易云、QQ 与汽水音源、下载目录与下载管理",
         sectionKeys = setOf("dedicated-netease-source", "song-download"),
     ),
     APPEARANCE(

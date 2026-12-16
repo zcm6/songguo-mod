@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.data.model.supportsSongDownload
 import com.songguomusic.app.ui.screens.catalog.CatalogSongMenuItems
 import com.songguomusic.app.ui.motion.rememberSongPlayerLaunch
 import com.songguomusic.app.ui.motion.rememberSurfaceVisual
@@ -210,7 +211,7 @@ fun AccountPlaylistSongRow(
                     },
                 )
                 val globalDownload = LocalSongDownloadRequest.current
-                val resolvedDownload = onDownload ?: if (song.source == MusicSource.NETEASE && globalDownload != null) {
+                val resolvedDownload = onDownload ?: if (song.source.supportsSongDownload() && globalDownload != null) {
                     { globalDownload(listOf(song)) }
                 } else null
                 if (resolvedDownload != null) {

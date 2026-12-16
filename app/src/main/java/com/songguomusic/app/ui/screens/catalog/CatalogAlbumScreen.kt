@@ -39,6 +39,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.songguomusic.app.data.model.CatalogAlbum
 import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.model.Song
+import com.songguomusic.app.data.model.supportsSongDownload
 import com.songguomusic.app.ui.components.GlassIconButton
 import com.songguomusic.app.ui.components.LocalSongDownloadRequest
 import com.songguomusic.app.ui.components.PageHeaderMetrics
@@ -173,7 +174,7 @@ fun CatalogAlbumScreen(
                 glassControls = true,
                 overflowActions = buildList {
                     add(PlaylistOverflowAction("随机播放", enabled = canPlay, onClick = shuffle))
-                    if (album?.source == MusicSource.NETEASE && albumDownloadRequest != null) {
+                    if (album?.source?.supportsSongDownload() == true && albumDownloadRequest != null) {
                         val albumSongsComplete = songs.isPaginationComplete
                         when {
                             loadingAllForDownload -> add(
@@ -272,7 +273,7 @@ fun CatalogAlbumScreen(
                             if (picked.isNotEmpty()) batchAddTarget = picked
                         }
                     } else null,
-                    onDownload = if (album.source == MusicSource.NETEASE && albumDownloadRequest != null) {
+                    onDownload = if (album.source.supportsSongDownload() && albumDownloadRequest != null) {
                         {
                             val picked = selection.selectedSongs(songs.items)
                             if (picked.isNotEmpty()) {

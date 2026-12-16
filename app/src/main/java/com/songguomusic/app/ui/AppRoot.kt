@@ -1776,6 +1776,15 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                     debugDedicatedAction = DedicatedDebugAction.LOGIN_QISHUI
                                     debugDedicatedActionToken++
                                 }
+                                "settings_dedicated_qq_login" -> {
+                                    navController.popBackStack(Routes.ROOT, inclusive = false)
+                                    topLevelPagerState.requestScrollToPage(SongChromeDestination.Settings.ordinal)
+                                    debugSettingsCategory = SettingsCategory.DEDICATED_SOURCE_DOWNLOAD
+                                    debugSettingsCategoryToken++
+                                    kotlinx.coroutines.delay(350L)
+                                    debugDedicatedAction = DedicatedDebugAction.LOGIN_QQ
+                                    debugDedicatedActionToken++
+                                }
                                 "settings_dedicated_manage_demo" -> {
                                     navController.popBackStack(Routes.ROOT, inclusive = false)
                                     topLevelPagerState.requestScrollToPage(SongChromeDestination.Settings.ordinal)
@@ -1794,6 +1803,15 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                     debugDedicatedAction = DedicatedDebugAction.MANAGE_DEMO_NETEASE
                                     debugDedicatedActionToken++
                                 }
+                                "settings_dedicated_qq_manage_demo" -> {
+                                    navController.popBackStack(Routes.ROOT, inclusive = false)
+                                    topLevelPagerState.requestScrollToPage(SongChromeDestination.Settings.ordinal)
+                                    debugSettingsCategory = SettingsCategory.DEDICATED_SOURCE_DOWNLOAD
+                                    debugSettingsCategoryToken++
+                                    kotlinx.coroutines.delay(350L)
+                                    debugDedicatedAction = DedicatedDebugAction.MANAGE_DEMO_QQ
+                                    debugDedicatedActionToken++
+                                }
                                 "download_sheet_demo" -> {
                                     downloadFlowViewModel.requestDownload(
                                         listOf(
@@ -1809,6 +1827,102 @@ private fun AppRootContent(measureHomeStartup: Boolean, motionSettingsReady: Boo
                                                 track = 3,
                                                 source = MusicSource.NETEASE,
                                                 remoteId = "186016",
+                                            ),
+                                        ),
+                                    )
+                                }
+                                "download_sheet_qq_demo" -> {
+                                    downloadFlowViewModel.requestDownload(
+                                        listOf(
+                                            Song(
+                                                id = 200101L,
+                                                title = "稻香",
+                                                artist = "周杰伦",
+                                                album = "魔杰座",
+                                                albumId = 20010L,
+                                                durationMs = 223000L,
+                                                path = null,
+                                                dateAddedSec = 0L,
+                                                track = 11,
+                                                source = MusicSource.QQ,
+                                                remoteId = "003aAYrm3GE0Ac",
+                                            ),
+                                        ),
+                                    )
+                                }
+                                "download_sheet_qishui_demo" -> {
+                                    downloadFlowViewModel.requestDownload(
+                                        listOf(
+                                            Song(
+                                                id = 300101L,
+                                                title = "青花瓷",
+                                                artist = "周杰伦",
+                                                album = "我很忙",
+                                                albumId = 30010L,
+                                                durationMs = 239000L,
+                                                path = null,
+                                                dateAddedSec = 0L,
+                                                track = 3,
+                                                source = MusicSource.QISHUI,
+                                                remoteId = "7088823456789012345",
+                                            ),
+                                        ),
+                                    )
+                                }
+                                "download_sheet_mixed_demo" -> {
+                                    downloadFlowViewModel.requestDownload(
+                                        listOf(
+                                            Song(
+                                                id = 186016L,
+                                                title = "晴天",
+                                                artist = "周杰伦",
+                                                album = "叶惠美",
+                                                albumId = 18905L,
+                                                durationMs = 269000L,
+                                                path = null,
+                                                dateAddedSec = 0L,
+                                                track = 3,
+                                                source = MusicSource.NETEASE,
+                                                remoteId = "186016",
+                                            ),
+                                            Song(
+                                                id = 200101L,
+                                                title = "稻香",
+                                                artist = "周杰伦",
+                                                album = "魔杰座",
+                                                albumId = 20010L,
+                                                durationMs = 223000L,
+                                                path = null,
+                                                dateAddedSec = 0L,
+                                                track = 11,
+                                                source = MusicSource.QQ,
+                                                remoteId = "003aAYrm3GE0Ac",
+                                            ),
+                                            Song(
+                                                id = 300101L,
+                                                title = "青花瓷",
+                                                artist = "周杰伦",
+                                                album = "我很忙",
+                                                albumId = 30010L,
+                                                durationMs = 239000L,
+                                                path = null,
+                                                dateAddedSec = 0L,
+                                                track = 3,
+                                                source = MusicSource.QISHUI,
+                                                remoteId = "7088823456789012345",
+                                            ),
+                                            Song(
+                                                id = 400101L,
+                                                title = "夜曲",
+                                                artist = "周杰伦",
+                                                album = "十一月的萧邦",
+                                                albumId = 40010L,
+                                                durationMs = 226000L,
+                                                path = null,
+                                                dateAddedSec = 0L,
+                                                track = 1,
+                                                source = MusicSource.KUGOU,
+                                                remoteId = "kugou-demo-001",
                                             ),
                                         ),
                                     )

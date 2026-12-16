@@ -37,6 +37,7 @@ import com.songguomusic.app.data.model.Song
 import com.songguomusic.app.data.model.hasPlatformFavoriteKey
 import com.songguomusic.app.data.model.isQishuiCatalogId
 import com.songguomusic.app.data.model.platformRowKey
+import com.songguomusic.app.data.model.supportsSongDownload
 import com.songguomusic.app.data.remote.catalog.PublicPlaylistCatalog
 import com.songguomusic.app.data.remote.BODIAN_PLAYLIST_DESC_KEY
 import com.songguomusic.app.data.remote.PlatformAccountRepository
@@ -60,6 +61,7 @@ import com.songguomusic.app.player.collectionPlaybackStartIndex
 import com.songguomusic.app.ui.components.GlassPanelMotion
 import com.songguomusic.app.ui.components.LiquidGlassConfirmDialog
 import com.songguomusic.app.ui.components.LiquidGlassDialogFrame
+import com.songguomusic.app.ui.components.LocalSongDownloadRequest
 import com.songguomusic.app.ui.components.PlatformAddToPlaylistDialog
 import com.songguomusic.app.ui.components.SoftLiquidActiveTint
 import com.songguomusic.app.ui.components.glassCommittedAction
@@ -1046,6 +1048,8 @@ fun PlatformPlaylistScreen(
         if (viewModel.pageAccount.value === account) viewModel.playAll(shuffle = true, onStarted = onOpenCollectionPlayer)
     }
     val playerOrigins = LocalSongPlayerOrigins.current
+    val downloadRequest = LocalSongDownloadRequest.current
+    val canDownloadPlaylist = playlist?.source?.supportsSongDownload() == true && downloadRequest != null
     val hero = playlist?.let { current ->
         val countLabel = when {
             current.source == MusicSource.QISHUI -> when {
@@ -1112,6 +1116,15 @@ fun PlatformPlaylistScreen(
                     ),
                 ),
             )
+            if (canDownloadPlaylist) {
+                add(
+                    PlaylistOverflowAction(
+                        label = "下载歌单",
+                        enabled = songs.isNotEmpty() && !operationBusy,
+                        onClick = { downloadRequest?.invoke(songs) },
+                    ),
+                )
+            }
             add(
                 PlaylistOverflowAction(
                     label = "刷新歌单",
@@ -1163,6 +1176,15 @@ fun PlatformPlaylistScreen(
                 else viewModel.removeBatch(currentPlaylist, it, account, selection::finish)
             }
         },
+        onBatchDownload = if (canDownloadPlaylist) {
+            {
+                val picked = selection.selectedSongs(songs)
+                if (picked.isNotEmpty()) {
+                    downloadRequest?.invoke(picked)
+                    selection.finish()
+                }
+            }
+        } else null,
         loadError = emptyTrackMessage,
         onRetryLoad = viewModel::refresh,
         isSongFavorite = stableIsSongFavorite,
@@ -1179,6 +1201,9 @@ fun PlatformPlaylistScreen(
         onToggleFavoriteSong = { song -> viewModel.toggleFavorite(song, account, isSongFavoriteState.value(song)) },
         onAddSongToPlaylist = { song -> openPicker(listOf(song), batch = false) },
         onRemoveSongFromCurrent = { song -> viewModel.remove(song, account) },
+        onDownloadSong = if (canDownloadPlaylist) {
+            { song -> downloadRequest?.invoke(listOf(song)) }
+        } else null,
         onReadMissingQqPrice = if (hero?.source == MusicSource.QQ && account?.owner != null) {
             { song -> viewModel.readMissingQqPrice(song, account) }
         } else null,
