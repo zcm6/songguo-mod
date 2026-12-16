@@ -22,9 +22,10 @@ class QqAndQishuiDownloadResolutionTest {
     private fun vkey(
         filename: String = "F000002TestFileKey.flac", uin: String = "42", result: Int = 0,
         key: String = "", purl: String = filename, preview: String = "", mid: String = "003TestSongKey",
+        sip: String = base,
     ): RemoteMusicRepository.PlaybackResolution {
         val json = Json.parseToJsonElement("""{
-            "code":0,"req_0":{"code":0,"data":{"uin":"$uin","sip":["$base"],"midurlinfo":[
+            "code":0,"req_0":{"code":0,"data":{"uin":"$uin","sip":["$sip"],"midurlinfo":[
                 {"filename":"$filename","songmid":"$mid","result":$result,"ekey":"$key",
                  "purl":"$purl","opi30surl":"$preview","size":12345}]}}}
         """).jsonObject
@@ -66,6 +67,15 @@ class QqAndQishuiDownloadResolutionTest {
         }
         assertNull(vkey(purl = "http://fixture.qq.com/full.mp3").song)
         assertNotNull(vkey(purl = base + "full.mp3", preview = "http://fixture.qq.com/sample.mp3").song)
+    }
+
+    @Test fun relativeQqPreviewStillBlocksAbsoluteHttpsWithOnlyHttpSip() {
+        val sip = "http://fixture.qq.com/"
+        val result = vkey(sip = sip, preview = "/sample.mp3", purl = base + "sample.mp3")
+        assertNull(result.song)
+        assertEquals("仅提供 30 秒试听不支持下载", result.message)
+        assertNull(vkey(sip = sip, purl = "/full.mp3").song)
+        assertNotNull(vkey(sip = sip, preview = "/sample.mp3", purl = base + "full.mp3").song)
     }
 
     private fun track(
@@ -138,6 +148,35 @@ class QqAndQishuiDownloadResolutionTest {
             assertEquals(198000L, result.song?.durationMs)
             assertEquals("$media/higher", result.song?.remoteStreamUrl)
         }
+    }
+
+    @Test fun previewDurationCannotAuthorizeLaterUnmarkedClip() = runBlocking {
+        val clip = track("flac", "lossless", 30, millis = 30000)
+        val unmarked = track("flac", "lossless", 30, millis = 0)
+        for (preview in listOf(
+            clip.replace("\"id\"", """"is_preview":true,"id""""),
+            clip.replace("\"video_model_type\":1", "\"video_model_type\":2"),
+            clip.replace("\"video_duration\"", """"is_trial":true,"video_duration""""),
+            clip.replace("\"status_code\"", """"data":{"is_preview":true},"status_code""""),
+        )) {
+            val result = resolve(song = qishui.copy(durationMs = 0)) { request ->
+                200 to when (request.url.encodedPath) {
+                    "/luna/track" -> preview
+                    "/luna/h5/track_v2" -> unmarked
+                    else -> "{}"
+                }
+            }
+            assertNull(preview, result.song)
+            assertEquals("该曲目当前仅提供试听片段，不支持离线下载", result.message)
+        }
+        val full = resolve(song = qishui.copy(durationMs = 30000)) { request ->
+            200 to when (request.url.encodedPath) {
+                "/luna/track" -> clip.replace("\"video_model_type\":1", "\"video_model_type\":2")
+                "/luna/h5/track_v2" -> track("flac", "lossless")
+                else -> "{}"
+            }
+        }
+        assertEquals(198000L, full.song?.durationMs)
     }
 
     @Test fun confirmedDurationSurvivesEvenWhenFirstResponseIsEncrypted() = runBlocking {

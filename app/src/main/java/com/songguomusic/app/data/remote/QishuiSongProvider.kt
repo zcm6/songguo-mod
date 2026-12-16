@@ -265,7 +265,9 @@ internal object QishuiSongProvider {
                     val stats = inspectTrackPlayerStats(root, json)
                     if (plainOnly) {
                         receivedTrack = true
-                        confirmDuration(stats.trackDurationMs)
+                        if (stats.previewOnly) {
+                            return@readCancellable RemoteMusicRepository.PlaybackResolution(null, DOWNLOAD_PREVIEW)
+                        }
                     }
                     val tp = (root["track_player"] as? JsonObject)
                         ?: ((root["seo_track"] as? JsonObject)?.get("track_player") as? JsonObject)
@@ -275,6 +277,9 @@ internal object QishuiSongProvider {
                         plainOnly = plainOnly,
                     ).also { resolution ->
                         val resolvedSong = resolution.song
+                        if (plainOnly && resolvedSong?.isTrial != true && resolution.message != DOWNLOAD_PREVIEW) {
+                            confirmDuration(stats.trackDurationMs)
+                        }
                         logResolution(
                             trackId = trackId,
                             host = endpoint.host,
@@ -431,7 +436,7 @@ internal object QishuiSongProvider {
         val trackDurationMs = fullDuration(song, track)
         val forcePreview = trackPlayer?.primitiveLong("video_model_type") == 2L ||
             trackPlayer?.isPreviewOnly() == true || track?.isPreviewOnly() == true || data.isPreviewOnly() ||
-            (plainOnly && envelopes.any { it.isPreviewOnly() })
+            (plainOnly && envelopes.any { it.isDownloadPreview() })
 
         var sawEncrypted = false
         val candidates = mutableListOf<Candidate>()
@@ -612,6 +617,9 @@ internal object QishuiSongProvider {
         primitiveFlag("is_preview") == true || primitiveFlag("IsPreview") == true ||
             primitiveFlag("is_trial") == true || primitiveFlag("is_full_length") == false
 
+    private fun JsonObject.isDownloadPreview(): Boolean =
+        isPreviewOnly() || primitiveLong("video_model_type") == 2L
+
     private fun durationTolerance(durationMs: Long) = (durationMs / 25L).coerceIn(5_000L, 10_000L)
 
     private fun fullDuration(song: Song, track: JsonObject?): Long =
@@ -772,7 +780,8 @@ internal object QishuiSongProvider {
             if (trackDurationMs > 0L) it.durationMs - trackDurationMs <= durationToleranceMs
             else it.durationMs > 0L
         }
-        val knownDuration = if (plainOnly && !song.isTrial) song.durationMs else 0L
+        // A longer track can correct stale metadata locally before it is confirmed for other endpoints.
+        val knownDuration = if (plainOnly && !song.isTrial) maxOf(song.durationMs, trackDurationMs) else 0L
         val complete = matching.filter {
             !it.preview && (knownDuration <= 0 || kotlin.math.abs(it.durationMs - knownDuration) <= durationToleranceMs) && (
                 (trackDurationMs > 0L && it.durationMs + durationToleranceMs >= trackDurationMs) ||
@@ -863,6 +872,7 @@ internal object QishuiSongProvider {
     }
 
     private data class TrackPlayerStats(
+        val previewOnly: Boolean,
         val modelType: Long? = null,
         val videoDurationMs: Long? = null,
         val trackDurationMs: Long? = null,
@@ -874,8 +884,7 @@ internal object QishuiSongProvider {
         val seoTrack = root["seo_track"] as? JsonObject
         val track = (seoTrack?.get("track") as? JsonObject) ?: (root["track"] as? JsonObject)
         val trackPlayer = (root["track_player"] as? JsonObject) ?: (seoTrack?.get("track_player") as? JsonObject)
-            ?: return TrackPlayerStats(trackDurationMs = track?.primitiveLong("duration"))
-        val rawModel = trackPlayer["video_model"]
+        val rawModel = trackPlayer?.get("video_model")
         val model = when (rawModel) {
             is JsonObject -> rawModel
             is JsonPrimitive -> rawModel.contentOrNull?.takeIf(String::isNotBlank)?.let {
@@ -893,7 +902,9 @@ internal object QishuiSongProvider {
             } else plain++
         }
         return TrackPlayerStats(
-            modelType = trackPlayer.primitiveLong("video_model_type"),
+            previewOnly = listOfNotNull(root, seoTrack, track, trackPlayer, model, root["data"] as? JsonObject)
+                .any { it.isDownloadPreview() },
+            modelType = trackPlayer?.primitiveLong("video_model_type"),
             videoDurationMs = model?.primitiveDouble("video_duration")?.takeIf { it.isFinite() && it > 0.0 }?.times(1000.0)?.roundToLong(),
             trackDurationMs = track?.primitiveLong("duration"),
             plainCount = plain,
